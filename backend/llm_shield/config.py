@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -12,6 +13,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 _LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DEFAULT_KEY_NAME = "default"
 
 
 def _validate_upstream_url(url: str, allow_private: bool = False) -> str:
@@ -60,15 +63,27 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     allow_private_upstream: bool = False
 
-    # RBAC keys: proxy key for LLM endpoints, admin key for logs/stats/policy/metrics.
+    # RBAC keys: proxy keys for LLM endpoints, admin key for logs/stats/policy/metrics.
+    # `api_key` stays valid under the name "default"; `proxy_keys` adds named keys
+    # ("name1:key1,name2:key2") so each client gets its own key, quota and audit trail.
     api_key: SecretStr = SecretStr("")
+    proxy_keys: SecretStr = SecretStr("")
     admin_api_key: SecretStr = SecretStr("")
     ip_hash_salt: SecretStr = SecretStr("llm-shield-dev-ip-salt")
 
     # Security & resilience knobs
     expose_block_details_on_proxy: bool = False
     max_body_bytes: int = 262_144  # 256 KiB
+    # Requests per minute per proxy key (by IP only for requests without a valid key).
     rate_limit_per_minute: int = 120
+    # Per-key overrides: "name1:600,name2:60" (0 = unlimited).
+    rate_limit_per_key: str = ""
+    # Optional shared backend so every worker and replica sees the same counters.
+    redis_url: SecretStr = SecretStr("")
+    # What to do when Redis is unreachable: "auto" rejects in production, allows in development.
+    rate_limit_backend_failure: Literal["auto", "allow", "reject"] = "auto"
+    # Each worker checks the policy file modification time at most this often (0 = never).
+    policy_reload_interval_s: float = 5.0
     audit_max_rows: int = 10_000
     audit_retention_days: int = 30
     # Off by default: a preview is user text, kept only if the operator opts in (GDPR).
@@ -90,26 +105,86 @@ class Settings(BaseSettings):
         _validate_upstream_url(self.openai_base_url, allow_private=self.allow_private_upstream)
         _validate_upstream_url(self.ollama_base_url, allow_private=self.allow_private_upstream)
 
+        proxy_keys = self.named_proxy_keys()
+        self.rate_limit_overrides()
+
         if self.env == "production":
-            proxy_key = self.api_key.get_secret_value().strip()
             admin_key = self.admin_api_key.get_secret_value().strip()
-            if not proxy_key:
+            if not proxy_keys:
                 raise ValueError(
-                    "LLM_SHIELD_API_KEY must be set when LLM_SHIELD_ENV=production (fail-closed)."
+                    "LLM_SHIELD_API_KEY or LLM_SHIELD_PROXY_KEYS must be set when "
+                    "LLM_SHIELD_ENV=production (fail-closed)."
                 )
             if not admin_key:
                 raise ValueError(
                     "LLM_SHIELD_ADMIN_API_KEY must be set separately in production (RBAC)."
                 )
-            if proxy_key == admin_key:
+            if admin_key in proxy_keys.values():
                 raise ValueError(
-                    "LLM_SHIELD_ADMIN_API_KEY must be distinct from LLM_SHIELD_API_KEY."
+                    "LLM_SHIELD_ADMIN_API_KEY must be distinct from every proxy key "
+                    "(LLM_SHIELD_API_KEY, LLM_SHIELD_PROXY_KEYS)."
                 )
             if self.ip_hash_salt.get_secret_value().strip() in ("", "llm-shield-dev-ip-salt"):
                 raise ValueError(
                     "LLM_SHIELD_IP_HASH_SALT must be customized when LLM_SHIELD_ENV=production."
                 )
         return self
+
+    def named_proxy_keys(self) -> dict[str, str]:
+        """Return proxy keys by name: `api_key` as "default", plus every `proxy_keys` entry.
+
+        Raises ValueError on a malformed entry, an invalid or duplicate name, or a key shared
+        by two names (the key name must identify exactly one client).
+        """
+        keys: dict[str, str] = {}
+        default_key = self.api_key.get_secret_value().strip()
+        if default_key:
+            keys[DEFAULT_KEY_NAME] = default_key
+        raw = self.proxy_keys.get_secret_value()
+        for entry in (part.strip() for part in raw.split(",")):
+            if not entry:
+                continue
+            name, sep, key = entry.partition(":")
+            name, key = name.strip(), key.strip()
+            if not sep or not key:
+                raise ValueError(
+                    "LLM_SHIELD_PROXY_KEYS entries must look like name:key "
+                    f"(entry for name {name!r} has no key)."
+                )
+            if not _KEY_NAME_RE.fullmatch(name):
+                raise ValueError(
+                    f"Invalid proxy key name {name!r}: use 1-64 letters, digits, '.', '_' or '-'."
+                )
+            if name in keys:
+                raise ValueError(f"Proxy key name {name!r} is defined twice.")
+            if key in keys.values():
+                raise ValueError(f"Proxy key {name!r} reuses the key of another name.")
+            keys[name] = key
+        return keys
+
+    def rate_limit_overrides(self) -> dict[str, int]:
+        """Parse `rate_limit_per_key` ("name:limit,...") into per-key requests per minute."""
+        overrides: dict[str, int] = {}
+        for entry in (part.strip() for part in self.rate_limit_per_key.split(",")):
+            if not entry:
+                continue
+            name, _, raw_limit = entry.partition(":")
+            try:
+                limit = int(raw_limit.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"LLM_SHIELD_RATE_LIMIT_PER_KEY entry {entry!r} must look like name:integer."
+                ) from exc
+            if limit < 0:
+                raise ValueError(f"Rate limit for {name.strip()!r} must be >= 0.")
+            overrides[name.strip()] = limit
+        return overrides
+
+    def rate_limit_fail_open(self) -> bool:
+        """Return True if requests pass when the shared rate-limit backend is unreachable."""
+        if self.rate_limit_backend_failure == "auto":
+            return self.env != "production"
+        return self.rate_limit_backend_failure == "allow"
 
     def effective_admin_key(self) -> str:
         """Return admin API key (in development, falls back to proxy api_key if unset)."""

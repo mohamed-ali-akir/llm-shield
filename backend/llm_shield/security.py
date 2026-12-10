@@ -1,13 +1,19 @@
-"""HTTP security middleware: bounded IP rate limit, chunked-safe 413 guard, headers, Request-ID."""
+"""HTTP security layer: named proxy keys, per-key rate limit, 413 guard, headers, Request-ID."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import logging
 import re
 import threading
 import time
 import uuid
 from collections import deque
-from typing import Any
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -15,15 +21,92 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from llm_shield.config import Settings
+
+logger = logging.getLogger("llm_shield.security")
+
+_BEARER_PREFIX = "Bearer "
+
+
+def _token_digest(authorization: str | None) -> bytes | None:
+    if not authorization or not authorization.startswith(_BEARER_PREFIX):
+        return None
+    token = authorization[len(_BEARER_PREFIX) :]
+    if not token:
+        return None
+    return hashlib.sha256(token.encode("utf-8")).digest()
+
+
+class ProxyKeyRing:
+    """Named proxy keys plus the admin key, compared in constant time.
+
+    Keys are stored as SHA-256 digests, so every comparison runs on equal-length values, and
+    every key is compared on each lookup: the time taken does not reveal which key matched.
+    """
+
+    def __init__(self, keys: Mapping[str, str], admin_key: str = "") -> None:
+        self._digests = [
+            (name, hashlib.sha256(key.encode("utf-8")).digest()) for name, key in keys.items()
+        ]
+        self._admin = hashlib.sha256(admin_key.encode("utf-8")).digest() if admin_key else None
+
+    @classmethod
+    def from_settings(cls, cfg: Settings) -> ProxyKeyRing:
+        return cls(cfg.named_proxy_keys(), admin_key=cfg.effective_admin_key())
+
+    @property
+    def is_open(self) -> bool:
+        """True when no proxy key is configured (development only: production refuses it)."""
+        return not self._digests
+
+    def identify(self, authorization: str | None) -> str | None:
+        """Return the name of the proxy key in an `Authorization: Bearer` header, if any."""
+        digest = _token_digest(authorization)
+        if digest is None:
+            return None
+        found: str | None = None
+        for name, expected in self._digests:
+            if hmac.compare_digest(digest, expected) and found is None:
+                found = name
+        return found
+
+    def is_admin(self, authorization: str | None) -> bool:
+        digest = _token_digest(authorization)
+        if digest is None or self._admin is None:
+            return False
+        return hmac.compare_digest(digest, self._admin)
+
+    def authorize(self, request: Request, authorization: str | None) -> bool:
+        """Proxy-endpoint check: record the key name on `request.state` and say if it may pass."""
+        name = self.identify(authorization)
+        request.state.api_key_name = name
+        return name is not None or self.is_open
+
+
+class RateLimitBackendError(Exception):
+    """The shared rate-limit backend could not be reached or answered with an error."""
+
+
+class RateLimiter(Protocol):
+    async def hit(self, bucket: str, limit: int | None = None) -> bool:
+        """Count one request in `bucket`; False if it exceeds `limit` requests per minute."""
+        ...
+
 
 class SlidingWindowRateLimiter:
-    """Thread-safe bounded sliding-window rate limiter keyed strictly by client IP."""
+    """Thread-safe bounded sliding-window rate limiter, in memory (one counter per worker)."""
 
-    def __init__(self, max_per_minute: int = 120, max_keys: int = 10_000) -> None:
+    def __init__(
+        self,
+        max_per_minute: int = 120,
+        max_keys: int = 10_000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._limit = max(0, max_per_minute)
         self._max_keys = max(100, max_keys)
         self._buckets: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
+        self._clock = clock
 
     def _evict_stale(self, cutoff: float) -> None:
         stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff]
@@ -38,22 +121,122 @@ class SlidingWindowRateLimiter:
             for key, _ in oldest[: len(self._buckets) - self._max_keys + 1]:
                 del self._buckets[key]
 
-    def allow(self, client_ip: str) -> bool:
-        """Return True if request is allowed for client_ip, False if rate-limited."""
-        if self._limit <= 0:
+    def allow(self, bucket: str, limit: int | None = None) -> bool:
+        """Return True if the request is allowed for `bucket`, False if rate-limited."""
+        max_requests = self._limit if limit is None else limit
+        if max_requests <= 0:
             return True
-        now = time.monotonic()
+        now = self._clock()
         cutoff = now - 60.0
         with self._lock:
-            if client_ip not in self._buckets and len(self._buckets) >= self._max_keys:
+            if bucket not in self._buckets and len(self._buckets) >= self._max_keys:
                 self._evict_stale(cutoff)
-            bucket = self._buckets.setdefault(client_ip, deque())
-            while bucket and bucket[0] < cutoff:
-                bucket.popleft()
-            if len(bucket) >= self._limit:
+            window = self._buckets.setdefault(bucket, deque())
+            while window and window[0] < cutoff:
+                window.popleft()
+            if len(window) >= max_requests:
                 return False
-            bucket.append(now)
+            window.append(now)
             return True
+
+    async def hit(self, bucket: str, limit: int | None = None) -> bool:
+        return self.allow(bucket, limit)
+
+
+# Atomic sliding window on a sorted set: drop entries older than the window, refuse if the
+# window is full (a refused request is not recorded), else record this request.
+_SLIDING_WINDOW_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+if redis.call('ZCARD', key) >= limit then
+  return 0
+end
+redis.call('ZADD', key, now, ARGV[4])
+redis.call('PEXPIRE', key, window)
+return 1
+"""
+
+
+def _redis_client_from_url(url: str) -> Any:
+    import redis.asyncio as aioredis
+
+    return aioredis.from_url(
+        url,
+        socket_connect_timeout=0.5,
+        socket_timeout=0.5,
+        health_check_interval=30,
+    )
+
+
+class RedisRateLimiter:
+    """Sliding-window rate limiter shared by every worker and replica through Redis."""
+
+    def __init__(
+        self,
+        client: Any,
+        default_limit: int = 120,
+        prefix: str = "llm_shield:rl:",
+        window_s: float = 60.0,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        from redis.exceptions import RedisError
+
+        self._client = client
+        self._script = client.register_script(_SLIDING_WINDOW_LUA)
+        self._limit = max(0, default_limit)
+        self._prefix = prefix
+        self._window_ms = int(window_s * 1000)
+        self._clock = clock
+        self._errors: tuple[type[BaseException], ...] = (RedisError, OSError)
+
+    async def hit(self, bucket: str, limit: int | None = None) -> bool:
+        max_requests = self._limit if limit is None else limit
+        if max_requests <= 0:
+            return True
+        now_ms = int(self._clock() * 1000)
+        try:
+            allowed = await self._script(
+                keys=[self._prefix + bucket],
+                args=[now_ms, self._window_ms, max_requests, f"{now_ms}-{uuid.uuid4().hex}"],
+            )
+        except self._errors as exc:
+            raise RateLimitBackendError(type(exc).__name__) from exc
+        return bool(allowed)
+
+
+def build_rate_limiter(cfg: Settings) -> RateLimiter:
+    """Redis backend when `redis_url` is set, in-memory (per worker) otherwise."""
+    url = cfg.redis_url.get_secret_value().strip()
+    if url:
+        return RedisRateLimiter(
+            _redis_client_from_url(url), default_limit=cfg.rate_limit_per_minute
+        )
+    return SlidingWindowRateLimiter(max_per_minute=cfg.rate_limit_per_minute)
+
+
+@dataclass(frozen=True)
+class RateLimitPolicy:
+    """Requests per minute: default, per-key overrides, and behaviour when the backend fails."""
+
+    default_per_minute: int | None = None
+    per_key: Mapping[str, int] = field(default_factory=dict)
+    fail_open: bool = True
+
+    @classmethod
+    def from_settings(cls, cfg: Settings) -> RateLimitPolicy:
+        return cls(
+            default_per_minute=cfg.rate_limit_per_minute,
+            per_key=cfg.rate_limit_overrides(),
+            fail_open=cfg.rate_limit_fail_open(),
+        )
+
+    def limit_for(self, key_name: str | None) -> int | None:
+        if key_name is not None and key_name in self.per_key:
+            return self.per_key[key_name]
+        return self.default_per_minute
 
 
 class MaxBodySizeMiddleware:
@@ -125,15 +308,24 @@ _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class SecurityMiddleware(BaseHTTPMiddleware):
-    """Inject security headers, sanitized X-Request-ID, and enforce IP rate limiting (429)."""
+    """Inject security headers and X-Request-ID, identify the key, enforce the rate limit.
+
+    The rate-limit bucket is the proxy key name when the request carries a valid proxy key,
+    "admin" for the admin key, and the client IP otherwise, so forged keys share their IP's
+    bucket and cannot be rotated to escape the limit.
+    """
 
     def __init__(
         self,
         app: Any,
-        rate_limiter: SlidingWindowRateLimiter | None = None,
+        rate_limiter: RateLimiter | None = None,
+        keyring: ProxyKeyRing | None = None,
+        limits: RateLimitPolicy | None = None,
     ) -> None:
         super().__init__(app)
         self._rate_limiter = rate_limiter
+        self._keyring = keyring or ProxyKeyRing({})
+        self._limits = limits or RateLimitPolicy()
 
     @staticmethod
     def _apply_security_headers(response: Response, req_id: str) -> Response:
@@ -151,6 +343,45 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         )
         return response
 
+    def _bucket(self, request: Request, key_name: str | None) -> tuple[str, int | None]:
+        if key_name is not None:
+            return f"key:{key_name}", self._limits.limit_for(key_name)
+        if self._keyring.is_admin(request.headers.get("Authorization")):
+            return "admin", self._limits.limit_for(None)
+        client_ip = request.client.host if request.client else "unknown"
+        return f"ip:{client_ip}", self._limits.limit_for(None)
+
+    async def _rate_limited_response(
+        self, request: Request, rate_limiter: RateLimiter, key_name: str | None
+    ) -> Response | None:
+        bucket, limit = self._bucket(request, key_name)
+        try:
+            allowed = await rate_limiter.hit(bucket, limit)
+        except RateLimitBackendError as exc:
+            logger.error(
+                json.dumps(
+                    {
+                        "event": "rate_limit_backend_error",
+                        "error": str(exc),
+                        "fail_open": self._limits.fail_open,
+                    }
+                )
+            )
+            if self._limits.fail_open:
+                return None
+            return JSONResponse(
+                status_code=503,
+                content={"error": "Rate limiter unavailable. Please retry later."},
+                headers={"Retry-After": "5"},
+            )
+        if allowed:
+            return None
+        return JSONResponse(
+            status_code=429,
+            content={"error": "Rate limit exceeded. Please retry later."},
+            headers={"Retry-After": "60"},
+        )
+
     async def dispatch(
         self,
         request: Request,
@@ -161,17 +392,14 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             incoming_id if _SAFE_REQUEST_ID_RE.fullmatch(incoming_id) else uuid.uuid4().hex[:16]
         )
         request.state.request_id = req_id
+        key_name = self._keyring.identify(request.headers.get("Authorization"))
+        request.state.api_key_name = key_name
 
         path = request.url.path
         if self._rate_limiter is not None and (path.startswith("/v1/") or path.startswith("/api/")):
-            client_ip = request.client.host if request.client else "unknown"
-            if not self._rate_limiter.allow(client_ip):
-                resp = JSONResponse(
-                    status_code=429,
-                    content={"error": "Rate limit exceeded. Please retry later."},
-                    headers={"Retry-After": "60"},
-                )
-                return self._apply_security_headers(resp, req_id)
+            refused = await self._rate_limited_response(request, self._rate_limiter, key_name)
+            if refused is not None:
+                return self._apply_security_headers(refused, req_id)
 
         response = await call_next(request)
         return self._apply_security_headers(response, req_id)
