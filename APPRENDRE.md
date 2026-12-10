@@ -72,3 +72,27 @@ Exporter un modèle vers **ONNX** ne suffit pas : il faut toujours écrire un **
    - *Piste de réponse* : un détecteur naïf basé uniquement sur des mots-clés bloquerait des utilisateurs légitimes (ex. un développeur qui demande comment sécuriser son app). Les *hard negatives* mesurent la vraie capacité de généralisation et le taux de faux positifs.
 2. **Pourquoi utiliser `onnxruntime` en production plutôt que de sérialiser le pipeline `scikit-learn` avec `pickle` / `joblib` ?**
    - *Piste de réponse* : `pickle` présente un risque d'exécution de code arbitraire au chargement et dépend de la version exacte de Python/scikit-learn. ONNX est un format portable, sûr, indépendant du langage et optimisé pour l'inférence CPU.
+
+---
+
+## J4 — Proxy HTTP asynchrone (OpenAI & Ollama, streaming SSE) & audit SQLite
+
+### Choix techniques et alternatives écartées
+1. **API drop-in compatible OpenAI (`/v1/chat/completions`) et Ollama (`/api/chat`)**
+   - *Choix* : respecter exactement le format de requête/réponse (y compris le streaming Server-Sent Events `data: {...}\n\ndata: [DONE]\n\n`) pour que n'importe quelle application existante s'intègre en changeant une seule ligne (`base_url`).
+   - *Alternative écartée* : inventer un SDK propriétaire obligeant les développeurs à réécrire leurs appels LLM.
+2. **`StreamingUnmasker` avec tampon glissant sur `[` pour le streaming SSE**
+   - *Choix* : lorsqu'un LLM renvoie `[EMAIL_1]` découpé sur plusieurs chunks (`"[EMA"` puis `"IL_1]"`), le tampon retient uniquement la fin à partir du dernier `[` (jusqu'à 32 caractères) avant de démasquer et flusher.
+   - *Alternative écartée* : désactiver le streaming ou tout mettre en mémoire jusqu'à la fin (ce qui détruirait le temps au premier token / TTFT).
+3. **Double masquage pour le journal d'audit SQLite (mode WAL)**
+   - *Choix* : même lorsqu'une entité est en mode `block` (ex. `api_key`) ou `log` (ex. `ipv4`), l'aperçu enregistré dans SQLite passe par un masqueur complet (`mask_types=None`).
+   - *Alternative écartée* : réutiliser le prompt destiné au LLM pour le log (qui contiendrait encore les entités `block` ou `log` en clair).
+
+### Leçon clé
+Sur un pare-feu de sécurité, le journal d'audit est souvent la **première source de fuite accidentelle** : il doit être testé explicitement en ouvrant directement le fichier SQLite pour vérifier qu'aucune PII ni clé API n'y figure en clair.
+
+### Questions d'entretien / auto-test (J4)
+1. **Quel problème pose le démasquage PII sur un flux SSE (Server-Sent Events) et comment le résoudre sans casser la latence ?**
+   - *Piste de réponse* : un placeholder `[IBAN_1]` peut être coupé entre deux tokens/chunks réseau. Il faut un petit tampon qui ne retient le flux que lorsqu'un `[` ouvert sans `]` fermé apparaît en fin de chunk, tout en flushant le reste immédiatement.
+2. **Pourquoi activer `PRAGMA journal_mode=WAL` sur SQLite dans une API FastAPI ?**
+   - *Piste de réponse* : le mode Write-Ahead Logging permet aux lecteurs (ex. le dashboard qui interroge `/api/v1/logs` et `/api/v1/stats`) de lire sans bloquer les écrivains (les requêtes proxy qui insèrent des événements), tout en protégeant les écritures concurrentes par un verrou.

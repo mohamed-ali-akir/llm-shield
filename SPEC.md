@@ -67,7 +67,7 @@ Construire un pare-feu open-source et un banc de Red-Teaming pour applications L
 - Dépend de : J2
 - Point sensible : séparation stricte train/eval (zéro data leakage) et faux positifs sur prompts légitimes techniques.
 
-### [ ] J4 — Proxy HTTP asynchrone (OpenAI & Ollama, streaming SSE) & audit SQLite
+### [x] J4 — Proxy HTTP asynchrone (OpenAI & Ollama, streaming SSE) & audit SQLite
 - Livrable : proxy FastAPI (`/v1/chat/completions`, `/api/chat`, `/v1/models`, `/health`), backends `mock` / `openai` / `ollama` avec streaming SSE, stockage d'audit SQLite anonymisé, API `/api/v1/inspect`, `/api/v1/logs`, `/api/v1/stats`, `/api/v1/policy`, tests d'intégration bout en bout, section J4 dans `APPRENDRE.md`.
 - Critères vérifiables : requêtes normales et streaming SSE passent avec masquage/démasquage, injections bloquées avec réponse structurée, aucune PII en clair dans la base SQLite, `make check` au vert.
 - Commande de vérification : `make check`
