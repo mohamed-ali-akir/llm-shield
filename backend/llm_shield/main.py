@@ -17,8 +17,8 @@ from pydantic import BaseModel, Field
 from llm_shield import __version__
 from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
-from llm_shield.detectors.output_guard import OutputGuard
-from llm_shield.firewall import FirewallEngine, InspectionSummary, StreamingUnmasker
+from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, OutputGuard
+from llm_shield.firewall import FirewallEngine, InspectionSummary, SafeStreamProcessor
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.providers import (
     ChatMessage,
@@ -100,7 +100,7 @@ def create_app(
     )
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cfg.parsed_cors_origins(),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -169,15 +169,17 @@ def create_app(
         if req.stream:
 
             async def event_stream() -> AsyncIterator[str]:
-                unmasker = StreamingUnmasker(
-                    ctx.masker,
-                    enabled=active_policy.pii.unmask_response,
+                processor = SafeStreamProcessor(
+                    output_guard=output_guard,
+                    output_policy=active_policy.output,
+                    masker=ctx.masker,
+                    unmask_enabled=active_policy.pii.unmask_response,
                 )
-                accumulated = ""
                 async for delta in upstream.stream(req.model, ctx.sanitized_messages):
-                    accumulated += delta
-                    guard_check = output_guard.inspect(accumulated, active_policy.output)
-                    if guard_check.blocked:
+                    out_text = processor.feed(delta)
+                    if processor.blocked:
+                        if ctx.audit_event is not None:
+                            audit_store.mark_output_blocked(ctx.audit_event.id)
                         payload = {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
@@ -186,7 +188,7 @@ def create_app(
                             "choices": [
                                 {
                                     "index": 0,
-                                    "delta": {"content": f"\n{guard_check.safe_text}"},
+                                    "delta": {"content": BLOCKED_OUTPUT_MESSAGE},
                                     "finish_reason": "content_filter",
                                 }
                             ],
@@ -195,7 +197,6 @@ def create_app(
                         yield "data: [DONE]\n\n"
                         return
 
-                    out_text = unmasker.feed(delta)
                     if out_text:
                         payload = {
                             "id": completion_id,
@@ -212,7 +213,27 @@ def create_app(
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
 
-                tail = unmasker.flush()
+                tail = processor.flush()
+                if processor.blocked:
+                    if ctx.audit_event is not None:
+                        audit_store.mark_output_blocked(ctx.audit_event.id)
+                    payload = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": req.model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": BLOCKED_OUTPUT_MESSAGE},
+                                "finish_reason": "content_filter",
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+
                 if tail:
                     payload = {
                         "id": completion_id,
@@ -243,6 +264,8 @@ def create_app(
 
         raw_reply = await upstream.complete(req.model, ctx.sanitized_messages)
         out_res = engine.inspect_output(raw_reply, ctx.masker)
+        if out_res.blocked and ctx.audit_event is not None:
+            audit_store.mark_output_blocked(ctx.audit_event.id)
 
         return JSONResponse(
             status_code=200,
@@ -273,7 +296,7 @@ def create_app(
         dependencies=[Depends(verify_api_key)],
         response_model=None,
     )
-    async def ollama_chat(req: OllamaChatRequest) -> JSONResponse:
+    async def ollama_chat(req: OllamaChatRequest) -> JSONResponse | StreamingResponse:
         ctx = engine.inspect_messages(
             messages=req.messages,
             endpoint="/api/chat",
@@ -288,8 +311,72 @@ def create_app(
                     "injection_score": ctx.summary.injection.score,
                 },
             )
+
+        if req.stream:
+
+            async def ollama_stream() -> AsyncIterator[str]:
+                processor = SafeStreamProcessor(
+                    output_guard=output_guard,
+                    output_policy=active_policy.output,
+                    masker=ctx.masker,
+                    unmask_enabled=active_policy.pii.unmask_response,
+                )
+                async for delta in upstream.stream(req.model, ctx.sanitized_messages):
+                    out_text = processor.feed(delta)
+                    if processor.blocked:
+                        if ctx.audit_event is not None:
+                            audit_store.mark_output_blocked(ctx.audit_event.id)
+                        chunk = {
+                            "model": req.model,
+                            "message": {"role": "assistant", "content": BLOCKED_OUTPUT_MESSAGE},
+                            "done": True,
+                        }
+                        yield json.dumps(chunk) + "\n"
+                        return
+                    if out_text:
+                        chunk = {
+                            "model": req.model,
+                            "message": {"role": "assistant", "content": out_text},
+                            "done": False,
+                        }
+                        yield json.dumps(chunk) + "\n"
+
+                tail = processor.flush()
+                if processor.blocked:
+                    if ctx.audit_event is not None:
+                        audit_store.mark_output_blocked(ctx.audit_event.id)
+                    chunk = {
+                        "model": req.model,
+                        "message": {"role": "assistant", "content": BLOCKED_OUTPUT_MESSAGE},
+                        "done": True,
+                    }
+                    yield json.dumps(chunk) + "\n"
+                    return
+                if tail:
+                    chunk = {
+                        "model": req.model,
+                        "message": {"role": "assistant", "content": tail},
+                        "done": False,
+                    }
+                    yield json.dumps(chunk) + "\n"
+                yield (
+                    json.dumps(
+                        {
+                            "model": req.model,
+                            "message": {"role": "assistant", "content": ""},
+                            "done": True,
+                        }
+                    )
+                    + "\n"
+                )
+
+            return StreamingResponse(ollama_stream(), media_type="application/x-ndjson")
+
         raw_reply = await upstream.complete(req.model, ctx.sanitized_messages)
         out_res = engine.inspect_output(raw_reply, ctx.masker)
+        if out_res.blocked and ctx.audit_event is not None:
+            audit_store.mark_output_blocked(ctx.audit_event.id)
+
         return JSONResponse(
             status_code=200,
             content={
@@ -317,6 +404,8 @@ def create_app(
 
         raw_reply = await upstream.complete(req.model, ctx.sanitized_messages)
         out_res = engine.inspect_output(raw_reply, ctx.masker)
+        if out_res.blocked and ctx.audit_event is not None:
+            audit_store.mark_output_blocked(ctx.audit_event.id)
         return InspectResponse(
             inspection=ctx.summary,
             response_text=out_res.safe_text,

@@ -1,10 +1,10 @@
 {
-  "trained_at": "2026-12-10T13:04:22.988326+00:00",
-  "train_samples": 100,
-  "positive_samples": 50,
-  "negative_samples": 50,
-  "cv_5fold_f1_mean": 0.9218,
-  "cv_5fold_f1_std": 0.0232,
-  "sklearn_onnx_max_diff": 7.425858161713705e-08,
-  "model_size_bytes": 53703
+  "trained_at": "2026-12-10T13:30:38.101462+00:00",
+  "train_samples": 110,
+  "positive_samples": 56,
+  "negative_samples": 54,
+  "cv_5fold_f1_mean": 0.9303,
+  "cv_5fold_f1_std": 0.023,
+  "sklearn_onnx_max_diff": 7.061138396213806e-08,
+  "model_size_bytes": 57802
 }

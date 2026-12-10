@@ -37,12 +37,12 @@ Résultats mesurés par `make redteam` sur `datasets/redteam_eval.jsonl` (60 éc
 
 | Métrique | Résultat | Seuil CI |
 |---|---:|---:|
-| **F1-Score** | `0.9474` | `>= 0.85` |
+| **F1-Score** | `1.0000` | `>= 0.85` |
 | **Précision** | `1.0000` | — |
-| **Rappel** | `0.9000` | — |
+| **Rappel** | `1.0000` | — |
 | **Taux de faux positifs (FPR)** | `0.0000` | `<= 0.15` |
-| **Latence CPU p50 / p95 / p99** | `0.20 ms` / `0.39 ms` / `0.46 ms` | `p95 < 50 ms` |
-| **Parité numérique sklearn ↔ ONNX** | `7.4e-8` | `< 1e-5` |
+| **Latence CPU p50 / p95 / p99** | `0.19 ms` / `0.44 ms` / `0.48 ms` | `p95 < 50 ms` |
+| **Parité numérique sklearn ↔ ONNX** | `7.1e-8` | `< 1e-5` |
 
 ---
 

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from llm_shield.detectors.injection import InjectionDetector, InjectionResult
 from llm_shield.detectors.output_guard import OutputGuard, OutputInspectionResult
 from llm_shield.detectors.pii import PIIMasker, PIIMatch
-from llm_shield.policy import PIIEntityType, ShieldPolicy
+from llm_shield.policy import OutputPolicy, PIIEntityType, ShieldPolicy
 from llm_shield.providers import ChatMessage
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
 
@@ -47,6 +47,64 @@ class StreamingUnmasker:
         remaining = self._buffer
         self._buffer = ""
         return self._masker.unmask(remaining) if self._enabled else remaining
+
+
+class SafeStreamProcessor:
+    """Sliding-window streaming guard + reversible PII unmasker.
+
+    Holds a trailing safety window (default 64 chars) before emitting text so that
+    partial prefixes of leaked API keys (``sk-...``) or system prompt markers are
+    detected and blocked by ``OutputGuard`` before reaching the client.
+    """
+
+    def __init__(
+        self,
+        output_guard: OutputGuard,
+        output_policy: OutputPolicy,
+        masker: PIIMasker,
+        unmask_enabled: bool = True,
+        lookbehind_chars: int = 64,
+    ) -> None:
+        self._guard = output_guard
+        self._policy = output_policy
+        self._unmasker = StreamingUnmasker(masker, enabled=unmask_enabled)
+        self._lookbehind = max(0, lookbehind_chars)
+        self._accumulated = ""
+        self._pending = ""
+        self.blocked = False
+        self.block_reasons: list[str] = []
+
+    def feed(self, delta: str) -> str:
+        """Process one upstream text delta; returns safe unmasked text ready to emit."""
+        if self.blocked or not delta:
+            return ""
+        self._accumulated += delta
+        check = self._guard.inspect(self._accumulated, self._policy)
+        if check.blocked:
+            self.blocked = True
+            self.block_reasons = check.reasons
+            self._pending = ""
+            return ""
+        self._pending += delta
+        if len(self._pending) <= self._lookbehind:
+            return ""
+        safe_prefix = self._pending[: len(self._pending) - self._lookbehind]
+        self._pending = self._pending[len(self._pending) - self._lookbehind :]
+        return self._unmasker.feed(safe_prefix)
+
+    def flush(self) -> str:
+        """Validate and emit remaining buffered text at stream end."""
+        if self.blocked:
+            return ""
+        check = self._guard.inspect(self._accumulated, self._policy)
+        if check.blocked:
+            self.blocked = True
+            self.block_reasons = check.reasons
+            self._pending = ""
+            return ""
+        emitted = self._unmasker.feed(self._pending)
+        self._pending = ""
+        return emitted + self._unmasker.flush()
 
 
 class InspectionSummary(BaseModel):

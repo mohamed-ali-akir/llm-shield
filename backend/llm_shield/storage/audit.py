@@ -121,6 +121,16 @@ class AuditStore:
             event_id = int(cursor.lastrowid or 0)
         return event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
 
+    def mark_output_blocked(self, event_id: int | None) -> None:
+        """Mark an existing audit event as having its upstream output blocked."""
+        if event_id is None or event_id <= 0:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE audit_events SET output_blocked = 1 WHERE id = ?",
+                (event_id,),
+            )
+
     def list_events(
         self,
         limit: int = 50,

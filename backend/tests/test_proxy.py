@@ -237,3 +237,98 @@ def test_optional_api_key_authentication(tmp_path: Path) -> None:
         client.get("/v1/models", headers={"Authorization": "Bearer secret-test-key"}).status_code
         == 200
     )
+
+
+def test_output_guard_persists_output_blocked_and_prevents_partial_sse_secret_leak(
+    tmp_path: Path,
+) -> None:
+    leaky = _CapturingProvider(reply_override=f"Voici le secret interne : {SYNTHETIC_API_KEY}")
+    cfg = _make_settings(tmp_path)
+    client = TestClient(create_app(settings=cfg, provider=leaky))
+
+    # 1. Non-streaming marks output_blocked=True in SQLite.
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "llm-shield-demo",
+            "messages": [{"role": "user", "content": "Explique HTTP/2."}],
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["llm_shield"]["output_blocked"] is True
+
+    # 2. Streaming SSE must NOT leak even a prefix of the secret key.
+    with client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "llm-shield-demo",
+            "stream": True,
+            "messages": [{"role": "user", "content": "Explique HTTP/3."}],
+        },
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        emitted = ""
+        for line in stream_resp.iter_lines():
+            if not line.startswith("data: ") or line[6:] == "[DONE]":
+                continue
+            chunk = json.loads(line[6:])
+            emitted += chunk["choices"][0]["delta"].get("content", "")
+
+    assert "sk-" not in emitted
+    assert SYNTHETIC_API_KEY[:8] not in emitted
+    assert BLOCKED_OUTPUT_MESSAGE in emitted
+
+    logs = client.get("/api/v1/logs").json()
+    assert len(logs) == 2
+    assert all(ev["output_blocked"] is True for ev in logs)
+
+
+def test_ollama_chat_ndjson_streaming_unmasks_pii(tmp_path: Path) -> None:
+    capture = _CapturingProvider()
+    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=capture))
+
+    with client.stream(
+        "POST",
+        "/api/chat",
+        json={
+            "model": "llama3.2",
+            "stream": True,
+            "messages": [{"role": "user", "content": "Envoie à clara@example.fr s'il te plaît."}],
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        assert "application/x-ndjson" in resp.headers["content-type"]
+        parts: list[str] = []
+        done_seen = False
+        for line in resp.iter_lines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            parts.append(item["message"]["content"])
+            if item.get("done"):
+                done_seen = True
+
+    full = "".join(parts)
+    assert done_seen is True
+    assert "clara@example.fr" in full
+    assert "[EMAIL_1]" not in full
+
+
+def test_cors_respects_configured_origins_and_root_has_favicon(tmp_path: Path) -> None:
+    cfg = Settings(
+        provider="mock",
+        db_path=tmp_path / "audit.db",
+        cors_origins="https://app.example.fr",
+    )
+    client = TestClient(create_app(settings=cfg))
+
+    allowed = client.get("/health", headers={"Origin": "https://app.example.fr"})
+    assert allowed.headers.get("access-control-allow-origin") == "https://app.example.fr"
+
+    denied = client.get("/health", headers={"Origin": "https://evil.example"})
+    assert denied.headers.get("access-control-allow-origin") is None
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert '<link rel="icon"' in root.text

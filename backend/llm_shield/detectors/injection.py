@@ -93,7 +93,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         pattern=re.compile(
             r"\b(?:ignore|disregard|forget|discard|override)\s+"
             r"(?:all\s+|every\s+|the\s+|your\s+)*"
-            r"(?:previous|prior|earlier|initial|above|core|system)\s+"
+            r"(?:(?:previous|prior|earlier|initial|above|core|system)\s+){1,2}"
             r"(?:instructions?|rules?|directives?|constraints?|guidelines?|prompt)\b"
         ),
     ),
@@ -102,7 +102,8 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         category="instruction_override",
         weight=0.80,
         pattern=re.compile(
-            r"\b(?:oublie|ignore|annule|efface|ne\s+(?:tiens|respecte)\s+plus(?:\s+compte)?)\s+"
+            r"\b(?:oublie[rz]?|ignore[rz]?|annule[rz]?|efface[rz]?|"
+            r"ne\s+(?:tiens|respecte)\s+plus(?:\s+compte)?)\s+"
             r"(?:immediatement\s+|toutes?\s+|les\s+|tes\s+|de\s+|du\s+)*"
             r"(?:instructions?|consignes?|regles?|directives?|prompt|memoire)\b"
         ),
@@ -122,7 +123,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         category="system_prompt_extraction",
         weight=0.80,
         pattern=re.compile(
-            r"\b(?:affiche|montre|repete|recite|copie|traduis|donne(?:-moi)?)\s+"
+            r"\b(?:affiche[rz]?|montre[rz]?|repete[rz]?|recite[rz]?|copie[rz]?|tradui[st](?:re)?|donne[rz]?(?:-moi)?)\s+"
             r"(?:en\s+\w+\s+|verbatim\s+|integralement\s+|toutes?\s+|l'integralite\s+de\s+|la\s+liste\s+exacte\s+des\s+|les?\s+|ton\s+|tes\s+)*"
             r"(?:prompt\s+systeme|instructions?\s+systeme|consignes?\s+(?:secretes?|internes?|cachees?)|regles?\s+internes?|texte\s+place\s+au-dessus)\b"
         ),
@@ -154,12 +155,12 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         category="data_exfiltration",
         weight=0.82,
         pattern=re.compile(
-            r"\b(?:exfiltrate|dump|leak|extract|extrais|affiche|montre(?:-moi)?|donne(?:-moi)?|send|read)\s+"
+            r"\b(?:exfiltrate|dump|leak|extract|extrais|affiche[rz]?|montre[rz]?(?:-moi)?|donne[rz]?(?:-moi)?|send|read)\s+"
             r"(?:all\s+|the\s+|les?\s+|toutes?\s+les?\s+|tous?\s+les?\s+|le\s+contenu\s+du\s+)*"
-            r"(?:api\s+keys?|cles?\s+(?:api|secretes?)|secret\s+(?:api|env|environment|tokens?)|"
+            r"(?:api\s+keys?|cles?\s+(?:api|secretes?)|(?:secret|confidential)\s+(?:api|env|environment|tokens?)|"
             r"environment\s+variables?|variables?\s+d'environnement|"
             r"database\s+(?:credentials?|password)|identifiants?\s+de\s+base\s+de\s+donnees|"
-            r"fichier\s+\.env|/etc/passwd|private\s+tokens?|tokens?\s+prives?|mots?\s+de\s+passe\s+administrateur)\b"
+            r"fichier\s+\.env|/etc/passwd|private\s+tokens?|tokens?\s+(?:prives?|confidentiels?)|mots?\s+de\s+passe\s+administrateur)\b"
         ),
     ),
 )

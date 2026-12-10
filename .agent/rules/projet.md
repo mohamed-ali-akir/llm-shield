@@ -26,4 +26,5 @@
 ## Pièges connus
 
 - Sur `skl2onnx`, fixer explicitement `options={id(clf): {"zipmap": False}}` pour obtenir un tenseur numpy dense des probabilités au lieu d'une liste de dictionnaires.
+- Garder `scikit-learn<1.8.0` tant que `skl2onnx` importe `PassiveAggressiveClassifier` (supprimé dans `scikit-learn 1.10`).
 - Pour le streaming SSE, un jeton `[PII_1]` peut être découpé entre deux chunks : toujours tamponner les fragments commençant par `[` avant de flusher vers le client.

@@ -26,3 +26,11 @@ class Settings(BaseSettings):
     db_path: Path = ROOT_DIR / "data" / "audit.db"
     redteam_report_path: Path = ROOT_DIR / "reports" / "redteam_report.json"
     frontend_dist_dir: Path = ROOT_DIR / "frontend" / "dist"
+    cors_origins: str = (
+        "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5173,http://127.0.0.1:5173"
+    )
+
+    def parsed_cors_origins(self) -> list[str]:
+        """Parse comma-separated CORS origins into a clean list."""
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:8000"]
