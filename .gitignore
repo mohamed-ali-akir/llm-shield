@@ -26,6 +26,11 @@ data/
 *.db
 *.sqlite3
 
+# Training environment and model artifacts (published as GitHub release assets)
+.venv-train/
+models/injection_e5*
+models/work/
+
 # Generated build / OS artifacts
 .DS_Store
 Thumbs.db
