@@ -1,0 +1,45 @@
+# LLM-Shield et le RGPD
+
+Ce document décrit les données personnelles que LLM-Shield traite, ce qu'il conserve, et ce que l'entreprise qui l'installe doit faire de son côté. Il ne remplace pas l'avis de votre délégué à la protection des données.
+
+## Rôles
+
+LLM-Shield est installé et exploité par l'entreprise cliente, sur son infrastructure. L'entreprise est **responsable du traitement** au sens de l'article 4 du RGPD. LLM-Shield n'envoie aucune donnée à son éditeur : pas de télémétrie, pas d'appel réseau autre que l'amont LLM configuré.
+
+Si un prestataire assure l'installation ou le support avec un accès aux serveurs, il agit en **sous-traitant** (article 28) : un contrat de sous-traitance est nécessaire.
+
+## Données qui transitent
+
+| Donnée | Où elle va | Protection |
+|---|---|---|
+| Messages des utilisateurs (texte, images, résultats d'outils) | Traités en mémoire, puis envoyés à l'amont LLM (OpenAI, Azure, Ollama) | Les PII détectées sont remplacées par des marqueurs (`[EMAIL_1]`) avant l'envoi, puis restaurées dans la réponse. Voir les limites de détection plus bas. |
+| Réponses du modèle | Traitées en mémoire, rendues au client | Les PII d'autres personnes présentes dans la réponse sont masquées (`[EMAIL]`), les liens externes retirés hors liste blanche. |
+| Adresse IP du client | Mémoire du limiteur de débit, et base d'audit sous forme hachée | Hachage SHA-256 salé (`LLM_SHIELD_IP_HASH_SALT`, obligatoire en production). Le sel doit rester secret : sans lui, l'IP ne peut pas être retrouvée par une table précalculée. |
+
+Les messages passent par l'amont choisi : son propre traitement (rétention, localisation, entraînement) relève de votre contrat avec lui. Pour garder les données sur vos serveurs, utilisez Ollama.
+
+## Données conservées
+
+**Base d'audit (`data/audit.db`, SQLite)** : une ligne par requête inspectée.
+
+- Conservées : date, identifiant de requête, IP hachée, route, modèle demandé, décision, scores, nombre de PII par type, règles déclenchées, latence.
+- Non conservés par défaut : le texte des messages, le prompt système et les réponses.
+- Option `LLM_SHIELD_AUDIT_STORE_PREVIEW=true` : conserve le dernier message utilisateur, PII masquées, tronqué à 240 caractères. À n'activer que si la finalité le justifie (enquête sur des faux positifs, par exemple), et à mentionner dans votre registre.
+- Durée : `LLM_SHIELD_AUDIT_RETENTION_DAYS` (30 jours par défaut), purge au démarrage puis au plus toutes les heures ; plafond en nombre de lignes `LLM_SHIELD_AUDIT_MAX_ROWS`.
+
+**Journaux applicatifs** : échecs d'authentification (IP hachée, route, identifiant de requête), erreurs de l'amont (statut, type d'erreur), rechargements de politique. Les journaux d'accès d'uvicorn sont désactivés dans l'image Docker (`--no-access-log`) car ils écriraient l'IP en clair ; les métriques HTTP les remplacent. Si vous les réactivez, ou si un reverse proxy journalise les requêtes, ces journaux contiennent des IP en clair et doivent avoir leur propre durée de conservation.
+
+**Métriques Prometheus** : uniquement des compteurs et des durées, par route, statut, décision et nom de clé API. Aucun contenu, aucune IP.
+
+## Ce que l'entreprise doit faire
+
+1. Inscrire le traitement dans son registre (article 30) : finalité (sécurité du chatbot, prévention des fuites et des détournements), base légale (en général l'intérêt légitime, article 6.1.f), catégories de données, durées ci-dessus, destinataires (l'amont LLM).
+2. Informer les utilisateurs du chatbot que leurs messages sont filtrés et journalisés sous cette forme.
+3. Générer un sel aléatoire (`python -c "import secrets; print(secrets.token_hex(16))"`), le garder secret et ne pas le changer sans raison (les IP hachées avant et après ne seraient plus comparables).
+4. Choisir la durée de rétention la plus courte compatible avec la finalité.
+5. Sauvegarder et protéger `data/audit.db` comme une donnée de sécurité (accès réservé à l'admin, chiffrement du volume).
+6. Pour une demande d'accès ou d'effacement : la base ne contient ni nom ni texte par défaut ; une ligne peut être retrouvée par l'IP hachée (même sel) ou l'identifiant de requête.
+
+## Limites de la détection
+
+La détection des PII est faite par des règles locales, sans service externe. Elle couvre les e-mails (y compris obscurcis), téléphones, IBAN (clé vérifiée), cartes bancaires (Luhn), NIR, passeports français, adresses postales françaises, dates de naissance introduites comme telles, secrets en `clé=valeur`, clés d'API, et les noms précédés d'une civilité, d'une formule de présentation ou d'un prénom courant. Elle ne garantit pas de tout trouver : un nom seul, une adresse étrangère ou une date sans contexte peuvent passer. Le masquage réduit l'exposition envers l'amont ; il ne dispense pas d'un contrat de traitement avec lui.

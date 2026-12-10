@@ -53,7 +53,7 @@ La colonne « Statut » est mise à jour à chaque correction.
 | M3 | CI : `pip-audit … \|\| true`, jamais bloquant ; la CI réentraîne le modèle avant les tests et ne teste donc pas le modèle livré. | Partiel (J1) : audits bloquants ; le modèle livré sera testé en J3 |
 | M4 | Une seule clé proxy pour tous les clients. | Corrigé (J6) : `LLM_SHIELD_PROXY_KEYS` (nom:clé), nom dans `request.state.api_key_name` |
 | M5 | Pas de fiche du modèle ni de licence des données d'entraînement. | Ouvert |
-| M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Ouvert |
+| M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Accepté : URL fixée par l'admin ; restreindre la sortie réseau au niveau de l'hôte (voir `docs/ARCHITECTURE.md`) |
 
 ## Ce qu'il faut pour être prêt (9/10), par priorité
 
