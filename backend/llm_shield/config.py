@@ -1,34 +1,96 @@
-"""Runtime settings for LLM-Shield loaded from environment variables."""
+"""Runtime settings for LLM-Shield with SecretStr secrets and SSRF URL validation."""
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
+_LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+
+
+def _validate_upstream_url(url: str) -> str:
+    """Validate upstream URL scheme and block cloud metadata / link-local ranges."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Upstream URL must use http or https scheme: {url}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError(f"Upstream URL must contain a hostname: {url}")
+
+    # Block link-local / cloud metadata IPs (e.g. 169.254.169.254).
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"Upstream URL targets a forbidden IP range: {host}")
+    except ValueError as exc:
+        if "forbidden IP range" in str(exc):
+            raise
+
+    if parsed.scheme == "http" and host not in _LOCAL_HTTP_HOSTS:
+        raise ValueError(
+            f"Plain HTTP upstream is only allowed for local hosts "
+            f"({_LOCAL_HTTP_HOSTS}), got: {host}"
+        )
+    return url
 
 
 class Settings(BaseSettings):
-    """Application settings with safe local defaults."""
+    """Application settings with safe local defaults and production fail-closed checks."""
 
     model_config = SettingsConfigDict(env_prefix="LLM_SHIELD_", extra="ignore")
 
+    env: Literal["development", "production"] = "development"
     provider: Literal["mock", "openai", "ollama"] = "mock"
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_api_key: str = ""
+    openai_api_key: SecretStr = SecretStr("")
     ollama_base_url: str = "http://localhost:11434"
-    api_key: str = ""
+
+    # Optional RBAC keys: proxy key for LLM endpoints, admin key for logs/stats/policy/metrics.
+    api_key: SecretStr = SecretStr("")
+    admin_api_key: SecretStr = SecretStr("")
+
+    # Security & resilience knobs
+    expose_block_details_on_proxy: bool = False
+    max_body_bytes: int = 262_144  # 256 KiB
+    rate_limit_per_minute: int = 120
+    audit_max_rows: int = 10_000
+    verify_onnx_sha256: bool = True
 
     policy_path: Path = ROOT_DIR / "config" / "policy.yaml"
     model_path: Path = ROOT_DIR / "models" / "injection_classifier.onnx"
+    model_meta_path: Path = ROOT_DIR / "models" / "injection_classifier.meta.json"
     db_path: Path = ROOT_DIR / "data" / "audit.db"
     redteam_report_path: Path = ROOT_DIR / "reports" / "redteam_report.json"
     frontend_dist_dir: Path = ROOT_DIR / "frontend" / "dist"
     cors_origins: str = (
         "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5173,http://127.0.0.1:5173"
     )
+
+    @field_validator("openai_base_url", "ollama_base_url")
+    @classmethod
+    def check_upstream_urls(cls, value: str) -> str:
+        return _validate_upstream_url(value)
+
+    @model_validator(mode="after")
+    def enforce_production_auth(self) -> Settings:
+        if self.env == "production" and not self.api_key.get_secret_value().strip():
+            raise ValueError(
+                "LLM_SHIELD_API_KEY must be set when LLM_SHIELD_ENV=production (fail-closed)."
+            )
+        return self
+
+    def effective_admin_key(self) -> str:
+        """Return admin API key, falling back to proxy api_key when admin_api_key is unset."""
+        admin = self.admin_api_key.get_secret_value().strip()
+        if admin:
+            return admin
+        return self.api_key.get_secret_value().strip()
 
     def parsed_cors_origins(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""

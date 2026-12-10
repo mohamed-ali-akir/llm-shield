@@ -6,7 +6,7 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Python 3.12 runtime serving FastAPI + ONNX CPU + built frontend
+# Stage 2: Minimal Python 3.12 runtime (no scikit-learn, datasets, or training scripts)
 FROM python:3.12-slim AS runtime
 WORKDIR /app
 
@@ -19,13 +19,17 @@ COPY backend/llm_shield ./backend/llm_shield
 RUN pip install --no-cache-dir ./backend
 
 COPY config ./config
-COPY datasets ./datasets
 COPY models ./models
 COPY reports ./reports
-COPY scripts ./scripts
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
-RUN useradd --create-home appuser && mkdir -p /app/data && chown -R appuser:appuser /app
+# Keep code, config, and models read-only for appuser; only /app/data is writable.
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/data \
+    && chown -R root:root /app \
+    && chmod -R a-w /app/backend /app/config /app/models /app/frontend \
+    && chown -R appuser:appuser /app/data
+
 USER appuser
 
 EXPOSE 8000

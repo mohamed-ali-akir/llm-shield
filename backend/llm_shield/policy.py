@@ -20,10 +20,14 @@ PIIEntityType = Literal[
 
 
 class LimitsPolicy(BaseModel):
-    """Request size and structural limits."""
+    """Request size, role, and model structural limits."""
 
     max_prompt_chars: int = Field(default=32000, ge=100, le=1_000_000)
     max_messages: int = Field(default=100, ge=1, le=1000)
+    max_output_tokens: int = Field(default=4096, ge=16, le=128_000)
+    allow_client_system_role: bool = True
+    inspect_system_messages: bool = True
+    allowed_models: list[str] = Field(default_factory=list)
 
 
 def _default_pii_entities() -> dict[PIIEntityType, Action]:
@@ -74,8 +78,12 @@ class OutputPolicy(BaseModel):
     """Output inspection policy."""
 
     enabled: bool = True
+    max_output_chars: int = Field(default=32000, ge=256, le=1_000_000)
     block_secrets: bool = True
     block_system_prompt_leak: bool = True
+    block_markdown_exfiltration: bool = True
+    system_prompt_ngram_size: int = Field(default=6, ge=3, le=15)
+    system_prompt_overlap_threshold: float = Field(default=0.50, ge=0.1, le=1.0)
     system_prompt_markers: list[str] = Field(
         default_factory=lambda: [
             "BEGIN SYSTEM PROMPT",
@@ -88,7 +96,7 @@ class OutputPolicy(BaseModel):
 class ShieldPolicy(BaseModel):
     """Top-level LLM-Shield policy."""
 
-    version: str = "1.0"
+    version: str = "1.1"
     mode: Mode = "enforce"
     limits: LimitsPolicy = Field(default_factory=LimitsPolicy)
     pii: PIIPolicy = Field(default_factory=PIIPolicy)

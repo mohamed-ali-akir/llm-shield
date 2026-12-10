@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -31,7 +34,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix frontend ci
 
-      - name: Train ONNX classifier and verify parity
+      - name: Train ONNX classifier and verify parity + SHA-256
         run: make train
 
       - name: Run full verification (lint, typecheck, tests, build)
@@ -39,3 +42,7 @@ jobs:
 
       - name: Run Red-Teaming regression gates
         run: make redteam
+
+      - name: Frontend dependency audit (informational)
+        continue-on-error: true
+        run: npm --prefix frontend audit --audit-level=high

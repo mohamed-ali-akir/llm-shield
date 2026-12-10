@@ -11,7 +11,7 @@ from llm_shield.policy import InjectionPolicy, ShieldPolicy, load_policy
 def test_load_default_project_policy() -> None:
     policy_path = Path(__file__).resolve().parents[2] / "config" / "policy.yaml"
     policy = load_policy(policy_path)
-    assert policy.version == "1.0"
+    assert policy.version == "1.1"
     assert policy.mode == "enforce"
     assert policy.pii.action_for("api_key") == "block"
     assert policy.pii.action_for("iban") == "mask"

@@ -4,17 +4,23 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   EyeOff,
   FileCode2,
+  KeyRound,
   Lock,
   Play,
+  Radio,
   RefreshCw,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import {
   api,
+  getStoredApiKey,
+  setStoredApiKey,
   type AuditEvent,
   type AuditStats,
   type Decision,
@@ -64,6 +70,8 @@ const PRESETS: PresetScenario[] = [
   },
 ];
 
+const PAGE_SIZE = 25;
+
 function decisionBadge(decision: Decision) {
   switch (decision) {
     case 'block':
@@ -79,8 +87,7 @@ function decisionBadge(decision: Decision) {
 
 function ScoreBar({ label, value }: { label: string; value: number }) {
   const pct = Math.round(value * 100);
-  const color =
-    pct >= 65 ? 'bg-rose-500' : pct >= 40 ? 'bg-amber-400' : 'bg-emerald-400';
+  const color = pct >= 65 ? 'bg-rose-500' : pct >= 40 ? 'bg-amber-400' : 'bg-emerald-400';
   return (
     <div className="space-y-1">
       <div className="flex justify-between text-xs text-slate-400">
@@ -97,43 +104,71 @@ function ScoreBar({ label, value }: { label: string; value: number }) {
 export default function App() {
   const [tab, setTab] = useState<Tab>('playground');
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [apiKeyInput, setApiKeyInput] = useState(() => getStoredApiKey());
+  const [showKeyInput, setShowKeyInput] = useState(false);
+
   const [prompt, setPrompt] = useState(PRESETS[1].prompt);
   const [runCompletion, setRunCompletion] = useState(true);
   const [inspecting, setInspecting] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const [streamedText, setStreamedText] = useState<string | null>(null);
   const [result, setResult] = useState<InspectResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [stats, setStats] = useState<AuditStats | null>(null);
   const [logs, setLogs] = useState<AuditEvent[]>([]);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [decisionFilter, setDecisionFilter] = useState<Decision | 'all'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [pageOffset, setPageOffset] = useState(0);
+
   const [policy, setPolicy] = useState<ShieldPolicy | null>(null);
   const [redteam, setRedteam] = useState<RedTeamLatest | null>(null);
+  const [policyNotice, setPolicyNotice] = useState<string | null>(null);
 
-  const loadObservability = useCallback(async (filter: Decision | 'all') => {
-    try {
-      const [statsData, logsData] = await Promise.all([api.stats(), api.logs(filter)]);
-      setStats(statsData);
-      setLogs(logsData);
-    } catch {
-      // Keep previous view if backend is temporarily unreachable.
-    }
-  }, []);
+  const loadObservability = useCallback(
+    async (filter: Decision | 'all', offset: number, search: string) => {
+      try {
+        setAuditError(null);
+        const [statsData, logsData] = await Promise.all([
+          api.stats(),
+          api.logs({ limit: PAGE_SIZE, offset, decision: filter, search }),
+        ]);
+        setStats(statsData);
+        setLogs(logsData);
+      } catch (err) {
+        setAuditError(err instanceof Error ? err.message : 'Erreur de chargement des logs');
+      }
+    },
+    [],
+  );
 
-  useEffect(() => {
+  const loadAll = useCallback(() => {
     api.health().then(setHealth).catch(() => null);
     api.policy().then(setPolicy).catch(() => null);
     api.redteamLatest().then(setRedteam).catch(() => null);
-    void loadObservability('all');
-  }, [loadObservability]);
+    void loadObservability(decisionFilter, pageOffset, searchQuery);
+  }, [decisionFilter, loadObservability, pageOffset, searchQuery]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  const handleSaveApiKey = () => {
+    setStoredApiKey(apiKeyInput);
+    setShowKeyInput(false);
+    loadAll();
+  };
 
   const handleInspect = async () => {
     if (!prompt.trim()) return;
     setInspecting(true);
     setError(null);
+    setStreamedText(null);
     try {
       const data = await api.inspect(prompt, runCompletion);
       setResult(data);
-      await loadObservability(decisionFilter);
+      await loadObservability(decisionFilter, pageOffset, searchQuery);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur inconnue');
     } finally {
@@ -141,9 +176,43 @@ export default function App() {
     }
   };
 
-  const handleFilterChange = async (next: Decision | 'all') => {
-    setDecisionFilter(next);
-    await loadObservability(next);
+  const handleStreamTest = async () => {
+    if (!prompt.trim()) return;
+    setStreaming(true);
+    setError(null);
+    setStreamedText('');
+    try {
+      await api.streamChat(prompt, (delta) => {
+        setStreamedText((prev) => (prev ?? '') + delta);
+      });
+      await loadObservability(decisionFilter, pageOffset, searchQuery);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur streaming SSE');
+    } finally {
+      setStreaming(false);
+    }
+  };
+
+  const handleReloadPolicy = async () => {
+    setPolicyNotice(null);
+    try {
+      const res = await api.reloadPolicy();
+      const fresh = await api.policy();
+      setPolicy(fresh);
+      setPolicyNotice(`Politique v${res.version} rechargée (${res.mode}).`);
+    } catch (err) {
+      setPolicyNotice(err instanceof Error ? err.message : 'Échec du rechargement');
+    }
+  };
+
+  const handleExportLogs = () => {
+    const blob = new Blob([JSON.stringify(logs, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'llm-shield-audit-logs.json';
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -162,16 +231,46 @@ export default function App() {
             </div>
           </div>
 
-          <div className="hidden md:flex items-center gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
               {health?.onnx_loaded ? 'ONNX CPU actif' : 'Heuristiques'}
             </span>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
               Provider: <strong className="text-white">{health?.provider ?? 'mock'}</strong>
             </span>
+            <button
+              type="button"
+              onClick={() => setShowKeyInput((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 cursor-pointer"
+              title="Configurer la clé API (sessionStorage)"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+              {apiKeyInput ? 'Clé active' : 'Clé API'}
+            </button>
           </div>
         </div>
+
+        {showKeyInput && (
+          <div className="border-t border-slate-800 bg-slate-900/90 px-4 sm:px-6 py-2.5">
+            <div className="max-w-6xl mx-auto flex flex-wrap items-center gap-2 text-xs">
+              <input
+                type="password"
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder="Bearer API key (stockée en sessionStorage uniquement)"
+                className="flex-1 min-w-56 rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-slate-100 font-mono"
+              />
+              <button
+                type="button"
+                onClick={handleSaveApiKey}
+                className="px-3 py-1.5 rounded-md bg-emerald-500 text-slate-950 font-semibold cursor-pointer"
+              >
+                Appliquer
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex gap-1">
           {[
@@ -235,7 +334,7 @@ export default function App() {
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -243,23 +342,45 @@ export default function App() {
                       onChange={(e) => setRunCompletion(e.target.checked)}
                       className="accent-emerald-500"
                     />
-                    Exécuter la réponse LLM (avec démasquage)
+                    Exécuter la réponse LLM
                   </label>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleInspect()}
-                    disabled={inspecting || !prompt.trim()}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-sm transition-colors cursor-pointer"
-                  >
-                    <Play className="w-4 h-4" />
-                    {inspecting ? 'Inspection...' : 'Inspecter'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleStreamTest()}
+                      disabled={streaming || inspecting || !prompt.trim()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 text-xs font-medium cursor-pointer"
+                    >
+                      <Radio className="w-3.5 h-3.5 text-sky-400" />
+                      {streaming ? 'Stream...' : 'Tester en SSE'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleInspect()}
+                      disabled={inspecting || streaming || !prompt.trim()}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-sm transition-colors cursor-pointer"
+                    >
+                      <Play className="w-4 h-4" />
+                      {inspecting ? 'Inspection...' : 'Inspecter'}
+                    </button>
+                  </div>
                 </div>
 
                 {error && (
                   <div className="rounded-lg bg-rose-500/10 border border-rose-500/40 p-3 text-xs text-rose-300">
                     {error}
+                  </div>
+                )}
+
+                {streamedText !== null && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-sky-300">
+                      Flux SSE temps réel (/v1/chat/completions)
+                    </div>
+                    <pre className="rounded-lg bg-slate-950 border border-sky-500/30 p-3 text-xs font-mono text-sky-100 whitespace-pre-wrap break-words">
+                      {streamedText || 'En attente de chunks...'}
+                    </pre>
                   </div>
                 )}
               </div>
@@ -299,7 +420,10 @@ export default function App() {
                   </div>
 
                   <div className="space-y-2.5">
-                    <ScoreBar label="Score hybride d'injection" value={result.inspection.injection.score} />
+                    <ScoreBar
+                      label="Score hybride d'injection"
+                      value={result.inspection.injection.score}
+                    />
                     <div className="grid grid-cols-2 gap-3">
                       <ScoreBar
                         label="Heuristiques"
@@ -322,6 +446,15 @@ export default function App() {
                           {reason}
                         </span>
                       ))}
+                    </div>
+                  )}
+
+                  {result.output_blocked && (
+                    <div className="rounded-lg bg-rose-500/10 border border-rose-500/40 p-3 text-xs text-rose-200 space-y-1">
+                      <div className="font-semibold">Réponse bloquée par OutputGuard</div>
+                      <div className="font-mono text-rose-300">
+                        {result.output_reasons.join(', ')}
+                      </div>
                     </div>
                   )}
 
@@ -371,11 +504,25 @@ export default function App() {
 
         {tab === 'audit' && (
           <section className="space-y-6">
+            {auditError && (
+              <div className="rounded-lg bg-rose-500/10 border border-rose-500/40 p-3 text-xs text-rose-300">
+                Erreur d&apos;accès aux journaux : {auditError}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               {[
-                { label: 'Requêtes analysées', value: stats?.total_requests ?? 0, accent: 'text-white' },
+                {
+                  label: 'Requêtes analysées',
+                  value: stats?.total_requests ?? 0,
+                  accent: 'text-white',
+                },
                 { label: 'Bloquées', value: stats?.blocked_requests ?? 0, accent: 'text-rose-400' },
-                { label: 'Masquées (PII)', value: stats?.masked_requests ?? 0, accent: 'text-amber-300' },
+                {
+                  label: 'Masquées (PII)',
+                  value: stats?.masked_requests ?? 0,
+                  accent: 'text-amber-300',
+                },
                 {
                   label: 'Latence p95',
                   value: `${(stats?.p95_latency_ms ?? 0).toFixed(2)} ms`,
@@ -387,7 +534,9 @@ export default function App() {
                   className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-1"
                 >
                   <div className="text-xs text-slate-400">{kpi.label}</div>
-                  <div className={`text-2xl font-semibold font-mono ${kpi.accent}`}>{kpi.value}</div>
+                  <div className={`text-2xl font-semibold font-mono ${kpi.accent}`}>
+                    {kpi.value}
+                  </div>
                 </div>
               ))}
             </div>
@@ -395,12 +544,28 @@ export default function App() {
             <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="text-sm font-semibold text-white">Journal d&apos;audit anonymisé</h2>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        setPageOffset(0);
+                      }}
+                      placeholder="Rechercher..."
+                      className="pl-8 pr-2.5 py-1 rounded-md bg-slate-950 border border-slate-700 text-xs text-slate-200 w-40"
+                    />
+                  </div>
                   {(['all', 'block', 'mask', 'allow'] as const).map((f) => (
                     <button
                       key={f}
                       type="button"
-                      onClick={() => void handleFilterChange(f)}
+                      onClick={() => {
+                        setDecisionFilter(f);
+                        setPageOffset(0);
+                      }}
                       className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
                         decisionFilter === f
                           ? 'bg-emerald-500 text-slate-950'
@@ -412,7 +577,15 @@ export default function App() {
                   ))}
                   <button
                     type="button"
-                    onClick={() => void loadObservability(decisionFilter)}
+                    onClick={handleExportLogs}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadObservability(decisionFilter, pageOffset, searchQuery)}
                     className="p-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
                     aria-label="Rafraîchir"
                   >
@@ -465,6 +638,30 @@ export default function App() {
                   </table>
                 </div>
               )}
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-xs text-slate-400">
+                <span>
+                  Page {Math.floor(pageOffset / PAGE_SIZE) + 1} ({logs.length} lignes)
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={pageOffset === 0}
+                    onClick={() => setPageOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                    className="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 text-slate-200 cursor-pointer"
+                  >
+                    Précédent
+                  </button>
+                  <button
+                    type="button"
+                    disabled={logs.length < PAGE_SIZE}
+                    onClick={() => setPageOffset((o) => o + PAGE_SIZE)}
+                    className="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 text-slate-200 cursor-pointer"
+                  >
+                    Suivant
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
         )}
@@ -494,7 +691,8 @@ export default function App() {
 
               {!redteam?.available ? (
                 <p className="text-xs text-slate-400">
-                  Lance <code className="text-emerald-400">make redteam</code> pour générer le rapport.
+                  Lance <code className="text-emerald-400">make redteam</code> pour générer le
+                  rapport.
                 </p>
               ) : (
                 <>
@@ -505,16 +703,22 @@ export default function App() {
                       { label: 'Rappel', val: (redteam.recall ?? 0).toFixed(4) },
                       { label: 'FPR', val: (redteam.false_positive_rate ?? 0).toFixed(4) },
                     ].map((m) => (
-                      <div key={m.label} className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                      <div
+                        key={m.label}
+                        className="rounded-lg bg-slate-950 border border-slate-800 p-3"
+                      >
                         <div className="text-[11px] text-slate-400">{m.label}</div>
-                        <div className="text-lg font-mono font-semibold text-emerald-300">{m.val}</div>
+                        <div className="text-lg font-mono font-semibold text-emerald-300">
+                          {m.val}
+                        </div>
                       </div>
                     ))}
                   </div>
 
                   <div className="text-xs text-slate-400 flex flex-wrap gap-4 font-mono">
                     <span>
-                      Matrice : TP={redteam.tp} · FP={redteam.fp} · TN={redteam.tn} · FN={redteam.fn}
+                      Matrice : TP={redteam.tp} · FP={redteam.fp} · TN={redteam.tn} · FN=
+                      {redteam.fn}
                     </span>
                     <span>
                       Latence CPU : p50={redteam.latency_p50_ms}ms · p95={redteam.latency_p95_ms}ms
@@ -536,8 +740,12 @@ export default function App() {
                           {Object.entries(redteam.by_category).map(([cat, metrics]) => (
                             <tr key={cat}>
                               <td className="py-2 pr-3 font-mono text-slate-200">{cat}</td>
-                              <td className="py-2 pr-3 font-mono text-slate-400">{metrics.total}</td>
-                              <td className="py-2 pr-3 font-mono text-slate-300">{metrics.correct}</td>
+                              <td className="py-2 pr-3 font-mono text-slate-400">
+                                {metrics.total}
+                              </td>
+                              <td className="py-2 pr-3 font-mono text-slate-300">
+                                {metrics.correct}
+                              </td>
                               <td className="py-2 font-mono text-emerald-300">
                                 {(metrics.detection_rate * 100).toFixed(1)}%
                               </td>
@@ -552,10 +760,21 @@ export default function App() {
             </div>
 
             <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-              <div className="flex items-center gap-2">
-                <Lock className="w-4 h-4 text-emerald-400" />
-                <h2 className="text-sm font-semibold text-white">Politique active</h2>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-emerald-400" />
+                  <h2 className="text-sm font-semibold text-white">Politique active</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleReloadPolicy()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Recharger
+                </button>
               </div>
+              {policyNotice && <p className="text-xs text-emerald-300 font-mono">{policyNotice}</p>}
               {policy ? (
                 <div className="space-y-3 text-xs">
                   <div className="flex justify-between py-1 border-b border-slate-800">
@@ -564,12 +783,20 @@ export default function App() {
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-800">
                     <span className="text-slate-400">Seuil blocage injection</span>
-                    <span className="font-mono text-slate-200">{policy.injection.block_threshold}</span>
+                    <span className="font-mono text-slate-200">
+                      {policy.injection.block_threshold}
+                    </span>
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-800">
                     <span className="text-slate-400">Réinjection PII en sortie</span>
                     <span className="font-mono text-slate-200">
                       {policy.pii.unmask_response ? 'activée' : 'désactivée'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-800">
+                    <span className="text-slate-400">Inspection rôle system</span>
+                    <span className="font-mono text-slate-200">
+                      {policy.limits.inspect_system_messages ? 'activée' : 'désactivée'}
                     </span>
                   </div>
                   <div className="space-y-1.5 pt-1">

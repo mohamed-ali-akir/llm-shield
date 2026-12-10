@@ -1,4 +1,4 @@
-"""Async upstream LLM providers (Mock demo, OpenAI-compatible, and Ollama)."""
+"""Async upstream LLM providers with strict role typing, connection pooling, and SSRF safety."""
 
 from __future__ import annotations
 
@@ -6,27 +6,38 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 from pydantic import BaseModel
 
 _PLACEHOLDER_RE = re.compile(r"\[[A-Z0-9_]+\]")
+ChatRole = Literal["system", "user", "assistant", "tool"]
 
 
 class ChatMessage(BaseModel):
     """Standard chat message compatible with OpenAI and Ollama."""
 
-    role: str
+    role: ChatRole
     content: str
 
 
 class UpstreamProvider(Protocol):
     """Protocol implemented by all upstream LLM backends."""
 
-    async def complete(self, model: str, messages: list[ChatMessage]) -> str: ...
+    async def complete(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> str: ...
 
-    def stream(self, model: str, messages: list[ChatMessage]) -> AsyncIterator[str]: ...
+    def stream(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]: ...
 
 
 class MockProvider:
@@ -52,12 +63,23 @@ class MockProvider:
             "Aucune anomalie détectée par LLM-Shield."
         )
 
-    async def complete(self, model: str, messages: list[ChatMessage]) -> str:
+    async def complete(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> str:
+        _ = max_tokens
         return self._build_reply(model, messages)
 
-    async def stream(self, model: str, messages: list[ChatMessage]) -> AsyncIterator[str]:
+    async def stream(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        _ = max_tokens
         reply = self._build_reply(model, messages)
-        # Emit small chunks (including splitting placeholders) to exercise SSE buffering.
         step = 10
         for idx in range(0, len(reply), step):
             yield reply[idx : idx + step]
@@ -67,10 +89,17 @@ class MockProvider:
 class OpenAIProvider:
     """Async proxy to any OpenAI-compatible /chat/completions upstream."""
 
-    def __init__(self, base_url: str, api_key: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        timeout: float = 60.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._timeout = timeout
+        self._shared_client = client
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -78,13 +107,26 @@ class OpenAIProvider:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
-    async def complete(self, model: str, messages: list[ChatMessage]) -> str:
-        payload = {
+    def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
+        if self._shared_client is not None:
+            return self._shared_client, False
+        return httpx.AsyncClient(timeout=self._timeout, follow_redirects=False), True
+
+    async def complete(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> str:
+        payload: dict[str, object] = {
             "model": model,
             "messages": [m.model_dump() for m in messages],
             "stream": False,
         }
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        client, owns = self._get_client()
+        try:
             resp = await client.post(
                 f"{self._base_url}/chat/completions",
                 headers=self._headers(),
@@ -93,72 +135,115 @@ class OpenAIProvider:
             resp.raise_for_status()
             data = resp.json()
             return str(data["choices"][0]["message"]["content"])
+        finally:
+            if owns:
+                await client.aclose()
 
-    async def stream(self, model: str, messages: list[ChatMessage]) -> AsyncIterator[str]:
-        payload = {
+    async def stream(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        payload: dict[str, object] = {
             "model": model,
             "messages": [m.model_dump() for m in messages],
             "stream": True,
         }
-        async with (
-            httpx.AsyncClient(timeout=self._timeout) as client,
-            client.stream(
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        client, owns = self._get_client()
+        try:
+            async with client.stream(
                 "POST",
                 f"{self._base_url}/chat/completions",
                 headers=self._headers(),
                 json=payload,
-            ) as resp,
-        ):
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                body = line[6:].strip()
-                if body == "[DONE]":
-                    break
-                chunk = json.loads(body)
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
-                content = delta.get("content")
-                if content:
-                    yield str(content)
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    body = line[6:].strip()
+                    if body == "[DONE]":
+                        break
+                    chunk = json.loads(body)
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    content = delta.get("content")
+                    if content:
+                        yield str(content)
+        finally:
+            if owns:
+                await client.aclose()
 
 
 class OllamaProvider:
     """Async proxy to a local Ollama /api/chat server."""
 
-    def __init__(self, base_url: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 60.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._shared_client = client
 
-    async def complete(self, model: str, messages: list[ChatMessage]) -> str:
-        payload = {
+    def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
+        if self._shared_client is not None:
+            return self._shared_client, False
+        return httpx.AsyncClient(timeout=self._timeout, follow_redirects=False), True
+
+    async def complete(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> str:
+        payload: dict[str, object] = {
             "model": model,
             "messages": [m.model_dump() for m in messages],
             "stream": False,
         }
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        if max_tokens is not None:
+            payload["options"] = {"num_predict": max_tokens}
+        client, owns = self._get_client()
+        try:
             resp = await client.post(f"{self._base_url}/api/chat", json=payload)
             resp.raise_for_status()
             data = resp.json()
             return str(data.get("message", {}).get("content", ""))
+        finally:
+            if owns:
+                await client.aclose()
 
-    async def stream(self, model: str, messages: list[ChatMessage]) -> AsyncIterator[str]:
-        payload = {
+    async def stream(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        payload: dict[str, object] = {
             "model": model,
             "messages": [m.model_dump() for m in messages],
             "stream": True,
         }
-        async with (
-            httpx.AsyncClient(timeout=self._timeout) as client,
-            client.stream("POST", f"{self._base_url}/api/chat", json=payload) as resp,
-        ):
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.strip():
-                    continue
-                data = json.loads(line)
-                content = data.get("message", {}).get("content")
-                if content:
-                    yield str(content)
-                if data.get("done"):
-                    break
+        if max_tokens is not None:
+            payload["options"] = {"num_predict": max_tokens}
+        client, owns = self._get_client()
+        try:
+            async with client.stream("POST", f"{self._base_url}/api/chat", json=payload) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    content = data.get("message", {}).get("content")
+                    if content:
+                        yield str(content)
+                    if data.get("done"):
+                        break
+        finally:
+            if owns:
+                await client.aclose()

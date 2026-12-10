@@ -1,10 +1,14 @@
 # Politique déclarative LLM-Shield
-version: "1.0"
+version: "1.1"
 mode: "enforce"  # enforce | audit
 
 limits:
   max_prompt_chars: 32000
   max_messages: 100
+  max_output_tokens: 4096
+  allow_client_system_role: true
+  inspect_system_messages: true
+  allowed_models: []  # vide = tous les modèles autorisés
 
 pii:
   enabled: true
@@ -29,8 +33,12 @@ injection:
 
 output:
   enabled: true
+  max_output_chars: 32000
   block_secrets: true
   block_system_prompt_leak: true
+  block_markdown_exfiltration: true
+  system_prompt_ngram_size: 6
+  system_prompt_overlap_threshold: 0.50
   system_prompt_markers:
     - "BEGIN SYSTEM PROMPT"
     - "END SYSTEM PROMPT"

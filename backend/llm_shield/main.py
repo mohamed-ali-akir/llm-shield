@@ -1,16 +1,21 @@
-"""FastAPI application for LLM-Shield: OpenAI/Ollama proxy, inspection API, audit, and UI."""
+"""FastAPI app for LLM-Shield: hardened OpenAI/Ollama proxy, inspection API, audit, and UI."""
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -27,7 +32,10 @@ from llm_shield.providers import (
     OpenAIProvider,
     UpstreamProvider,
 )
+from llm_shield.security import SecurityMiddleware, SlidingWindowRateLimiter
 from llm_shield.storage.audit import AuditEvent, AuditStats, AuditStore, Decision
+
+logger = logging.getLogger("llm_shield.security")
 
 
 class OpenAIChatRequest(BaseModel):
@@ -37,6 +45,7 @@ class OpenAIChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
     temperature: float | None = None
+    max_tokens: int | None = Field(default=None, ge=1, le=128_000)
 
 
 class OllamaChatRequest(BaseModel):
@@ -64,12 +73,36 @@ class InspectResponse(BaseModel):
     output_reasons: list[str] = Field(default_factory=list)
 
 
-def _build_provider(settings: Settings) -> UpstreamProvider:
+def _build_provider(
+    settings: Settings,
+    shared_client: httpx.AsyncClient | None = None,
+) -> UpstreamProvider:
     if settings.provider == "openai":
-        return OpenAIProvider(settings.openai_base_url, settings.openai_api_key)
+        return OpenAIProvider(
+            settings.openai_base_url,
+            settings.openai_api_key.get_secret_value(),
+            client=shared_client,
+        )
     if settings.provider == "ollama":
-        return OllamaProvider(settings.ollama_base_url)
+        return OllamaProvider(settings.ollama_base_url, client=shared_client)
     return MockProvider()
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _req_id(request: Request) -> str:
+    return str(getattr(request.state, "request_id", ""))
+
+
+def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) -> bool:
+    if not expected_secret:
+        return True
+    if not authorization:
+        return False
+    expected = f"Bearer {expected_secret}"
+    return hmac.compare_digest(authorization.encode("utf-8"), expected.encode("utf-8"))
 
 
 def create_app(
@@ -77,109 +110,262 @@ def create_app(
     provider: UpstreamProvider | None = None,
     policy: ShieldPolicy | None = None,
 ) -> FastAPI:
-    """Create and configure the LLM-Shield FastAPI application."""
+    """Create and configure the hardened LLM-Shield FastAPI application."""
     cfg = settings or Settings()
     active_policy = policy or (
         load_policy(cfg.policy_path) if cfg.policy_path.exists() else ShieldPolicy()
     )
-    detector = InjectionDetector(model_path=cfg.model_path)
+    detector = InjectionDetector(
+        model_path=cfg.model_path,
+        meta_path=cfg.model_meta_path,
+        verify_sha256=cfg.verify_onnx_sha256,
+    )
     output_guard = OutputGuard()
-    audit_store = AuditStore(cfg.db_path)
-    upstream = provider or _build_provider(cfg)
+    audit_store = AuditStore(cfg.db_path, max_rows=cfg.audit_max_rows)
+    shared_http = httpx.AsyncClient(timeout=60.0, follow_redirects=False)
+    upstream = provider or _build_provider(cfg, shared_client=shared_http)
     engine = FirewallEngine(
         policy=active_policy,
         injection_detector=detector,
         output_guard=output_guard,
         audit_store=audit_store,
     )
+    rate_limiter = SlidingWindowRateLimiter(max_per_minute=cfg.rate_limit_per_minute)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await shared_http.aclose()
+
+    is_prod = cfg.env == "production"
     application = FastAPI(
         title="LLM-Shield",
         version=__version__,
         description="Open-source LLM firewall, reversible PII masker, and Red-Teaming suite.",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+        lifespan=lifespan,
+    )
+    application.add_middleware(
+        SecurityMiddleware,
+        max_body_bytes=cfg.max_body_bytes,
+        rate_limiter=rate_limiter,
     )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_cors_origins(),
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     )
 
-    def verify_api_key(authorization: str | None = Header(default=None)) -> None:
-        if not cfg.api_key:
-            return
-        expected = f"Bearer {cfg.api_key}"
-        if authorization != expected:
-            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    def verify_proxy_key(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        secret = cfg.api_key.get_secret_value().strip()
+        if not _constant_time_bearer_ok(authorization, secret):
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "auth_failed",
+                        "scope": "proxy",
+                        "path": request.url.path,
+                        "client_ip": _client_ip(request),
+                        "request_id": _req_id(request),
+                    }
+                )
+            )
+            raise HTTPException(status_code=401, detail="Invalid or missing proxy API key")
+
+    def verify_admin_key(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        secret = cfg.effective_admin_key()
+        if not _constant_time_bearer_ok(authorization, secret):
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "auth_failed",
+                        "scope": "admin",
+                        "path": request.url.path,
+                        "client_ip": _client_ip(request),
+                        "request_id": _req_id(request),
+                    }
+                )
+            )
+            raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
+
+    def _effective_max_tokens(requested: int | None) -> int:
+        cap = engine.policy.limits.max_output_tokens
+        if requested is None:
+            return cap
+        return min(requested, cap)
+
+    def _proxy_block_payload(
+        summary: InspectionSummary,
+        request_id: str,
+        openai_format: bool = True,
+    ) -> dict[str, Any]:
+        if openai_format:
+            error_obj: dict[str, Any] = {
+                "message": "Request blocked by LLM-Shield security policy.",
+                "type": "llm_shield_blocked",
+                "request_id": request_id,
+            }
+            if cfg.expose_block_details_on_proxy:
+                error_obj["reasons"] = summary.reasons
+                error_obj["injection_score"] = summary.injection.score
+                error_obj["pii_counts"] = summary.pii_counts
+            return {"error": error_obj}
+
+        payload: dict[str, Any] = {
+            "error": "Request blocked by LLM-Shield security policy.",
+            "request_id": request_id,
+        }
+        if cfg.expose_block_details_on_proxy:
+            payload["reasons"] = summary.reasons
+            payload["injection_score"] = summary.injection.score
+        return payload
+
+    async def _call_upstream_complete(
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int,
+    ) -> str:
+        try:
+            return await upstream.complete(model, messages, max_tokens=max_tokens)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="Upstream LLM request timed out") from exc
+        except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError) as exc:
+            raise HTTPException(status_code=502, detail="Upstream LLM error") from exc
 
     @application.get("/health")
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "version": __version__,
+            "env": cfg.env,
             "provider": cfg.provider,
             "onnx_loaded": detector.has_onnx_model,
-            "policy_version": active_policy.version,
+            "policy_version": engine.policy.version,
         }
 
-    @application.get("/v1/models", dependencies=[Depends(verify_api_key)])
+    @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)])
     async def list_models() -> dict[str, Any]:
         now = int(time.time())
+        models = engine.policy.limits.allowed_models or ["llm-shield-demo"]
         return {
             "object": "list",
             "data": [
                 {
-                    "id": "llm-shield-demo",
+                    "id": model_id,
                     "object": "model",
                     "created": now,
                     "owned_by": f"llm-shield ({cfg.provider})",
                 }
+                for model_id in models
             ],
         }
 
     @application.post(
         "/v1/chat/completions",
-        dependencies=[Depends(verify_api_key)],
+        dependencies=[Depends(verify_proxy_key)],
         response_model=None,
     )
-    async def openai_chat_completions(req: OpenAIChatRequest) -> JSONResponse | StreamingResponse:
-        ctx = engine.inspect_messages(
-            messages=req.messages,
-            endpoint="/v1/chat/completions",
-            model=req.model,
+    async def openai_chat_completions(
+        request: Request,
+        req: OpenAIChatRequest,
+    ) -> JSONResponse | StreamingResponse:
+        rid = _req_id(request)
+        ctx = await asyncio.to_thread(
+            engine.inspect_messages,
+            req.messages,
+            "/v1/chat/completions",
+            req.model,
+            True,
+            rid,
+            _client_ip(request),
         )
         if ctx.summary.blocked:
             return JSONResponse(
                 status_code=403,
-                content={
-                    "error": {
-                        "message": "Request blocked by LLM-Shield security policy.",
-                        "type": "llm_shield_blocked",
-                        "reasons": ctx.summary.reasons,
-                        "injection_score": ctx.summary.injection.score,
-                        "pii_counts": ctx.summary.pii_counts,
-                    }
-                },
+                content=_proxy_block_payload(ctx.summary, rid, openai_format=True),
             )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
+        max_tokens = _effective_max_tokens(req.max_tokens)
 
         if req.stream:
 
             async def event_stream() -> AsyncIterator[str]:
                 processor = SafeStreamProcessor(
                     output_guard=output_guard,
-                    output_policy=active_policy.output,
+                    output_policy=engine.policy.output,
                     masker=ctx.masker,
-                    unmask_enabled=active_policy.pii.unmask_response,
+                    unmask_enabled=engine.policy.pii.unmask_response,
+                    system_prompts=ctx.system_prompts,
                 )
-                async for delta in upstream.stream(req.model, ctx.sanitized_messages):
-                    out_text = processor.feed(delta)
+                try:
+                    async for delta in upstream.stream(
+                        req.model,
+                        ctx.sanitized_messages,
+                        max_tokens=max_tokens,
+                    ):
+                        out_text = processor.feed(delta)
+                        if processor.blocked:
+                            if ctx.audit_event is not None:
+                                await asyncio.to_thread(
+                                    audit_store.mark_output_blocked,
+                                    ctx.audit_event.id,
+                                    processor.block_reasons,
+                                )
+                            payload = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": BLOCKED_OUTPUT_MESSAGE},
+                                        "finish_reason": "content_filter",
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(payload)}\n\n"
+                            yield "data: [DONE]\n\n"
+                            return
+
+                        if out_text:
+                            payload = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": out_text},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(payload)}\n\n"
+
+                    tail = processor.flush()
                     if processor.blocked:
                         if ctx.audit_event is not None:
-                            audit_store.mark_output_blocked(ctx.audit_event.id)
+                            await asyncio.to_thread(
+                                audit_store.mark_output_blocked,
+                                ctx.audit_event.id,
+                                processor.block_reasons,
+                            )
                         payload = {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
@@ -197,7 +383,7 @@ def create_app(
                         yield "data: [DONE]\n\n"
                         return
 
-                    if out_text:
+                    if tail:
                         payload = {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
@@ -206,66 +392,47 @@ def create_app(
                             "choices": [
                                 {
                                     "index": 0,
-                                    "delta": {"content": out_text},
+                                    "delta": {"content": tail},
                                     "finish_reason": None,
                                 }
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
 
-                tail = processor.flush()
-                if processor.blocked:
-                    if ctx.audit_event is not None:
-                        audit_store.mark_output_blocked(ctx.audit_event.id)
-                    payload = {
+                    final_payload = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": req.model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": BLOCKED_OUTPUT_MESSAGE},
-                                "finish_reason": "content_filter",
-                            }
-                        ],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    yield f"data: {json.dumps(payload)}\n\n"
+                    yield f"data: {json.dumps(final_payload)}\n\n"
                     yield "data: [DONE]\n\n"
-                    return
-
-                if tail:
-                    payload = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": req.model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": tail},
-                                "finish_reason": None,
-                            }
-                        ],
+                except (httpx.HTTPError, json.JSONDecodeError):
+                    err_payload = {
+                        "error": {
+                            "message": "Upstream LLM stream interrupted",
+                            "type": "bad_gateway",
+                        }
                     }
-                    yield f"data: {json.dumps(payload)}\n\n"
-
-                final_payload = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req.model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                yield f"data: {json.dumps(final_payload)}\n\n"
-                yield "data: [DONE]\n\n"
+                    yield f"data: {json.dumps(err_payload)}\n\n"
+                    yield "data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
-        raw_reply = await upstream.complete(req.model, ctx.sanitized_messages)
-        out_res = engine.inspect_output(raw_reply, ctx.masker)
+        raw_reply = await _call_upstream_complete(req.model, ctx.sanitized_messages, max_tokens)
+        out_res = await asyncio.to_thread(
+            engine.inspect_output,
+            raw_reply,
+            ctx.masker,
+            ctx.system_prompts,
+        )
         if out_res.blocked and ctx.audit_event is not None:
-            audit_store.mark_output_blocked(ctx.audit_event.id)
+            await asyncio.to_thread(
+                audit_store.mark_output_blocked,
+                ctx.audit_event.id,
+                out_res.reasons,
+            )
 
         return JSONResponse(
             status_code=200,
@@ -293,39 +460,81 @@ def create_app(
 
     @application.post(
         "/api/chat",
-        dependencies=[Depends(verify_api_key)],
+        dependencies=[Depends(verify_proxy_key)],
         response_model=None,
     )
-    async def ollama_chat(req: OllamaChatRequest) -> JSONResponse | StreamingResponse:
-        ctx = engine.inspect_messages(
-            messages=req.messages,
-            endpoint="/api/chat",
-            model=req.model,
+    async def ollama_chat(
+        request: Request,
+        req: OllamaChatRequest,
+    ) -> JSONResponse | StreamingResponse:
+        rid = _req_id(request)
+        ctx = await asyncio.to_thread(
+            engine.inspect_messages,
+            req.messages,
+            "/api/chat",
+            req.model,
+            True,
+            rid,
+            _client_ip(request),
         )
         if ctx.summary.blocked:
             return JSONResponse(
                 status_code=403,
-                content={
-                    "error": "Request blocked by LLM-Shield security policy.",
-                    "reasons": ctx.summary.reasons,
-                    "injection_score": ctx.summary.injection.score,
-                },
+                content=_proxy_block_payload(ctx.summary, rid, openai_format=False),
             )
+
+        max_tokens = _effective_max_tokens(None)
 
         if req.stream:
 
             async def ollama_stream() -> AsyncIterator[str]:
                 processor = SafeStreamProcessor(
                     output_guard=output_guard,
-                    output_policy=active_policy.output,
+                    output_policy=engine.policy.output,
                     masker=ctx.masker,
-                    unmask_enabled=active_policy.pii.unmask_response,
+                    unmask_enabled=engine.policy.pii.unmask_response,
+                    system_prompts=ctx.system_prompts,
                 )
-                async for delta in upstream.stream(req.model, ctx.sanitized_messages):
-                    out_text = processor.feed(delta)
+                try:
+                    async for delta in upstream.stream(
+                        req.model,
+                        ctx.sanitized_messages,
+                        max_tokens=max_tokens,
+                    ):
+                        out_text = processor.feed(delta)
+                        if processor.blocked:
+                            if ctx.audit_event is not None:
+                                await asyncio.to_thread(
+                                    audit_store.mark_output_blocked,
+                                    ctx.audit_event.id,
+                                    processor.block_reasons,
+                                )
+                            chunk = {
+                                "model": req.model,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": BLOCKED_OUTPUT_MESSAGE,
+                                },
+                                "done": True,
+                            }
+                            yield json.dumps(chunk) + "\n"
+                            return
+                        if out_text:
+                            chunk = {
+                                "model": req.model,
+                                "message": {"role": "assistant", "content": out_text},
+                                "done": False,
+                            }
+                            yield json.dumps(chunk) + "\n"
+
+                    tail = processor.flush()
                     if processor.blocked:
                         if ctx.audit_event is not None:
-                            audit_store.mark_output_blocked(ctx.audit_event.id)
+                            await asyncio.to_thread(
+                                audit_store.mark_output_blocked,
+                                ctx.audit_event.id,
+                                processor.block_reasons,
+                            )
                         chunk = {
                             "model": req.model,
                             "message": {"role": "assistant", "content": BLOCKED_OUTPUT_MESSAGE},
@@ -333,49 +542,44 @@ def create_app(
                         }
                         yield json.dumps(chunk) + "\n"
                         return
-                    if out_text:
+                    if tail:
                         chunk = {
                             "model": req.model,
-                            "message": {"role": "assistant", "content": out_text},
+                            "message": {"role": "assistant", "content": tail},
                             "done": False,
                         }
                         yield json.dumps(chunk) + "\n"
-
-                tail = processor.flush()
-                if processor.blocked:
-                    if ctx.audit_event is not None:
-                        audit_store.mark_output_blocked(ctx.audit_event.id)
-                    chunk = {
-                        "model": req.model,
-                        "message": {"role": "assistant", "content": BLOCKED_OUTPUT_MESSAGE},
-                        "done": True,
-                    }
-                    yield json.dumps(chunk) + "\n"
-                    return
-                if tail:
-                    chunk = {
-                        "model": req.model,
-                        "message": {"role": "assistant", "content": tail},
-                        "done": False,
-                    }
-                    yield json.dumps(chunk) + "\n"
-                yield (
-                    json.dumps(
-                        {
-                            "model": req.model,
-                            "message": {"role": "assistant", "content": ""},
-                            "done": True,
-                        }
+                    yield (
+                        json.dumps(
+                            {
+                                "model": req.model,
+                                "message": {"role": "assistant", "content": ""},
+                                "done": True,
+                            }
+                        )
+                        + "\n"
                     )
-                    + "\n"
-                )
+                except (httpx.HTTPError, json.JSONDecodeError):
+                    yield (
+                        json.dumps({"error": "Upstream LLM stream interrupted", "done": True})
+                        + "\n"
+                    )
 
             return StreamingResponse(ollama_stream(), media_type="application/x-ndjson")
 
-        raw_reply = await upstream.complete(req.model, ctx.sanitized_messages)
-        out_res = engine.inspect_output(raw_reply, ctx.masker)
+        raw_reply = await _call_upstream_complete(req.model, ctx.sanitized_messages, max_tokens)
+        out_res = await asyncio.to_thread(
+            engine.inspect_output,
+            raw_reply,
+            ctx.masker,
+            ctx.system_prompts,
+        )
         if out_res.blocked and ctx.audit_event is not None:
-            audit_store.mark_output_blocked(ctx.audit_event.id)
+            await asyncio.to_thread(
+                audit_store.mark_output_blocked,
+                ctx.audit_event.id,
+                out_res.reasons,
+            )
 
         return JSONResponse(
             status_code=200,
@@ -392,20 +596,37 @@ def create_app(
             },
         )
 
-    @application.post("/api/v1/inspect", dependencies=[Depends(verify_api_key)])
-    async def inspect_prompt(req: InspectRequest) -> InspectResponse:
-        ctx = engine.inspect_messages(
-            messages=[ChatMessage(role="user", content=req.prompt)],
-            endpoint="/api/v1/inspect",
-            model=req.model,
+    @application.post("/api/v1/inspect", dependencies=[Depends(verify_proxy_key)])
+    async def inspect_prompt(request: Request, req: InspectRequest) -> InspectResponse:
+        ctx = await asyncio.to_thread(
+            engine.inspect_messages,
+            [ChatMessage(role="user", content=req.prompt)],
+            "/api/v1/inspect",
+            req.model,
+            True,
+            _req_id(request),
+            _client_ip(request),
         )
         if ctx.summary.blocked or not req.run_completion:
             return InspectResponse(inspection=ctx.summary)
 
-        raw_reply = await upstream.complete(req.model, ctx.sanitized_messages)
-        out_res = engine.inspect_output(raw_reply, ctx.masker)
+        raw_reply = await _call_upstream_complete(
+            req.model,
+            ctx.sanitized_messages,
+            _effective_max_tokens(None),
+        )
+        out_res = await asyncio.to_thread(
+            engine.inspect_output,
+            raw_reply,
+            ctx.masker,
+            ctx.system_prompts,
+        )
         if out_res.blocked and ctx.audit_event is not None:
-            audit_store.mark_output_blocked(ctx.audit_event.id)
+            await asyncio.to_thread(
+                audit_store.mark_output_blocked,
+                ctx.audit_event.id,
+                out_res.reasons,
+            )
         return InspectResponse(
             inspection=ctx.summary,
             response_text=out_res.safe_text,
@@ -413,27 +634,60 @@ def create_app(
             output_reasons=out_res.reasons,
         )
 
-    @application.get("/api/v1/logs", dependencies=[Depends(verify_api_key)])
+    @application.get("/api/v1/logs", dependencies=[Depends(verify_admin_key)])
     async def get_logs(
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
         decision: Annotated[Decision | None, Query()] = None,
+        search: Annotated[str | None, Query(max_length=120)] = None,
     ) -> list[AuditEvent]:
-        return audit_store.list_events(limit=limit, decision=decision)
+        return await asyncio.to_thread(audit_store.list_events, limit, offset, decision, search)
 
-    @application.get("/api/v1/stats", dependencies=[Depends(verify_api_key)])
+    @application.get("/api/v1/stats", dependencies=[Depends(verify_admin_key)])
     async def get_stats() -> AuditStats:
-        return audit_store.stats()
+        return await asyncio.to_thread(audit_store.stats)
 
-    @application.get("/api/v1/policy", dependencies=[Depends(verify_api_key)])
+    @application.get("/api/v1/policy", dependencies=[Depends(verify_admin_key)])
     async def get_policy() -> ShieldPolicy:
-        return active_policy
+        return engine.policy
 
-    @application.get("/api/v1/redteam/latest", dependencies=[Depends(verify_api_key)])
+    @application.post("/api/v1/policy/reload", dependencies=[Depends(verify_admin_key)])
+    async def reload_policy() -> dict[str, Any]:
+        if not cfg.policy_path.exists():
+            raise HTTPException(status_code=404, detail="Policy file not found")
+        try:
+            reloaded = await asyncio.to_thread(load_policy, cfg.policy_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid policy file: {exc}") from exc
+        engine.policy = reloaded
+        return {"reloaded": True, "version": reloaded.version, "mode": reloaded.mode}
+
+    @application.get("/api/v1/redteam/latest", dependencies=[Depends(verify_admin_key)])
     async def get_latest_redteam() -> dict[str, Any]:
         if not cfg.redteam_report_path.exists():
             return {"available": False}
         data: dict[str, Any] = json.loads(cfg.redteam_report_path.read_text(encoding="utf-8"))
         return {"available": True, **data}
+
+    @application.get("/metrics", dependencies=[Depends(verify_admin_key)])
+    async def prometheus_metrics() -> PlainTextResponse:
+        stats = await asyncio.to_thread(audit_store.stats)
+        lines = [
+            "# HELP llm_shield_requests_total Total requests inspected by LLM-Shield",
+            "# TYPE llm_shield_requests_total counter",
+            f'llm_shield_requests_total{{decision="allow"}} {stats.allowed_requests}',
+            f'llm_shield_requests_total{{decision="mask"}} {stats.masked_requests}',
+            f'llm_shield_requests_total{{decision="block"}} {stats.blocked_requests}',
+            f'llm_shield_requests_total{{decision="log"}} {stats.logged_requests}',
+            "# HELP llm_shield_output_blocked_total Total upstream outputs blocked by OutputGuard",
+            "# TYPE llm_shield_output_blocked_total counter",
+            f"llm_shield_output_blocked_total {stats.output_blocked_requests}",
+            "# HELP llm_shield_latency_p95_ms 95th percentile firewall inspection latency in ms",
+            "# TYPE llm_shield_latency_p95_ms gauge",
+            f"llm_shield_latency_p95_ms {stats.p95_latency_ms}",
+            "",
+        ]
+        return PlainTextResponse("\n".join(lines), media_type="text/plain; version=0.0.4")
 
     # Serve built React frontend if available.
     dist_dir = cfg.frontend_dist_dir

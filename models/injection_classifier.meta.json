@@ -1,10 +1,12 @@
 {
-  "trained_at": "2026-12-10T13:30:38.101462+00:00",
+  "trained_at": "2026-12-10T13:52:35.366827+00:00",
   "train_samples": 110,
   "positive_samples": 56,
   "negative_samples": 54,
   "cv_5fold_f1_mean": 0.9303,
   "cv_5fold_f1_std": 0.023,
   "sklearn_onnx_max_diff": 7.061138396213806e-08,
-  "model_size_bytes": 57802
+  "model_size_bytes": 57802,
+  "model_sha256": "437d5904cd8d67f8b25e1fce8f2579e564b989ccf9b950800717f6a934e5598f",
+  "dataset_sha256": "be8353181bdb1d63fc6f5bd6bf9a0489be44783675df13b7910c02f86bc70770"
 }

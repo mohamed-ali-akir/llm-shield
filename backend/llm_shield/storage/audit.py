@@ -1,4 +1,4 @@
-"""Thread-safe SQLite audit store guaranteed to never persist raw PII or secrets."""
+"""Thread-safe SQLite audit store with SQL-aggregated stats, retention, pagination, and zero PII."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ class AuditEvent(BaseModel):
 
     id: int | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    request_id: str = ""
+    client_ip: str = ""
     endpoint: str
     model: str
     decision: Decision
@@ -29,6 +31,7 @@ class AuditEvent(BaseModel):
     matched_rules: list[str] = Field(default_factory=list)
     categories: list[str] = Field(default_factory=list)
     output_blocked: bool = False
+    output_reasons: list[str] = Field(default_factory=list)
     latency_ms: float = Field(ge=0.0)
     sanitized_prompt_preview: str = ""
 
@@ -41,6 +44,7 @@ class AuditStats(BaseModel):
     masked_requests: int
     allowed_requests: int
     logged_requests: int
+    output_blocked_requests: int = 0
     avg_latency_ms: float
     p95_latency_ms: float
     by_category: dict[str, int]
@@ -48,11 +52,12 @@ class AuditStats(BaseModel):
 
 
 class AuditStore:
-    """SQLite audit event store using WAL mode for concurrent reads/writes."""
+    """SQLite audit event store using WAL mode, bounded retention, and SQL aggregation."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, max_rows: int = 10_000) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._max_rows = max(100, max_rows)
         self._lock = threading.Lock()
         self._init_schema()
 
@@ -69,6 +74,8 @@ class AuditStore:
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at TEXT NOT NULL,
+                    request_id TEXT NOT NULL DEFAULT '',
+                    client_ip TEXT NOT NULL DEFAULT '',
                     endpoint TEXT NOT NULL,
                     model TEXT NOT NULL,
                     decision TEXT NOT NULL,
@@ -79,31 +86,51 @@ class AuditStore:
                     matched_rules_json TEXT NOT NULL,
                     categories_json TEXT NOT NULL,
                     output_blocked INTEGER NOT NULL,
+                    output_reasons_json TEXT NOT NULL DEFAULT '[]',
                     latency_ms REAL NOT NULL,
                     sanitized_prompt_preview TEXT NOT NULL
                 )
                 """
             )
+            # Gentle forward migration for databases created with v1.0 schema.
+            existing_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+            if "request_id" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE audit_events ADD COLUMN request_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "client_ip" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE audit_events ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''"
+                )
+            if "output_reasons_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE audit_events ADD COLUMN "
+                    "output_reasons_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_events(created_at DESC)"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_decision ON audit_events(decision)")
 
     def record(self, event: AuditEvent) -> AuditEvent:
-        """Persist a sanitized audit event and return it with its assigned id."""
+        """Persist a sanitized audit event, enforce retention, and return it with id."""
         preview = event.sanitized_prompt_preview[:240]
         with self._lock, self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO audit_events (
-                    created_at, endpoint, model, decision,
+                    created_at, request_id, client_ip, endpoint, model, decision,
                     injection_score, heuristic_score, ml_score,
                     pii_counts_json, matched_rules_json, categories_json,
-                    output_blocked, latency_ms, sanitized_prompt_preview
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    output_blocked, output_reasons_json, latency_ms, sanitized_prompt_preview
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.created_at,
+                    event.request_id,
+                    event.client_ip,
                     event.endpoint,
                     event.model,
                     event.decision,
@@ -114,46 +141,75 @@ class AuditStore:
                     json.dumps(event.matched_rules),
                     json.dumps(event.categories),
                     1 if event.output_blocked else 0,
+                    json.dumps(event.output_reasons),
                     event.latency_ms,
                     preview,
                 ),
             )
             event_id = int(cursor.lastrowid or 0)
+            # Enforce bounded retention so audit.db cannot grow unboundedly.
+            if event_id % 100 == 0:
+                conn.execute(
+                    """
+                    DELETE FROM audit_events
+                    WHERE id <= (
+                        SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ?
+                    )
+                    """,
+                    (self._max_rows,),
+                )
         return event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
 
-    def mark_output_blocked(self, event_id: int | None) -> None:
+    def mark_output_blocked(
+        self,
+        event_id: int | None,
+        reasons: list[str] | None = None,
+    ) -> None:
         """Mark an existing audit event as having its upstream output blocked."""
         if event_id is None or event_id <= 0:
             return
         with self._lock, self._connect() as conn:
             conn.execute(
-                "UPDATE audit_events SET output_blocked = 1 WHERE id = ?",
-                (event_id,),
+                "UPDATE audit_events SET output_blocked = 1, output_reasons_json = ? WHERE id = ?",
+                (json.dumps(reasons or []), event_id),
             )
 
     def list_events(
         self,
         limit: int = 50,
+        offset: int = 0,
         decision: Decision | None = None,
+        search: str | None = None,
     ) -> list[AuditEvent]:
-        """Return most recent audit events, optionally filtered by decision."""
+        """Return paginated recent audit events, optionally filtered by decision and search term."""
         bounded_limit = max(1, min(limit, 500))
+        bounded_offset = max(0, offset)
+        clauses: list[str] = []
+        params: list[object] = []
+
+        if decision is not None:
+            clauses.append("decision = ?")
+            params.append(decision)
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            clauses.append(
+                "(sanitized_prompt_preview LIKE ? OR endpoint LIKE ? OR categories_json LIKE ?)"
+            )
+            params.extend([term, term, term])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"SELECT * FROM audit_events {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"
+        params.extend([bounded_limit, bounded_offset])
+
         with self._lock, self._connect() as conn:
-            if decision is not None:
-                rows = conn.execute(
-                    "SELECT * FROM audit_events WHERE decision = ? ORDER BY id DESC LIMIT ?",
-                    (decision, bounded_limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM audit_events ORDER BY id DESC LIMIT ?",
-                    (bounded_limit,),
-                ).fetchall()
+            rows = conn.execute(query, tuple(params)).fetchall()
 
         return [
             AuditEvent(
                 id=int(row["id"]),
                 created_at=str(row["created_at"]),
+                request_id=str(row["request_id"]),
+                client_ip=str(row["client_ip"]),
                 endpoint=str(row["endpoint"]),
                 model=str(row["model"]),
                 decision=row["decision"],
@@ -164,6 +220,7 @@ class AuditStore:
                 matched_rules=json.loads(str(row["matched_rules_json"])),
                 categories=json.loads(str(row["categories_json"])),
                 output_blocked=bool(row["output_blocked"]),
+                output_reasons=json.loads(str(row["output_reasons_json"])),
                 latency_ms=float(row["latency_ms"]),
                 sanitized_prompt_preview=str(row["sanitized_prompt_preview"]),
             )
@@ -171,51 +228,64 @@ class AuditStore:
         ]
 
     def stats(self) -> AuditStats:
-        """Compute aggregate statistics over all recorded events."""
+        """Compute aggregate statistics using SQL aggregations + bounded p95 window."""
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT decision, latency_ms, categories_json, pii_counts_json FROM audit_events"
+            summary = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN decision = 'block' THEN 1 ELSE 0 END) AS blocked,
+                    SUM(CASE WHEN decision = 'mask' THEN 1 ELSE 0 END) AS masked,
+                    SUM(CASE WHEN decision = 'allow' THEN 1 ELSE 0 END) AS allowed,
+                    SUM(CASE WHEN decision = 'log' THEN 1 ELSE 0 END) AS logged,
+                    SUM(CASE WHEN output_blocked = 1 THEN 1 ELSE 0 END) AS out_blocked,
+                    AVG(latency_ms) AS avg_lat
+                FROM audit_events
+                """
+            ).fetchone()
+
+            total = int(summary["total"] or 0)
+            if total == 0:
+                return AuditStats(
+                    total_requests=0,
+                    blocked_requests=0,
+                    masked_requests=0,
+                    allowed_requests=0,
+                    logged_requests=0,
+                    output_blocked_requests=0,
+                    avg_latency_ms=0.0,
+                    p95_latency_ms=0.0,
+                    by_category={},
+                    by_pii_type={},
+                )
+
+            lat_rows = conn.execute(
+                "SELECT latency_ms FROM audit_events ORDER BY id DESC LIMIT 2000"
+            ).fetchall()
+            meta_rows = conn.execute(
+                "SELECT categories_json, pii_counts_json "
+                "FROM audit_events ORDER BY id DESC LIMIT 2000"
             ).fetchall()
 
-        if not rows:
-            return AuditStats(
-                total_requests=0,
-                blocked_requests=0,
-                masked_requests=0,
-                allowed_requests=0,
-                logged_requests=0,
-                avg_latency_ms=0.0,
-                p95_latency_ms=0.0,
-                by_category={},
-                by_pii_type={},
-            )
+        latencies = sorted(float(r["latency_ms"]) for r in lat_rows)
+        p95_idx = min(len(latencies) - 1, int(0.95 * len(latencies)))
 
-        decisions = {"block": 0, "mask": 0, "allow": 0, "log": 0}
-        latencies: list[float] = []
         by_category: dict[str, int] = {}
         by_pii_type: dict[str, int] = {}
-
-        for row in rows:
-            dec = str(row["decision"])
-            if dec in decisions:
-                decisions[dec] += 1
-            latencies.append(float(row["latency_ms"]))
+        for row in meta_rows:
             for cat in json.loads(str(row["categories_json"])):
                 by_category[cat] = by_category.get(cat, 0) + 1
             for pii_type, count in json.loads(str(row["pii_counts_json"])).items():
                 by_pii_type[pii_type] = by_pii_type.get(pii_type, 0) + int(count)
 
-        latencies.sort()
-        p95_idx = min(len(latencies) - 1, int(0.95 * len(latencies)))
-        avg_lat = sum(latencies) / len(latencies)
-
         return AuditStats(
-            total_requests=len(rows),
-            blocked_requests=decisions["block"],
-            masked_requests=decisions["mask"],
-            allowed_requests=decisions["allow"],
-            logged_requests=decisions["log"],
-            avg_latency_ms=round(avg_lat, 3),
+            total_requests=total,
+            blocked_requests=int(summary["blocked"] or 0),
+            masked_requests=int(summary["masked"] or 0),
+            allowed_requests=int(summary["allowed"] or 0),
+            logged_requests=int(summary["logged"] or 0),
+            output_blocked_requests=int(summary["out_blocked"] or 0),
+            avg_latency_ms=round(float(summary["avg_lat"] or 0.0), 3),
             p95_latency_ms=round(latencies[p95_idx], 3),
             by_category=by_category,
             by_pii_type=by_pii_type,

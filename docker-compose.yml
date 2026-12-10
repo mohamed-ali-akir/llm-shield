@@ -2,16 +2,28 @@ services:
   llm-shield:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
+      LLM_SHIELD_ENV: "${LLM_SHIELD_ENV:-development}"
       LLM_SHIELD_PROVIDER: "${LLM_SHIELD_PROVIDER:-mock}"
       LLM_SHIELD_OPENAI_BASE_URL: "${LLM_SHIELD_OPENAI_BASE_URL:-https://api.openai.com/v1}"
       LLM_SHIELD_OPENAI_API_KEY: "${LLM_SHIELD_OPENAI_API_KEY:-}"
       LLM_SHIELD_OLLAMA_BASE_URL: "${LLM_SHIELD_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
       LLM_SHIELD_API_KEY: "${LLM_SHIELD_API_KEY:-}"
+      LLM_SHIELD_ADMIN_API_KEY: "${LLM_SHIELD_ADMIN_API_KEY:-}"
+      LLM_SHIELD_CORS_ORIGINS: "${LLM_SHIELD_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
     volumes:
       - llm_shield_data:/app/data
       - ./config/policy.yaml:/app/config/policy.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
     restart: unless-stopped
 
 volumes:

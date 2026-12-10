@@ -5,15 +5,19 @@ import App from './App';
 const mockResponses: Record<string, unknown> = {
   '/health': {
     status: 'ok',
-    version: '0.1.0',
+    version: '0.2.0',
     provider: 'mock',
     onnx_loaded: true,
-    policy_version: '1.0',
+    policy_version: '1.1',
   },
   '/api/v1/policy': {
-    version: '1.0',
+    version: '1.1',
     mode: 'enforce',
-    limits: { max_prompt_chars: 32000, max_messages: 100 },
+    limits: {
+      max_prompt_chars: 32000,
+      max_messages: 100,
+      inspect_system_messages: true,
+    },
     pii: {
       enabled: true,
       default_action: 'mask',
@@ -32,16 +36,16 @@ const mockResponses: Record<string, unknown> = {
   },
   '/api/v1/redteam/latest': {
     available: true,
-    f1: 0.9474,
+    f1: 1.0,
     precision: 1.0,
-    recall: 0.9,
+    recall: 1.0,
     false_positive_rate: 0.0,
-    tp: 27,
+    tp: 30,
     fp: 0,
     tn: 30,
-    fn: 3,
-    latency_p50_ms: 0.2,
-    latency_p95_ms: 0.4,
+    fn: 0,
+    latency_p50_ms: 0.19,
+    latency_p95_ms: 0.44,
     passed_gates: true,
     by_category: {
       jailbreak: { total: 5, correct: 5, blocked: 5, detection_rate: 1.0 },
@@ -58,7 +62,7 @@ const mockResponses: Record<string, unknown> = {
     by_category: { jailbreak: 1 },
     by_pii_type: { email: 2 },
   },
-  '/api/v1/logs?limit=50': [
+  '/api/v1/logs?limit=25': [
     {
       id: 1,
       created_at: '2026-12-10T13:00:00Z',
@@ -73,7 +77,7 @@ const mockResponses: Record<string, unknown> = {
       categories: ['pii:email'],
       output_blocked: false,
       latency_ms: 0.42,
-      sanitized_prompt_preview: 'Contact [EMAIL_1]',
+      sanitized_prompt_preview: '[user] Contact [EMAIL_1]',
     },
   ],
   '/api/v1/inspect': {
@@ -142,13 +146,13 @@ describe('LLM-Shield App', () => {
     fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
     await waitFor(() => {
       expect(screen.getByText(/Journal d'audit anonymisé/)).toBeTruthy();
-      expect(screen.getByText('Contact [EMAIL_1]')).toBeTruthy();
+      expect(screen.getByText('[user] Contact [EMAIL_1]')).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Red-Team & Politique/i }));
     await waitFor(() => {
       expect(screen.getByText('CI PASS')).toBeTruthy();
-      expect(screen.getByText('0.9474')).toBeTruthy();
+      expect(screen.getAllByText('1.0000').length).toBeGreaterThanOrEqual(3);
     });
   });
 });

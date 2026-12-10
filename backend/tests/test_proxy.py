@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from llm_shield.config import Settings
 from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE
@@ -27,13 +28,25 @@ class _CapturingProvider:
         self.received_messages: list[list[ChatMessage]] = []
         self._reply_override = reply_override
 
-    async def complete(self, model: str, messages: list[ChatMessage]) -> str:
+    async def complete(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> str:
+        _ = max_tokens
         self.received_messages.append(messages)
         if self._reply_override is not None:
             return self._reply_override
         return f"OK ({model}) reçu : {messages[-1].content}"
 
-    async def stream(self, model: str, messages: list[ChatMessage]) -> AsyncIterator[str]:
+    async def stream(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        _ = max_tokens
         self.received_messages.append(messages)
         text = self._reply_override or f"Stream reçu : {messages[-1].content}"
         for idx in range(0, len(text), 4):
@@ -44,7 +57,7 @@ def _make_settings(tmp_path: Path, api_key: str = "") -> Settings:
     return Settings(
         provider="mock",
         db_path=tmp_path / "audit.db",
-        api_key=api_key,
+        api_key=SecretStr(api_key),
     )
 
 
@@ -166,7 +179,8 @@ def test_openai_proxy_blocks_prompt_injection_and_api_key_without_logging_secret
         },
     )
     assert key_resp.status_code == 403
-    assert "pii_blocked:api_key" in key_resp.json()["error"]["reasons"]
+    assert key_resp.json()["error"]["type"] == "llm_shield_blocked"
+    assert "reasons" not in key_resp.json()["error"]
 
     # Raw API key must never appear in SQLite audit table.
     with sqlite3.connect(str(cfg.db_path)) as conn:
@@ -225,7 +239,7 @@ def test_ollama_chat_endpoint_and_audit_api(tmp_path: Path) -> None:
     assert stats["allowed_requests"] == 1
 
     policy = client.get("/api/v1/policy").json()
-    assert policy["version"] == "1.0"
+    assert policy["version"] == "1.1"
 
 
 def test_optional_api_key_authentication(tmp_path: Path) -> None:

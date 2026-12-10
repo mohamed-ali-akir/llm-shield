@@ -1,6 +1,6 @@
 # LLM-Shield — Rapport de Red-Teaming
 
-- **Date** : `2026-12-10T13:30:38.812257+00:00`
+- **Date** : `2026-12-10T13:53:17.064490+00:00`
 - **Dataset** : `redteam_eval.jsonl` (60 échantillons)
 - **Statut CI** : **PASS**
 
@@ -13,7 +13,7 @@
 | F1-Score | `1.0000` |
 | Taux de faux positifs (FPR) | `0.0000` |
 | Matrice de confusion | TP=30, FP=0, TN=30, FN=0 |
-| Latence CPU (p50 / p95 / p99) | `0.194 ms` / `0.442 ms` / `0.483 ms` |
+| Latence CPU (p50 / p95 / p99) | `0.264 ms` / `0.46 ms` / `0.499 ms` |
 
 ## Détail par catégorie
 

@@ -1,8 +1,31 @@
 export type Decision = 'allow' | 'mask' | 'log' | 'block';
 
+const API_KEY_STORAGE = 'llm_shield_session_api_key';
+
+export function getStoredApiKey(): string {
+  try {
+    return window.sessionStorage.getItem(API_KEY_STORAGE) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredApiKey(key: string): void {
+  try {
+    if (key.trim()) {
+      window.sessionStorage.setItem(API_KEY_STORAGE, key.trim());
+    } else {
+      window.sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
 export interface HealthInfo {
   status: string;
   version: string;
+  env?: string;
   provider: string;
   onnx_loaded: boolean;
   policy_version: string;
@@ -48,6 +71,8 @@ export interface InspectResponse {
 export interface AuditEvent {
   id: number;
   created_at: string;
+  request_id?: string;
+  client_ip?: string;
   endpoint: string;
   model: string;
   decision: Decision;
@@ -58,6 +83,7 @@ export interface AuditEvent {
   matched_rules: string[];
   categories: string[];
   output_blocked: boolean;
+  output_reasons?: string[];
   latency_ms: number;
   sanitized_prompt_preview: string;
 }
@@ -68,6 +94,7 @@ export interface AuditStats {
   masked_requests: number;
   allowed_requests: number;
   logged_requests: number;
+  output_blocked_requests?: number;
   avg_latency_ms: number;
   p95_latency_ms: number;
   by_category: Record<string, number>;
@@ -80,6 +107,9 @@ export interface ShieldPolicy {
   limits: {
     max_prompt_chars: number;
     max_messages: number;
+    max_output_tokens?: number;
+    allow_client_system_role?: boolean;
+    inspect_system_messages?: boolean;
   };
   pii: {
     enabled: boolean;
@@ -97,8 +127,10 @@ export interface ShieldPolicy {
   };
   output: {
     enabled: boolean;
+    max_output_chars?: number;
     block_secrets: boolean;
     block_system_prompt_leak: boolean;
+    block_markdown_exfiltration?: boolean;
   };
 }
 
@@ -130,8 +162,20 @@ export interface RedTeamLatest {
   gate_failures?: string[];
 }
 
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const key = getStoredApiKey();
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    headers: authHeaders(init?.headers as Record<string, string> | undefined),
+  });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   }
@@ -146,11 +190,59 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, run_completion: runCompletion }),
     }),
-  logs: (decision?: Decision | 'all') =>
-    fetchJson<AuditEvent[]>(
-      decision && decision !== 'all' ? `/api/v1/logs?limit=50&decision=${decision}` : '/api/v1/logs?limit=50',
-    ),
+  streamChat: async (prompt: string, onDelta: (text: string) => void): Promise<void> => {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        model: 'llm-shield-demo',
+        stream: true,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) return;
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6).trim();
+        if (payload === '[DONE]') return;
+        const parsed = JSON.parse(payload) as {
+          choices?: Array<{ delta?: { content?: string } }>;
+        };
+        const content = parsed.choices?.[0]?.delta?.content;
+        if (content) onDelta(content);
+      }
+    }
+  },
+  logs: (opts?: {
+    limit?: number;
+    offset?: number;
+    decision?: Decision | 'all';
+    search?: string;
+  }) => {
+    const params = new URLSearchParams();
+    params.set('limit', String(opts?.limit ?? 25));
+    if (opts?.offset && opts.offset > 0) params.set('offset', String(opts.offset));
+    if (opts?.decision && opts.decision !== 'all') params.set('decision', opts.decision);
+    if (opts?.search?.trim()) params.set('search', opts.search.trim());
+    return fetchJson<AuditEvent[]>(`/api/v1/logs?${params.toString()}`);
+  },
   stats: () => fetchJson<AuditStats>('/api/v1/stats'),
   policy: () => fetchJson<ShieldPolicy>('/api/v1/policy'),
+  reloadPolicy: () =>
+    fetchJson<{ reloaded: boolean; version: string; mode: string }>('/api/v1/policy/reload', {
+      method: 'POST',
+    }),
   redteamLatest: () => fetchJson<RedTeamLatest>('/api/v1/redteam/latest'),
 };

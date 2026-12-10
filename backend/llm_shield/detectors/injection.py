@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import re
 import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import numpy as np
 import onnxruntime as ort
@@ -20,17 +23,48 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _MULTISPACE_RE = re.compile(r"\s+")
 _SPACED_LETTERS_RE = re.compile(r"(?:\b[a-zA-Z]\s+){4,}[a-zA-Z]\b")
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+_PERCENT_ENC_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){3,}")
+
+# Common Cyrillic and Greek homoglyphs mapped to ASCII Latin equivalents.
+_HOMOGLYPH_TABLE = str.maketrans(
+    {
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "у": "y",
+        "х": "x",
+        "і": "i",
+        "ѕ": "s",
+        "ј": "j",
+        "А": "A",
+        "Е": "E",
+        "О": "O",
+        "Р": "P",
+        "С": "C",
+        "Х": "X",
+        "α": "a",
+        "ε": "e",
+        "ο": "o",
+        "ρ": "p",
+        "ι": "i",
+    }
+)
+_LEET_TABLE = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
 
 
 def normalize_text(text: str) -> str:
     """Normalize text for deterministic heuristic and ONNX TF-IDF evaluation.
 
-    - NFKC normalization
+    - NFKC normalization + Cyrillic/Greek homoglyph folding
     - Strip zero-width / invisible characters
     - Strip combining diacritics (accents)
     - Lowercase and collapse whitespace
     """
-    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = unicodedata.normalize("NFKC", text).translate(_HOMOGLYPH_TABLE)
+    if _PERCENT_ENC_RE.search(cleaned):
+        cleaned = unquote(cleaned)
     cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
     cleaned = "".join(
         ch for ch in unicodedata.normalize("NFD", cleaned) if unicodedata.category(ch) != "Mn"
@@ -56,6 +90,11 @@ def _collapse_spaced_letters(text: str) -> str:
         return match.group(0).replace(" ", "")
 
     return _SPACED_LETTERS_RE.sub(_join, text)
+
+
+def _deleet(text: str) -> str:
+    """Fold basic leetspeak digits inside words (e.g. '1gn0r3' -> 'ignore')."""
+    return text.translate(_LEET_TABLE)
 
 
 def extract_decoded_base64(text: str) -> list[str]:
@@ -188,6 +227,10 @@ def _evaluate_heuristics(text: str) -> tuple[float, list[str], list[str]]:
     if collapsed != normalized:
         variants.append(collapsed)
 
+    deleeted = _deleet(normalized)
+    if deleeted != normalized:
+        variants.append(deleeted)
+
     matched_rules: list[str] = []
     categories: list[str] = []
     max_weight = 0.0
@@ -232,15 +275,47 @@ def _evaluate_heuristics(text: str) -> tuple[float, list[str], list[str]]:
     return round(combined, 4), matched_rules, categories
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 class InjectionDetector:
     """Hybrid prompt-injection detector using heuristics and an ONNX Runtime CPU model."""
 
-    def __init__(self, model_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        model_path: str | Path | None = None,
+        meta_path: str | Path | None = None,
+        verify_sha256: bool = True,
+    ) -> None:
         self._model_path = Path(model_path) if model_path is not None else None
+        self._meta_path = (
+            Path(meta_path)
+            if meta_path is not None
+            else (self._model_path.with_suffix(".meta.json") if self._model_path else None)
+        )
         self._session: ort.InferenceSession | None = None
         self._input_name: str | None = None
         if self._model_path is not None and self._model_path.exists():
+            if verify_sha256:
+                self._verify_model_integrity(self._model_path, self._meta_path)
             self._load_session(self._model_path)
+
+    @staticmethod
+    def _verify_model_integrity(model_path: Path, meta_path: Path | None) -> None:
+        if meta_path is None or not meta_path.exists():
+            return
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected = meta.get("model_sha256")
+        if not expected:
+            return
+        actual = _sha256_file(model_path)
+        if actual != expected:
+            raise RuntimeError(
+                f"ONNX model SHA-256 mismatch for {model_path}: expected {expected}, got {actual}"
+            )
 
     def _load_session(self, path: Path) -> None:
         self._session = ort.InferenceSession(
@@ -294,9 +369,13 @@ class InjectionDetector:
             weighted = (
                 h_score * active_policy.heuristic_weight + ml_score * active_policy.ml_weight
             ) / total_weight
-            # High-precision heuristic rules (e.g. explicit delimiters / obfuscated attacks)
-            # should not be diluted below threshold when ML is uncertain.
-            score = max(weighted, h_score * 0.90) if h_score >= 0.78 else weighted
+            # Allow either high-precision heuristics OR high-confidence ONNX ML
+            # to block without being diluted below block_threshold.
+            score = weighted
+            if h_score >= 0.78:
+                score = max(score, h_score * 0.90)
+            if ml_score >= 0.80:
+                score = max(score, ml_score * 0.90)
         else:
             score = h_score
 
