@@ -413,10 +413,14 @@ def create_app(
         payload["stream"] = req.stream
         if req.max_completion_tokens is not None:
             payload["max_completion_tokens"] = _cap(req.max_completion_tokens)
-            if req.max_tokens is not None:
-                payload["max_tokens"] = _cap(req.max_tokens)
-        else:
+        if req.max_tokens is not None:
             payload["max_tokens"] = _cap(req.max_tokens)
+        if req.max_completion_tokens is None and req.max_tokens is None:
+            # OpenAI reasoning models reject max_tokens; Ollama's OpenAI API only reads max_tokens.
+            default_cap_field = (
+                "max_completion_tokens" if cfg.provider == "openai" else "max_tokens"
+            )
+            payload[default_cap_field] = _cap(None)
 
         if not req.stream:
             try:

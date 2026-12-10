@@ -278,6 +278,17 @@ def test_output_token_limits_are_capped_by_policy(tmp_path: Path) -> None:
     assert upstream.requests[3]["max_tokens"] == cap
 
 
+def test_default_cap_uses_max_completion_tokens_for_openai(tmp_path: Path) -> None:
+    # OpenAI reasoning models (o-series) answer 400 to max_tokens.
+    upstream = FakeUpstream()
+    cfg = Settings(provider="openai", openai_api_key="sk-test", db_path=tmp_path / "audit.db")
+    client = TestClient(create_app(settings=cfg, provider=upstream.provider()))
+    client.post("/v1/chat/completions", json={"model": "o4-mini", "messages": [_user("Bonjour")]})
+    sent = upstream.requests[0]
+    assert sent["max_completion_tokens"] == ShieldPolicy().limits.max_output_tokens
+    assert "max_tokens" not in sent
+
+
 # 3. One upstream path -----------------------------------------------------------------------
 
 
