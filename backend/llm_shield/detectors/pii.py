@@ -29,10 +29,7 @@ _API_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(
-        r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
-        r"[\s\S]{16,}?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
-    ),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
     re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]*:[^@\s]+@[^\s]+"),
 )
 
@@ -229,6 +226,7 @@ class PIIMasker:
         self._value_to_placeholder: dict[tuple[PIIEntityType, str], str] = {}
         self._placeholder_to_value: dict[str, str] = {}
         self._counters: dict[PIIEntityType, int] = {}
+        self._unmask_pattern: re.Pattern[str] | None = None
 
     def _placeholder_for(self, entity_type: PIIEntityType, raw_value: str) -> str:
         key = (entity_type, raw_value)
@@ -240,6 +238,7 @@ class PIIMasker:
         placeholder = f"[{entity_type.upper()}_{count}]"
         self._value_to_placeholder[key] = placeholder
         self._placeholder_to_value[placeholder] = raw_value
+        self._unmask_pattern = None
         return placeholder
 
     def mask(
@@ -286,13 +285,17 @@ class PIIMasker:
         )
 
     def unmask(self, text: str) -> str:
-        """Restore masked placeholders in a single regex pass (collision-free)."""
+        """Restore masked placeholders in a single cached regex pass (collision-free)."""
         if not text or not self._placeholder_to_value:
             return text
-        pattern = re.compile(
-            "|".join(re.escape(ph) for ph in self._placeholder_to_value),
+        if self._unmask_pattern is None:
+            self._unmask_pattern = re.compile(
+                "|".join(re.escape(ph) for ph in self._placeholder_to_value),
+            )
+        return self._unmask_pattern.sub(
+            lambda match: self._placeholder_to_value[match.group(0)],
+            text,
         )
-        return pattern.sub(lambda match: self._placeholder_to_value[match.group(0)], text)
 
     def vault_summary(self) -> dict[str, int]:
         """Return count of masked unique values per entity type (never raw values)."""

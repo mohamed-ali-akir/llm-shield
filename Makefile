@@ -11,7 +11,7 @@ check: check-backend check-frontend
 check-backend:
 	$(RUFF) format --check backend scripts
 	$(RUFF) check backend scripts
-	$(MYPY) --config-file backend/pyproject.toml backend/llm_shield
+	$(MYPY) --config-file backend/pyproject.toml backend/llm_shield scripts
 	PYTHONPATH=backend $(PYTEST) backend/tests -q --cov=llm_shield --cov-fail-under=85
 
 check-frontend:

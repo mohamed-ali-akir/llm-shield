@@ -7,23 +7,29 @@ interface HeaderProps {
   tab: Tab;
   onTabChange: (tab: Tab) => void;
   health: HealthInfo | null;
-  apiKeyInput: string;
-  onApiKeyChange: (val: string) => void;
+  proxyKeyInput: string;
+  onProxyKeyChange: (val: string) => void;
+  adminKeyInput: string;
+  onAdminKeyChange: (val: string) => void;
   showKeyInput: boolean;
   onToggleKeyInput: () => void;
-  onSaveApiKey: () => void;
+  onSaveApiKeys: () => void;
 }
 
 export function Header({
   tab,
   onTabChange,
   health,
-  apiKeyInput,
-  onApiKeyChange,
+  proxyKeyInput,
+  onProxyKeyChange,
+  adminKeyInput,
+  onAdminKeyChange,
   showKeyInput,
   onToggleKeyInput,
-  onSaveApiKey,
+  onSaveApiKeys,
 }: HeaderProps) {
+  const hasAnyKey = Boolean(proxyKeyInput || adminKeyInput);
+
   return (
     <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur sticky top-0 z-10">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
@@ -51,10 +57,10 @@ export function Header({
             type="button"
             onClick={onToggleKeyInput}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 cursor-pointer"
-            title="Configurer la clé API (sessionStorage)"
+            title="Configurer les clés RBAC Proxy & Admin (sessionStorage)"
           >
             <KeyRound className="w-3.5 h-3.5 text-amber-300" />
-            {apiKeyInput ? 'Clé active' : 'Clé API'}
+            {hasAnyKey ? 'Clés actives' : 'Clés API'}
           </button>
         </div>
       </div>
@@ -64,14 +70,23 @@ export function Header({
           <div className="max-w-6xl mx-auto flex flex-wrap items-center gap-2 text-xs">
             <input
               type="password"
-              value={apiKeyInput}
-              onChange={(e) => onApiKeyChange(e.target.value)}
-              placeholder="Bearer API key (stockée en sessionStorage uniquement)"
-              className="flex-1 min-w-56 rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-slate-100 font-mono"
+              value={proxyKeyInput}
+              onChange={(e) => onProxyKeyChange(e.target.value)}
+              placeholder="Clé Proxy (/v1/*, /inspect)"
+              aria-label="Clé Proxy"
+              className="flex-1 min-w-48 rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-slate-100 font-mono"
+            />
+            <input
+              type="password"
+              value={adminKeyInput}
+              onChange={(e) => onAdminKeyChange(e.target.value)}
+              placeholder="Clé Admin (/logs, /stats, /policy)"
+              aria-label="Clé Admin"
+              className="flex-1 min-w-48 rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-slate-100 font-mono"
             />
             <button
               type="button"
-              onClick={onSaveApiKey}
+              onClick={onSaveApiKeys}
               className="px-3 py-1.5 rounded-md bg-emerald-500 text-slate-950 font-semibold cursor-pointer"
             >
               Appliquer

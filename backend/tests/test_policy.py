@@ -16,7 +16,7 @@ def test_load_default_project_policy() -> None:
     assert policy.pii.action_for("api_key") == "block"
     assert policy.pii.action_for("iban") == "mask"
     assert policy.pii.action_for("ipv4") == "log"
-    assert policy.injection.block_threshold == 0.55
+    assert policy.injection.block_threshold == 0.49
 
 
 def test_load_missing_policy_raises(tmp_path: Path) -> None:

@@ -98,6 +98,10 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "LLM_SHIELD_ADMIN_API_KEY must be distinct from LLM_SHIELD_API_KEY."
                 )
+            if self.ip_hash_salt.get_secret_value().strip() in ("", "llm-shield-dev-ip-salt"):
+                raise ValueError(
+                    "LLM_SHIELD_IP_HASH_SALT must be customized when LLM_SHIELD_ENV=production."
+                )
         return self
 
     def effective_admin_key(self) -> str:

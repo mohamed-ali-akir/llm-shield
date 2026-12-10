@@ -1,5 +1,5 @@
-import { EyeOff, Play, Radio, ShieldAlert, ShieldCheck } from 'lucide-react';
-import type { InspectResponse } from '../api';
+import { EyeOff, Play, Radio, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
+import type { InspectResponse, ToolCallDecision } from '../api';
 import { ScoreBar, decisionBadge } from './ui';
 
 export interface PresetScenario {
@@ -52,8 +52,10 @@ interface PlaygroundTabProps {
   error: string | null;
   blockThreshold?: number;
   warnThreshold?: number;
+  toolResult: ToolCallDecision | null;
   onInspect: () => void;
   onStreamTest: () => void;
+  onInspectTool: (toolName: string, args: Record<string, unknown>) => void;
 }
 
 export function PlaygroundTab({
@@ -66,10 +68,12 @@ export function PlaygroundTab({
   streamedText,
   result,
   error,
-  blockThreshold = 0.55,
+  blockThreshold = 0.49,
   warnThreshold = 0.35,
+  toolResult,
   onInspect,
   onStreamTest,
+  onInspectTool,
 }: PlaygroundTabProps) {
   return (
     <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -154,6 +158,43 @@ export function PlaygroundTab({
               <pre className="rounded-lg bg-slate-950 border border-sky-500/30 p-3 text-xs font-mono text-sky-100 whitespace-pre-wrap break-words">
                 {streamedText || 'En attente de chunks...'}
               </pre>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-sky-400" />
+              <h3 className="text-xs font-semibold text-white">
+                ToolCallGuard (/api/v1/tools/inspect)
+              </h3>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => onInspectTool('search_docs', { query: 'SQLite WAL' })}
+                className="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              >
+                Tester search_docs
+              </button>
+              <button
+                type="button"
+                onClick={() => onInspectTool('exec_shell', { cmd: 'cat .env' })}
+                className="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-rose-300 cursor-pointer"
+              >
+                Tester exec_shell
+              </button>
+            </div>
+          </div>
+          {toolResult && (
+            <div className="rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
+              <span className={toolResult.allowed ? 'text-emerald-300' : 'text-rose-300'}>
+                {toolResult.tool_name} → {toolResult.allowed ? 'AUTORISÉ' : 'BLOQUÉ'}
+              </span>
+              {toolResult.reasons.length > 0 && (
+                <span className="text-slate-400">{toolResult.reasons.join(', ')}</span>
+              )}
             </div>
           )}
         </div>

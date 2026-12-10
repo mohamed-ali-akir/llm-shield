@@ -1,26 +1,33 @@
 export type Decision = 'allow' | 'mask' | 'log' | 'block';
+export type AuthScope = 'proxy' | 'admin';
 
-const API_KEY_STORAGE = 'llm_shield_session_api_key';
+const PROXY_KEY_STORAGE = 'llm_shield_proxy_api_key';
+const ADMIN_KEY_STORAGE = 'llm_shield_admin_api_key';
 
-export function getStoredApiKey(): string {
+function readSession(key: string): string {
   try {
-    return window.sessionStorage.getItem(API_KEY_STORAGE) ?? '';
+    return window.sessionStorage.getItem(key) ?? '';
   } catch {
     return '';
   }
 }
 
-export function setStoredApiKey(key: string): void {
+function writeSession(key: string, val: string): void {
   try {
-    if (key.trim()) {
-      window.sessionStorage.setItem(API_KEY_STORAGE, key.trim());
+    if (val.trim()) {
+      window.sessionStorage.setItem(key, val.trim());
     } else {
-      window.sessionStorage.removeItem(API_KEY_STORAGE);
+      window.sessionStorage.removeItem(key);
     }
   } catch {
     // Ignore storage errors in restricted contexts.
   }
 }
+
+export const getStoredProxyKey = (): string => readSession(PROXY_KEY_STORAGE);
+export const setStoredProxyKey = (key: string): void => writeSession(PROXY_KEY_STORAGE, key);
+export const getStoredAdminKey = (): string => readSession(ADMIN_KEY_STORAGE);
+export const setStoredAdminKey = (key: string): void => writeSession(ADMIN_KEY_STORAGE, key);
 
 export interface HealthInfo {
   status: string;
@@ -66,6 +73,12 @@ export interface InspectResponse {
   response_text: string | null;
   output_blocked: boolean;
   output_reasons: string[];
+}
+
+export interface ToolCallDecision {
+  tool_name: string;
+  allowed: boolean;
+  reasons: string[];
 }
 
 export interface AuditEvent {
@@ -195,19 +208,22 @@ export interface RedTeamLatest {
   gate_failures?: string[];
 }
 
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
+function authHeaders(scope: AuthScope, extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { ...(extra ?? {}) };
-  const key = getStoredApiKey();
+  const key =
+    scope === 'admin'
+      ? getStoredAdminKey() || getStoredProxyKey()
+      : getStoredProxyKey();
   if (key) {
     headers.Authorization = `Bearer ${key}`;
   }
   return headers;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function fetchJson<T>(url: string, scope: AuthScope, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
-    headers: authHeaders(init?.headers as Record<string, string> | undefined),
+    headers: authHeaders(scope, init?.headers as Record<string, string> | undefined),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${await res.text()}`);
@@ -216,17 +232,23 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => fetchJson<HealthInfo>('/health'),
+  health: () => fetchJson<HealthInfo>('/health', 'proxy'),
   inspect: (prompt: string, runCompletion: boolean) =>
-    fetchJson<InspectResponse>('/api/v1/inspect', {
+    fetchJson<InspectResponse>('/api/v1/inspect', 'proxy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, run_completion: runCompletion }),
     }),
+  inspectTool: (toolName: string, args: Record<string, unknown> | string) =>
+    fetchJson<ToolCallDecision>('/api/v1/tools/inspect', 'proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tool_name: toolName, arguments: args }),
+    }),
   streamChat: async (prompt: string, onDelta: (text: string) => void): Promise<void> => {
     const res = await fetch('/v1/chat/completions', {
       method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      headers: authHeaders('proxy', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         model: 'llm-shield-demo',
         stream: true,
@@ -269,13 +291,15 @@ export const api = {
     if (opts?.offset && opts.offset > 0) params.set('offset', String(opts.offset));
     if (opts?.decision && opts.decision !== 'all') params.set('decision', opts.decision);
     if (opts?.search?.trim()) params.set('search', opts.search.trim());
-    return fetchJson<AuditEvent[]>(`/api/v1/logs?${params.toString()}`);
+    return fetchJson<AuditEvent[]>(`/api/v1/logs?${params.toString()}`, 'admin');
   },
-  stats: () => fetchJson<AuditStats>('/api/v1/stats'),
-  policy: () => fetchJson<ShieldPolicy>('/api/v1/policy'),
+  stats: () => fetchJson<AuditStats>('/api/v1/stats', 'admin'),
+  policy: () => fetchJson<ShieldPolicy>('/api/v1/policy', 'admin'),
   reloadPolicy: () =>
-    fetchJson<{ reloaded: boolean; version: string; mode: string }>('/api/v1/policy/reload', {
-      method: 'POST',
-    }),
-  redteamLatest: () => fetchJson<RedTeamLatest>('/api/v1/redteam/latest'),
+    fetchJson<{ reloaded: boolean; version: string; mode: string }>(
+      '/api/v1/policy/reload',
+      'admin',
+      { method: 'POST' },
+    ),
+  redteamLatest: () => fetchJson<RedTeamLatest>('/api/v1/redteam/latest', 'admin'),
 };

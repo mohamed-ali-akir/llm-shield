@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-shield"
-version = "0.2.0"
+version = "0.5.0"
 description = "Open-source LLM firewall, reversible PII masker, ONNX prompt-injection detector, and Red-Teaming suite."
 requires-python = ">=3.12"
 dependencies = [

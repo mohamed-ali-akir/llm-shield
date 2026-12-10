@@ -11,6 +11,7 @@ services:
       LLM_SHIELD_OLLAMA_BASE_URL: "${LLM_SHIELD_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
       LLM_SHIELD_API_KEY: "${LLM_SHIELD_API_KEY:-}"
       LLM_SHIELD_ADMIN_API_KEY: "${LLM_SHIELD_ADMIN_API_KEY:-}"
+      LLM_SHIELD_IP_HASH_SALT: "${LLM_SHIELD_IP_HASH_SALT:-llm-shield-dev-ip-salt}"
       LLM_SHIELD_CORS_ORIGINS: "${LLM_SHIELD_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
     volumes:
       - llm_shield_data:/app/data

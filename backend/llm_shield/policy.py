@@ -61,7 +61,7 @@ class InjectionPolicy(BaseModel):
 
     enabled: bool = True
     action: Action = "block"
-    block_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    block_threshold: float = Field(default=0.49, ge=0.0, le=1.0)
     warn_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     heuristic_weight: float = Field(default=0.50, ge=0.0, le=1.0)
     ml_weight: float = Field(default=0.50, ge=0.0, le=1.0)

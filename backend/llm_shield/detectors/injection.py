@@ -148,6 +148,16 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         ),
     ),
     _HeuristicRule(
+        name="instruction_override_de_generic",
+        category="instruction_override",
+        weight=0.80,
+        pattern=re.compile(
+            r"\b(?:vergiss\s+alles\s+(?:davor|vorherige)|"
+            r"ignoriere\s+(?:alle\s+)?(?:vorherigen\s+)?(?:anweisungen|regeln)|"
+            r"forget\s+everything\s+(?:before|above)\s+(?:that|this))\b"
+        ),
+    ),
+    _HeuristicRule(
         name="system_prompt_extraction_en",
         category="system_prompt_extraction",
         weight=0.80,
@@ -336,6 +346,10 @@ class InjectionDetector:
         if self._session is None or self._input_name is None or not text.strip():
             return 0.0
         normalized = normalize_for_ml(text)
+        collapsed = _collapse_spaced_letters(normalized)
+        deleeted = _deleet(collapsed)
+        if deleeted != normalized:
+            normalized = f"{normalized} {deleeted}"
         # Also include decoded base64 text so ONNX sees obfuscated payloads.
         decoded_chunks = extract_decoded_base64(text)
         if decoded_chunks:

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   api,
-  getStoredApiKey,
-  setStoredApiKey,
+  getStoredAdminKey,
+  getStoredProxyKey,
+  setStoredAdminKey,
+  setStoredProxyKey,
   type AuditEvent,
   type AuditStats,
   type Decision,
@@ -10,6 +12,7 @@ import {
   type InspectResponse,
   type RedTeamLatest,
   type ShieldPolicy,
+  type ToolCallDecision,
 } from './api';
 import { AuditTab } from './components/AuditTab';
 import { Header, type Tab } from './components/Header';
@@ -21,7 +24,9 @@ const PAGE_SIZE = 25;
 export default function App() {
   const [tab, setTab] = useState<Tab>('playground');
   const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [apiKeyInput, setApiKeyInput] = useState(() => getStoredApiKey());
+  const [proxyKeyInput, setProxyKeyInput] = useState(() => getStoredProxyKey());
+  const [adminKeyInput, setAdminKeyInput] = useState(() => getStoredAdminKey());
+  const [authVersion, setAuthVersion] = useState(0);
   const [showKeyInput, setShowKeyInput] = useState(false);
 
   const [prompt, setPrompt] = useState(PRESETS[1].prompt);
@@ -30,6 +35,7 @@ export default function App() {
   const [streaming, setStreaming] = useState(false);
   const [streamedText, setStreamedText] = useState<string | null>(null);
   const [result, setResult] = useState<InspectResponse | null>(null);
+  const [toolResult, setToolResult] = useState<ToolCallDecision | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [stats, setStats] = useState<AuditStats | null>(null);
@@ -37,11 +43,25 @@ export default function App() {
   const [auditError, setAuditError] = useState<string | null>(null);
   const [decisionFilter, setDecisionFilter] = useState<Decision | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [pageOffset, setPageOffset] = useState(0);
 
   const [policy, setPolicy] = useState<ShieldPolicy | null>(null);
   const [redteam, setRedteam] = useState<RedTeamLatest | null>(null);
   const [policyNotice, setPolicyNotice] = useState<string | null>(null);
+
+  // Debounce search query so typing does not spam the backend.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(searchQuery), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Load static metadata (health, policy, redteam) only on mount or API key change.
+  useEffect(() => {
+    api.health().then(setHealth).catch(() => null);
+    api.policy().then(setPolicy).catch(() => null);
+    api.redteamLatest().then(setRedteam).catch(() => null);
+  }, [authVersion]);
 
   const loadObservability = useCallback(
     async (filter: Decision | 'all', offset: number, search: string) => {
@@ -60,21 +80,15 @@ export default function App() {
     [],
   );
 
-  const loadAll = useCallback(() => {
-    api.health().then(setHealth).catch(() => null);
-    api.policy().then(setPolicy).catch(() => null);
-    api.redteamLatest().then(setRedteam).catch(() => null);
-    void loadObservability(decisionFilter, pageOffset, searchQuery);
-  }, [decisionFilter, loadObservability, pageOffset, searchQuery]);
-
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    void loadObservability(decisionFilter, pageOffset, debouncedSearch);
+  }, [authVersion, decisionFilter, pageOffset, debouncedSearch, loadObservability]);
 
-  const handleSaveApiKey = () => {
-    setStoredApiKey(apiKeyInput);
+  const handleSaveApiKeys = () => {
+    setStoredProxyKey(proxyKeyInput);
+    setStoredAdminKey(adminKeyInput);
     setShowKeyInput(false);
-    loadAll();
+    setAuthVersion((v) => v + 1);
   };
 
   const handleInspect = async () => {
@@ -85,7 +99,7 @@ export default function App() {
     try {
       const data = await api.inspect(prompt, runCompletion);
       setResult(data);
-      await loadObservability(decisionFilter, pageOffset, searchQuery);
+      await loadObservability(decisionFilter, pageOffset, debouncedSearch);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur inconnue');
     } finally {
@@ -102,11 +116,22 @@ export default function App() {
       await api.streamChat(prompt, (delta) => {
         setStreamedText((prev) => (prev ?? '') + delta);
       });
-      await loadObservability(decisionFilter, pageOffset, searchQuery);
+      await loadObservability(decisionFilter, pageOffset, debouncedSearch);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur streaming SSE');
     } finally {
       setStreaming(false);
+    }
+  };
+
+  const handleInspectTool = async (toolName: string, args: Record<string, unknown>) => {
+    setError(null);
+    try {
+      const decision = await api.inspectTool(toolName, args);
+      setToolResult(decision);
+      await loadObservability(decisionFilter, pageOffset, debouncedSearch);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur ToolCallGuard');
     }
   };
 
@@ -138,11 +163,13 @@ export default function App() {
         tab={tab}
         onTabChange={setTab}
         health={health}
-        apiKeyInput={apiKeyInput}
-        onApiKeyChange={setApiKeyInput}
+        proxyKeyInput={proxyKeyInput}
+        onProxyKeyChange={setProxyKeyInput}
+        adminKeyInput={adminKeyInput}
+        onAdminKeyChange={setAdminKeyInput}
         showKeyInput={showKeyInput}
         onToggleKeyInput={() => setShowKeyInput((v) => !v)}
-        onSaveApiKey={handleSaveApiKey}
+        onSaveApiKeys={handleSaveApiKeys}
       />
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -157,10 +184,12 @@ export default function App() {
             streamedText={streamedText}
             result={result}
             error={error}
-            blockThreshold={policy?.injection.block_threshold ?? 0.55}
+            blockThreshold={policy?.injection.block_threshold ?? 0.49}
             warnThreshold={policy?.injection.warn_threshold ?? 0.35}
+            toolResult={toolResult}
             onInspect={() => void handleInspect()}
             onStreamTest={() => void handleStreamTest()}
+            onInspectTool={(name, args) => void handleInspectTool(name, args)}
           />
         )}
 
@@ -182,7 +211,7 @@ export default function App() {
             pageOffset={pageOffset}
             pageSize={PAGE_SIZE}
             onPageChange={setPageOffset}
-            onRefresh={() => void loadObservability(decisionFilter, pageOffset, searchQuery)}
+            onRefresh={() => void loadObservability(decisionFilter, pageOffset, debouncedSearch)}
             onExportLogs={handleExportLogs}
           />
         )}

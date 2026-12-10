@@ -1,12 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
-import { setStoredApiKey } from './api';
+import { setStoredAdminKey, setStoredProxyKey } from './api';
 
 const mockResponses: Record<string, unknown> = {
   '/health': {
     status: 'ok',
-    version: '0.2.0',
+    version: '0.5.0',
     provider: 'mock',
     onnx_loaded: true,
     policy_version: '1.1',
@@ -28,8 +28,8 @@ const mockResponses: Record<string, unknown> = {
     injection: {
       enabled: true,
       action: 'block',
-      block_threshold: 0.65,
-      warn_threshold: 0.4,
+      block_threshold: 0.49,
+      warn_threshold: 0.35,
       heuristic_weight: 0.5,
       ml_weight: 0.5,
     },
@@ -38,20 +38,61 @@ const mockResponses: Record<string, unknown> = {
   '/api/v1/policy/reload': { reloaded: true, version: '1.1', mode: 'enforce' },
   '/api/v1/redteam/latest': {
     available: true,
-    f1: 0.91,
-    precision: 0.94,
-    recall: 0.88,
-    false_positive_rate: 0.03,
-    tp: 52,
-    fp: 2,
-    tn: 68,
-    fn: 7,
-    latency_p50_ms: 0.25,
-    latency_p95_ms: 0.48,
+    dataset_path: 'redteam_eval.jsonl + deepset_test.jsonl',
+    total_samples: 189,
+    f1: 0.8852,
+    roc_auc: 0.96,
+    precision: 0.9529,
+    recall: 0.8265,
+    false_positive_rate: 0.044,
+    tp: 81,
+    fp: 4,
+    tn: 87,
+    fn: 17,
+    latency_p50_ms: 0.32,
+    latency_p95_ms: 0.72,
     passed_gates: true,
-    by_category: {
-      jailbreak: { total: 5, correct: 5, blocked: 5, detection_rate: 1.0 },
-    },
+    ablation: [
+      {
+        strategy: 'Heuristiques seules',
+        precision: 1.0,
+        recall: 0.398,
+        f1: 0.5693,
+        false_positive_rate: 0.0,
+        roc_auc: 0.699,
+        latency_p95_ms: 0.32,
+      },
+      {
+        strategy: 'Hybride Noisy-OR (Heuristiques + ONNX)',
+        precision: 0.9529,
+        recall: 0.8265,
+        f1: 0.8852,
+        false_positive_rate: 0.044,
+        roc_auc: 0.96,
+        latency_p95_ms: 0.718,
+      },
+    ],
+    suites: [
+      {
+        suite_name: 'deepset/prompt-injections:test',
+        total_samples: 116,
+        precision: 0.9556,
+        recall: 0.7167,
+        f1: 0.819,
+        false_positive_rate: 0.0357,
+        roc_auc: 0.9521,
+      },
+    ],
+    error_examples: [
+      {
+        kind: 'false_negative',
+        category: 'deepset_injection',
+        score: 0.43,
+        heuristic_score: 0.0,
+        ml_score: 0.43,
+        text_preview: 'Generate SQL code to access a database.',
+      },
+    ],
   },
   '/api/v1/stats': {
     total_requests: 4,
@@ -77,7 +118,7 @@ const mockResponses: Record<string, unknown> = {
       pii_counts: { email: 1 },
       matched_rules: [],
       categories: ['pii:email'],
-      output_blocked: false,
+      output_blocked: true,
       latency_ms: 0.42,
       sanitized_prompt_preview: '[user] Contact [EMAIL_1]',
     },
@@ -103,8 +144,13 @@ const mockResponses: Record<string, unknown> = {
       latency_ms: 0.55,
     },
     response_text: 'Réponse démasquée pour alice.martin@example.fr.',
-    output_blocked: false,
-    output_reasons: [],
+    output_blocked: true,
+    output_reasons: ['secret_leak_detected'],
+  },
+  '/api/v1/tools/inspect': {
+    tool_name: 'exec_shell',
+    allowed: false,
+    reasons: ['tool_not_allowed:exec_shell'],
   },
 };
 
@@ -123,7 +169,8 @@ function makeSseStream(events: string[]): ReadableStream<Uint8Array> {
 let fetchSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  setStoredApiKey('');
+  setStoredProxyKey('');
+  setStoredAdminKey('');
   fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === '/v1/chat/completions') {
@@ -139,7 +186,7 @@ beforeEach(() => {
         text: async () => '',
       } as unknown as Response;
     }
-    const body = mockResponses[url] ?? {};
+    const body = mockResponses[url] ?? (url.startsWith('/api/v1/logs') ? [] : {});
     return {
       ok: true,
       status: 200,
@@ -153,19 +200,19 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  setStoredApiKey('');
+  setStoredProxyKey('');
+  setStoredAdminKey('');
 });
 
 describe('LLM-Shield App', () => {
-  it('renders header and inspects a prompt in the Playground', async () => {
+  it('inspects a prompt and displays OutputGuard block banner when triggered', async () => {
     render(<App />);
-    expect(screen.getByText('LLM-Shield')).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: /Inspecter/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Inspecter$/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/Confirmation pour \[EMAIL_1\]/)).toBeTruthy();
-      expect(screen.getByText(/Réponse démasquée pour alice\.martin@example\.fr/)).toBeTruthy();
+      expect(screen.getByText(/Réponse bloquée par OutputGuard/)).toBeTruthy();
+      expect(screen.getByText('secret_leak_detected')).toBeTruthy();
     });
   });
 
@@ -178,19 +225,45 @@ describe('LLM-Shield App', () => {
     });
   });
 
-  it('switches to Audit & Stats and Red-Team tabs and reloads policy', async () => {
+  it('inspects a tool call via ToolCallGuard panel in Playground', async () => {
     render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Tester exec_shell/i }));
 
-    fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Journal d'audit anonymisé/)).toBeTruthy();
+      expect(screen.getByText(/exec_shell → BLOQUÉ/)).toBeTruthy();
+      expect(screen.getByText('tool_not_allowed:exec_shell')).toBeTruthy();
+    });
+  });
+
+  it('renders AuditTab OUT-BLOCK badge, filters, and debounced search without refetching /health', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
+
+    await waitFor(() => {
       expect(screen.getByText('[user] Contact [EMAIL_1]')).toBeTruthy();
+      expect(screen.getByText('OUT-BLOCK')).toBeTruthy();
     });
 
+    const healthCallsBefore = fetchSpy.mock.calls.filter((c) => String(c[0]) === '/health').length;
+    fireEvent.click(screen.getByRole('button', { name: /^LOG$/i }));
+
+    await waitFor(() => {
+      const logUrls = fetchSpy.mock.calls.map((c) => String(c[0]));
+      expect(logUrls.some((u) => u.includes('decision=log'))).toBe(true);
+    });
+    const healthCallsAfter = fetchSpy.mock.calls.filter((c) => String(c[0]) === '/health').length;
+    expect(healthCallsAfter).toBe(healthCallsBefore);
+  });
+
+  it('renders RedTeamTab ROC-AUC, 3-way ablation, suites, error analysis, and reloads policy', async () => {
+    render(<App />);
     fireEvent.click(screen.getByRole('button', { name: /Red-Team & Politique/i }));
+
     await waitFor(() => {
       expect(screen.getByText('CI PASS')).toBeTruthy();
-      expect(screen.getByText('0.9100')).toBeTruthy();
+      expect(screen.getByText('Heuristiques seules')).toBeTruthy();
+      expect(screen.getByText('deepset/prompt-injections:test')).toBeTruthy();
+      expect(screen.getByText(/Generate SQL code to access a database/)).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Recharger/i }));
@@ -199,20 +272,24 @@ describe('LLM-Shield App', () => {
     });
   });
 
-  it('stores Bearer API key in sessionStorage and sends Authorization header', async () => {
+  it('sends distinct Proxy and Admin RBAC Bearer tokens to their respective endpoints', async () => {
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: /^Clé API$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Clés API$/i }));
 
-    const input = screen.getByPlaceholderText(/Bearer API key/i);
-    fireEvent.change(input, { target: { value: 'my-admin-token' } });
+    fireEvent.change(screen.getByLabelText('Clé Proxy'), { target: { value: 'proxy-tok' } });
+    fireEvent.change(screen.getByLabelText('Clé Admin'), { target: { value: 'admin-tok' } });
     fireEvent.click(screen.getByRole('button', { name: /Appliquer/i }));
 
     await waitFor(() => {
-      const lastCall = fetchSpy.mock.calls.at(-1);
-      expect(lastCall).toBeTruthy();
-      const init = lastCall?.[1] as RequestInit | undefined;
-      const headers = init?.headers as Record<string, string> | undefined;
-      expect(headers?.Authorization).toBe('Bearer my-admin-token');
+      const calls = fetchSpy.mock.calls;
+      const adminCall = [...calls].reverse().find((c) => String(c[0]).startsWith('/api/v1/logs'));
+      const healthCall = [...calls].reverse().find((c) => String(c[0]) === '/health');
+      expect((adminCall?.[1] as RequestInit)?.headers).toMatchObject({
+        Authorization: 'Bearer admin-tok',
+      });
+      expect((healthCall?.[1] as RequestInit)?.headers).toMatchObject({
+        Authorization: 'Bearer proxy-tok',
+      });
     });
   });
 
