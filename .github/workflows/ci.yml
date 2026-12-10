@@ -40,9 +40,15 @@ jobs:
       - name: Run full verification (lint, typecheck, tests, build)
         run: make check
 
-      - name: Run Red-Teaming regression gates
+      - name: Run Red-Teaming regression gates (bilingual + deepset)
         run: make redteam
 
-      - name: Frontend dependency audit (informational)
+      - name: Verify production Docker image builds
+        run: docker build -t llm-shield:ci .
+
+      - name: Security dependency audits (informational)
         continue-on-error: true
-        run: npm --prefix frontend audit --audit-level=high
+        run: |
+          .venv/bin/pip install pip-audit
+          .venv/bin/pip-audit -r <( .venv/bin/pip freeze ) || true
+          npm --prefix frontend audit --audit-level=high

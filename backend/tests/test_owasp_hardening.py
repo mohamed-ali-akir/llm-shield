@@ -26,8 +26,10 @@ class _TimeoutProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str:
-        _ = (model, messages, max_tokens)
+        _ = (model, messages, max_tokens, temperature, top_p)
         raise httpx.ReadTimeout("simulated upstream timeout")
 
     async def stream(
@@ -35,8 +37,10 @@ class _TimeoutProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> AsyncIterator[str]:
-        _ = (model, messages, max_tokens)
+        _ = (model, messages, max_tokens, temperature, top_p)
         raise httpx.ReadTimeout("simulated upstream stream timeout")
         yield ""  # pragma: no cover
 
@@ -267,3 +271,78 @@ def test_allowed_models_policy_reload_and_tool_call_guard(tmp_path: Path) -> Non
         ).allowed
         is False
     )
+
+
+def test_rate_limiter_not_bypassed_by_changing_auth_header_and_evicts_stale() -> None:
+    from llm_shield.security import SlidingWindowRateLimiter
+
+    limiter = SlidingWindowRateLimiter(max_per_minute=2, max_keys=100)
+    assert limiter.allow("10.0.0.1") is True
+    assert limiter.allow("10.0.0.1") is True
+    assert limiter.allow("10.0.0.1") is False
+
+    # Bounded key eviction prevents unbounded memory growth.
+    for idx in range(150):
+        limiter.allow(f"192.0.2.{idx}")
+    assert len(limiter._buckets) <= 100
+
+
+def test_chunked_body_without_content_length_still_rejected_413(tmp_path: Path) -> None:
+    cfg = Settings(provider="mock", db_path=tmp_path / "audit.db", max_body_bytes=200)
+    client = TestClient(create_app(settings=cfg))
+
+    def chunked_gen() -> list[bytes]:
+        return [b'{"prompt":"', b"A" * 300, b'","run_completion":false}']
+
+    resp = client.post(
+        "/api/v1/inspect",
+        content=iter(chunked_gen()),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+
+
+def test_onnx_sha256_fails_closed_when_meta_missing(tmp_path: Path) -> None:
+    fake_model = tmp_path / "orphan.onnx"
+    fake_model.write_bytes(b"some-bytes")
+    with pytest.raises(RuntimeError, match="metadata file missing"):
+        InjectionDetector(model_path=fake_model, verify_sha256=True)
+
+
+def test_audit_store_hashes_client_ip_and_exposes_tools_inspect_endpoint(tmp_path: Path) -> None:
+    import sqlite3
+
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        'version: "1.1"\nmode: "enforce"\nlimits:\n  allowed_tools: ["search_docs"]\n',
+        encoding="utf-8",
+    )
+    cfg = Settings(provider="mock", db_path=tmp_path / "audit.db", policy_path=policy_file)
+    client = TestClient(create_app(settings=cfg))
+
+    ok = client.post(
+        "/v1/chat/completions",
+        json={"model": "llm-shield-demo", "messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["usage"]["total_tokens"] >= 2
+
+    with sqlite3.connect(str(cfg.db_path)) as conn:
+        rows = conn.execute("SELECT client_ip_hash FROM audit_events").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] != "testclient"
+    assert len(rows[0][0]) == 16
+
+    tool_ok = client.post(
+        "/api/v1/tools/inspect",
+        json={"tool_name": "search_docs", "arguments": {"query": "FastAPI"}},
+    )
+    assert tool_ok.status_code == 200
+    assert tool_ok.json()["allowed"] is True
+
+    tool_denied = client.post(
+        "/api/v1/tools/inspect",
+        json={"tool_name": "drop_database", "arguments": {}},
+    )
+    assert tool_denied.status_code == 200
+    assert tool_denied.json()["allowed"] is False

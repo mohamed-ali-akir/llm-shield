@@ -23,6 +23,7 @@ from llm_shield import __version__
 from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, OutputGuard
+from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
 from llm_shield.firewall import FirewallEngine, InspectionSummary, SafeStreamProcessor
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.providers import (
@@ -32,7 +33,11 @@ from llm_shield.providers import (
     OpenAIProvider,
     UpstreamProvider,
 )
-from llm_shield.security import SecurityMiddleware, SlidingWindowRateLimiter
+from llm_shield.security import (
+    MaxBodySizeMiddleware,
+    SecurityMiddleware,
+    SlidingWindowRateLimiter,
+)
 from llm_shield.storage.audit import AuditEvent, AuditStats, AuditStore, Decision
 
 logger = logging.getLogger("llm_shield.security")
@@ -44,8 +49,16 @@ class OpenAIChatRequest(BaseModel):
     model: str = "llm-shield-demo"
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
-    temperature: float | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, ge=1, le=128_000)
+
+
+class ToolInspectRequest(BaseModel):
+    """Request body for inspecting an LLM tool call via ToolCallGuard."""
+
+    tool_name: str = Field(min_length=1, max_length=128)
+    arguments: dict[str, Any] | str = Field(default_factory=dict)
 
 
 class OllamaChatRequest(BaseModel):
@@ -138,6 +151,7 @@ def create_app(
             yield
         finally:
             await shared_http.aclose()
+            audit_store.close()
 
     is_prod = cfg.env == "production"
     application = FastAPI(
@@ -151,8 +165,11 @@ def create_app(
     )
     application.add_middleware(
         SecurityMiddleware,
-        max_body_bytes=cfg.max_body_bytes,
         rate_limiter=rate_limiter,
+    )
+    application.add_middleware(
+        MaxBodySizeMiddleware,
+        max_body_bytes=cfg.max_body_bytes,
     )
     application.add_middleware(
         CORSMiddleware,
@@ -236,9 +253,17 @@ def create_app(
         model: str,
         messages: list[ChatMessage],
         max_tokens: int,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str:
         try:
-            return await upstream.complete(model, messages, max_tokens=max_tokens)
+            return await upstream.complete(
+                model,
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            )
         except httpx.TimeoutException as exc:
             raise HTTPException(status_code=504, detail="Upstream LLM request timed out") from exc
         except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError) as exc:
@@ -316,6 +341,8 @@ def create_app(
                         req.model,
                         ctx.sanitized_messages,
                         max_tokens=max_tokens,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
                     ):
                         out_text = processor.feed(delta)
                         if processor.blocked:
@@ -420,7 +447,13 @@ def create_app(
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
-        raw_reply = await _call_upstream_complete(req.model, ctx.sanitized_messages, max_tokens)
+        raw_reply = await _call_upstream_complete(
+            req.model,
+            ctx.sanitized_messages,
+            max_tokens,
+            temperature=req.temperature,
+            top_p=req.top_p,
+        )
         out_res = await asyncio.to_thread(
             engine.inspect_output,
             raw_reply,
@@ -433,6 +466,9 @@ def create_app(
                 ctx.audit_event.id,
                 out_res.reasons,
             )
+
+        prompt_tokens = max(1, sum(len(m.content) for m in req.messages) // 4)
+        completion_tokens = max(1, len(out_res.safe_text) // 4)
 
         return JSONResponse(
             status_code=200,
@@ -448,6 +484,11 @@ def create_app(
                         "finish_reason": "content_filter" if out_res.blocked else "stop",
                     }
                 ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
                 "llm_shield": {
                     "decision": ctx.summary.decision,
                     "injection_score": ctx.summary.injection.score,
@@ -633,6 +674,12 @@ def create_app(
             output_blocked=out_res.blocked,
             output_reasons=out_res.reasons,
         )
+
+    @application.post("/api/v1/tools/inspect", dependencies=[Depends(verify_proxy_key)])
+    async def inspect_tool_call(req: ToolInspectRequest) -> ToolCallDecision:
+        allowed = set(engine.policy.limits.allowed_tools)
+        guard = ToolCallGuard(allowed_tools=allowed, injection_detector=detector)
+        return await asyncio.to_thread(guard.inspect, req.tool_name, req.arguments, engine.policy)
 
     @application.get("/api/v1/logs", dependencies=[Depends(verify_admin_key)])
     async def get_logs(

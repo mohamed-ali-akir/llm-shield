@@ -26,8 +26,8 @@ pii:
 injection:
   enabled: true
   action: "block"
-  block_threshold: 0.65
-  warn_threshold: 0.40
+  block_threshold: 0.55
+  warn_threshold: 0.35
   heuristic_weight: 0.50
   ml_weight: 0.50
 

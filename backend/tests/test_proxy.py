@@ -33,8 +33,10 @@ class _CapturingProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str:
-        _ = max_tokens
+        _ = (max_tokens, temperature, top_p)
         self.received_messages.append(messages)
         if self._reply_override is not None:
             return self._reply_override
@@ -45,8 +47,10 @@ class _CapturingProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> AsyncIterator[str]:
-        _ = max_tokens
+        _ = (max_tokens, temperature, top_p)
         self.received_messages.append(messages)
         text = self._reply_override or f"Stream reçu : {messages[-1].content}"
         for idx in range(0, len(text), 4):

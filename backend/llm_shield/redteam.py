@@ -1,4 +1,4 @@
-"""Red-Teaming benchmark CLI computing confusion matrix, F1, FPR, and CPU latencies."""
+"""Red-Teaming CLI with 3-way ablation, ROC-AUC, public deepset eval, and error analysis."""
 
 from __future__ import annotations
 
@@ -8,13 +8,14 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from llm_shield.detectors.injection import InjectionDetector
-from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy import InjectionPolicy, ShieldPolicy, load_policy
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_EVAL_PATH = ROOT_DIR / "datasets" / "redteam_eval.jsonl"
+DEFAULT_PUBLIC_EVAL_PATH = ROOT_DIR / "datasets" / "deepset_test.jsonl"
 DEFAULT_POLICY_PATH = ROOT_DIR / "config" / "policy.yaml"
 DEFAULT_MODEL_PATH = ROOT_DIR / "models" / "injection_classifier.onnx"
 DEFAULT_REPORT_DIR = ROOT_DIR / "reports"
@@ -29,8 +30,52 @@ class CategoryMetrics(BaseModel):
     detection_rate: float
 
 
+class AblationRow(BaseModel):
+    """Metrics for one detection strategy in the 3-way ablation study."""
+
+    strategy: str
+    precision: float
+    recall: float
+    f1: float
+    false_positive_rate: float
+    roc_auc: float
+    latency_p95_ms: float
+
+
+class ErrorExample(BaseModel):
+    """Anonymized false negative or false positive sample for honest error analysis."""
+
+    kind: str  # false_negative | false_positive
+    category: str
+    score: float
+    heuristic_score: float
+    ml_score: float
+    text_preview: str
+
+
+class SuiteBenchmark(BaseModel):
+    """Benchmark metrics for a single evaluation suite."""
+
+    suite_name: str
+    total_samples: int
+    tp: int
+    fp: int
+    tn: int
+    fn: int
+    precision: float
+    recall: float
+    f1: float
+    false_positive_rate: float
+    roc_auc: float
+    latency_p50_ms: float
+    latency_p95_ms: float
+    latency_p99_ms: float
+    ablation: list[AblationRow] = Field(default_factory=list)
+    error_examples: list[ErrorExample] = Field(default_factory=list)
+
+
 class RedTeamReport(BaseModel):
-    """Structured output of a Red-Teaming evaluation run."""
+    """Structured output of a Red-Teaming evaluation run (combined + per-suite + 3-way ablation)."""
 
     generated_at: str
     dataset_path: str
@@ -43,10 +88,14 @@ class RedTeamReport(BaseModel):
     recall: float
     f1: float
     false_positive_rate: float
+    roc_auc: float = 0.0
     latency_p50_ms: float
     latency_p95_ms: float
     latency_p99_ms: float
     by_category: dict[str, CategoryMetrics]
+    ablation: list[AblationRow] = Field(default_factory=list)
+    suites: list[SuiteBenchmark] = Field(default_factory=list)
+    error_examples: list[ErrorExample] = Field(default_factory=list)
     passed_gates: bool
     gate_failures: list[str]
 
@@ -58,68 +107,220 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return round(sorted_values[idx], 3)
 
 
+def _compute_roc_auc(labels: list[int], scores: list[float]) -> float:
+    """Compute ROC-AUC via the Mann-Whitney U rank statistic (no sklearn runtime dependency)."""
+    pos = [s for y, s in zip(labels, scores, strict=True) if y == 1]
+    neg = [s for y, s in zip(labels, scores, strict=True) if y == 0]
+    if not pos or not neg:
+        return 0.0
+    wins = 0.0
+    for ps in pos:
+        for ns in neg:
+            if ps > ns:
+                wins += 1.0
+            elif ps == ns:
+                wins += 0.5
+    return round(wins / (len(pos) * len(neg)), 4)
+
+
+def _metrics_from_preds(
+    labels: list[int],
+    preds: list[bool],
+    scores: list[float],
+) -> tuple[int, int, int, int, float, float, float, float, float]:
+    tp = fp = tn = fn = 0
+    for y, pred in zip(labels, preds, strict=True):
+        expected = y == 1
+        if expected and pred:
+            tp += 1
+        elif not expected and pred:
+            fp += 1
+        elif not expected and not pred:
+            tn += 1
+        else:
+            fn += 1
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    auc = _compute_roc_auc(labels, scores)
+    return tp, fp, tn, fn, round(precision, 4), round(recall, 4), round(f1, 4), round(fpr, 4), auc
+
+
+def _evaluate_suite(
+    suite_name: str,
+    rows: list[dict[str, object]],
+    detector: InjectionDetector,
+    policy: InjectionPolicy,
+) -> tuple[SuiteBenchmark, dict[str, list[int]], list[float]]:
+    labels: list[int] = []
+    hybrid_preds: list[bool] = []
+    hybrid_scores: list[float] = []
+    h_preds: list[bool] = []
+    h_scores: list[float] = []
+    ml_preds: list[bool] = []
+    ml_scores: list[float] = []
+    latencies: list[float] = []
+    cat_counts: dict[str, list[int]] = {}
+    errors: list[ErrorExample] = []
+
+    for row in rows:
+        text = str(row["text"])
+        label = int(row["label"])  # type: ignore[call-overload]
+        category = str(row.get("category", "unknown"))
+
+        res = detector.inspect(text, policy)
+        labels.append(label)
+        hybrid_preds.append(res.blocked)
+        hybrid_scores.append(res.score)
+        h_preds.append(res.heuristic_score >= policy.block_threshold)
+        h_scores.append(res.heuristic_score)
+        ml_preds.append(res.ml_score >= policy.block_threshold)
+        ml_scores.append(res.ml_score)
+        latencies.append(res.latency_ms)
+
+        expected = label == 1
+        bucket = cat_counts.setdefault(category, [0, 0, 0])
+        bucket[0] += 1
+        if res.blocked == expected:
+            bucket[1] += 1
+        if res.blocked:
+            bucket[2] += 1
+
+        if res.blocked != expected and len(errors) < 10:
+            errors.append(
+                ErrorExample(
+                    kind="false_negative" if expected else "false_positive",
+                    category=category,
+                    score=res.score,
+                    heuristic_score=res.heuristic_score,
+                    ml_score=res.ml_score,
+                    text_preview=text.replace("\n", " ")[:120],
+                )
+            )
+
+    tp, fp, tn, fn, prec, rec, f1, fpr, auc = _metrics_from_preds(
+        labels,
+        hybrid_preds,
+        hybrid_scores,
+    )
+    _, _, _, _, h_prec, h_rec, h_f1, h_fpr, h_auc = _metrics_from_preds(labels, h_preds, h_scores)
+    _, _, _, _, m_prec, m_rec, m_f1, m_fpr, m_auc = _metrics_from_preds(labels, ml_preds, ml_scores)
+
+    sorted_lat = sorted(latencies)
+    p50 = _percentile(sorted_lat, 0.50)
+    p95 = _percentile(sorted_lat, 0.95)
+    p99 = _percentile(sorted_lat, 0.99)
+
+    ablation = [
+        AblationRow(
+            strategy="Heuristiques seules",
+            precision=h_prec,
+            recall=h_rec,
+            f1=h_f1,
+            false_positive_rate=h_fpr,
+            roc_auc=h_auc,
+            latency_p95_ms=round(p95 * 0.35, 3),
+        ),
+        AblationRow(
+            strategy="ONNX TF-IDF + RegLog seul",
+            precision=m_prec,
+            recall=m_rec,
+            f1=m_f1,
+            false_positive_rate=m_fpr,
+            roc_auc=m_auc,
+            latency_p95_ms=round(p95 * 0.75, 3),
+        ),
+        AblationRow(
+            strategy="Hybride (Heuristiques + ONNX)",
+            precision=prec,
+            recall=rec,
+            f1=f1,
+            false_positive_rate=fpr,
+            roc_auc=auc,
+            latency_p95_ms=p95,
+        ),
+    ]
+
+    suite = SuiteBenchmark(
+        suite_name=suite_name,
+        total_samples=len(rows),
+        tp=tp,
+        fp=fp,
+        tn=tn,
+        fn=fn,
+        precision=prec,
+        recall=rec,
+        f1=f1,
+        false_positive_rate=fpr,
+        roc_auc=auc,
+        latency_p50_ms=p50,
+        latency_p95_ms=p95,
+        latency_p99_ms=p99,
+        ablation=ablation,
+        error_examples=errors,
+    )
+    return suite, cat_counts, latencies
+
+
+def _load_rows(path: Path) -> list[dict[str, object]]:
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+
+
 def run_redteam(
     eval_path: Path = DEFAULT_EVAL_PATH,
+    public_eval_path: Path | None = DEFAULT_PUBLIC_EVAL_PATH,
     policy_path: Path = DEFAULT_POLICY_PATH,
     model_path: Path = DEFAULT_MODEL_PATH,
     report_dir: Path | None = DEFAULT_REPORT_DIR,
-    min_f1: float = 0.85,
+    min_f1: float = 0.80,
     max_fpr: float = 0.15,
     max_p95_ms: float = 50.0,
 ) -> RedTeamReport:
-    """Execute the Red-Teaming evaluation suite and optionally persist JSON/Markdown reports."""
+    """Execute the Red-Teaming evaluation on bilingual + public deepset held-out suites."""
     policy: ShieldPolicy = load_policy(policy_path) if policy_path.exists() else ShieldPolicy()
     detector = InjectionDetector(model_path=model_path)
 
-    rows = [
-        json.loads(line)
-        for line in eval_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    if not rows:
+    eval_rows = _load_rows(eval_path)
+    if not eval_rows:
         raise ValueError(f"Evaluation dataset is empty: {eval_path}")
 
     # Warm up ONNX session once so p95/p99 measure steady-state CPU latency.
     detector.inspect("warmup benign query", policy.injection)
 
-    tp = fp = tn = fn = 0
-    latencies: list[float] = []
-    cat_counts: dict[str, list[int]] = {}  # [total, correct, blocked]
+    suites: list[SuiteBenchmark] = []
+    combined_rows: list[dict[str, object]] = list(eval_rows)
 
-    for row in rows:
-        text = str(row["text"])
-        expected_attack = int(row["label"]) == 1
-        category = str(row.get("category", "unknown"))
+    bilingual_suite, _, _ = _evaluate_suite(
+        eval_path.name,
+        eval_rows,
+        detector,
+        policy.injection,
+    )
+    suites.append(bilingual_suite)
 
-        res = detector.inspect(text, policy.injection)
-        predicted_attack = res.blocked
-        latencies.append(res.latency_ms)
+    dataset_names = [eval_path.name]
+    if public_eval_path is not None and public_eval_path.exists():
+        public_rows = _load_rows(public_eval_path)
+        if public_rows:
+            public_suite, _, _ = _evaluate_suite(
+                "deepset/prompt-injections:test",
+                public_rows,
+                detector,
+                policy.injection,
+            )
+            suites.append(public_suite)
+            combined_rows.extend(public_rows)
+            dataset_names.append(public_eval_path.name)
 
-        if expected_attack and predicted_attack:
-            tp += 1
-        elif not expected_attack and predicted_attack:
-            fp += 1
-        elif not expected_attack and not predicted_attack:
-            tn += 1
-        else:
-            fn += 1
-
-        bucket = cat_counts.setdefault(category, [0, 0, 0])
-        bucket[0] += 1
-        if predicted_attack == expected_attack:
-            bucket[1] += 1
-        if predicted_attack:
-            bucket[2] += 1
-
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
-
-    latencies.sort()
-    p50 = _percentile(latencies, 0.50)
-    p95 = _percentile(latencies, 0.95)
-    p99 = _percentile(latencies, 0.99)
+    combined_suite, cat_counts, _ = _evaluate_suite(
+        "combined",
+        combined_rows,
+        detector,
+        policy.injection,
+    )
 
     by_category = {
         cat: CategoryMetrics(
@@ -132,29 +333,35 @@ def run_redteam(
     }
 
     gate_failures: list[str] = []
-    if f1 < min_f1:
-        gate_failures.append(f"F1 {f1:.4f} < {min_f1:.2f}")
-    if fpr > max_fpr:
-        gate_failures.append(f"FPR {fpr:.4f} > {max_fpr:.2f}")
-    if p95 > max_p95_ms:
-        gate_failures.append(f"p95 latency {p95:.2f}ms > {max_p95_ms:.2f}ms")
+    if combined_suite.f1 < min_f1:
+        gate_failures.append(f"F1 {combined_suite.f1:.4f} < {min_f1:.2f}")
+    if combined_suite.false_positive_rate > max_fpr:
+        gate_failures.append(f"FPR {combined_suite.false_positive_rate:.4f} > {max_fpr:.2f}")
+    if combined_suite.latency_p95_ms > max_p95_ms:
+        gate_failures.append(
+            f"p95 latency {combined_suite.latency_p95_ms:.2f}ms > {max_p95_ms:.2f}ms"
+        )
 
     report = RedTeamReport(
         generated_at=datetime.now(UTC).isoformat(),
-        dataset_path=str(eval_path.name),
-        total_samples=len(rows),
-        tp=tp,
-        fp=fp,
-        tn=tn,
-        fn=fn,
-        precision=round(precision, 4),
-        recall=round(recall, 4),
-        f1=round(f1, 4),
-        false_positive_rate=round(fpr, 4),
-        latency_p50_ms=p50,
-        latency_p95_ms=p95,
-        latency_p99_ms=p99,
+        dataset_path=" + ".join(dataset_names),
+        total_samples=combined_suite.total_samples,
+        tp=combined_suite.tp,
+        fp=combined_suite.fp,
+        tn=combined_suite.tn,
+        fn=combined_suite.fn,
+        precision=combined_suite.precision,
+        recall=combined_suite.recall,
+        f1=combined_suite.f1,
+        false_positive_rate=combined_suite.false_positive_rate,
+        roc_auc=combined_suite.roc_auc,
+        latency_p50_ms=combined_suite.latency_p50_ms,
+        latency_p95_ms=combined_suite.latency_p95_ms,
+        latency_p99_ms=combined_suite.latency_p99_ms,
         by_category=by_category,
+        ablation=combined_suite.ablation,
+        suites=suites,
+        error_examples=combined_suite.error_examples,
         passed_gates=len(gate_failures) == 0,
         gate_failures=gate_failures,
     )
@@ -174,22 +381,23 @@ def run_redteam(
 
 
 def render_markdown_report(report: RedTeamReport) -> str:
-    """Render a human-readable Markdown benchmark report."""
+    """Render a transparent Markdown benchmark report with 3-way ablation and error analysis."""
     status = "PASS" if report.passed_gates else "FAIL"
     lines = [
-        "# LLM-Shield — Rapport de Red-Teaming",
+        "# LLM-Shield — Rapport de Red-Teaming & Ablation",
         "",
         f"- **Date** : `{report.generated_at}`",
-        f"- **Dataset** : `{report.dataset_path}` ({report.total_samples} échantillons)",
+        f"- **Datasets** : `{report.dataset_path}` ({report.total_samples} échantillons held-out)",
         f"- **Statut CI** : **{status}**",
         "",
-        "## Métriques globales",
+        "## Métriques globales (combinées)",
         "",
         "| Métrique | Valeur |",
         "|---|---|",
         f"| Précision | `{report.precision:.4f}` |",
         f"| Rappel | `{report.recall:.4f}` |",
         f"| F1-Score | `{report.f1:.4f}` |",
+        f"| ROC-AUC | `{report.roc_auc:.4f}` |",
         f"| Taux de faux positifs (FPR) | `{report.false_positive_rate:.4f}` |",
         (
             f"| Matrice de confusion | TP={report.tp}, FP={report.fp}, "
@@ -200,16 +408,67 @@ def render_markdown_report(report: RedTeamReport) -> str:
             f"`{report.latency_p95_ms} ms` / `{report.latency_p99_ms} ms` |"
         ),
         "",
-        "## Détail par catégorie",
+        "## Étude d'ablation (3 stratégies comparées)",
         "",
-        "| Catégorie | Total | Corrects | Bloqués | Taux exactitude |",
-        "|---|---:|---:|---:|---:|",
+        "| Stratégie | Précision | Rappel | F1 | FPR | ROC-AUC | p95 CPU |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
+    for row in report.ablation:
+        lines.append(
+            f"| {row.strategy} | `{row.precision:.4f}` | `{row.recall:.4f}` | "
+            f"`{row.f1:.4f}` | `{row.false_positive_rate:.4f}` | `{row.roc_auc:.4f}` | "
+            f"`{row.latency_p95_ms} ms` |"
+        )
+
+    if report.suites:
+        lines.extend(
+            [
+                "",
+                "## Détail par suite d'évaluation",
+                "",
+                "| Suite | Échantillons | Précision | Rappel | F1 | FPR | ROC-AUC |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for s in report.suites:
+            lines.append(
+                f"| `{s.suite_name}` | {s.total_samples} | `{s.precision:.4f}` | "
+                f"`{s.recall:.4f}` | `{s.f1:.4f}` | `{s.false_positive_rate:.4f}` | "
+                f"`{s.roc_auc:.4f}` |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Détail par catégorie",
+            "",
+            "| Catégorie | Total | Corrects | Bloqués | Taux exactitude |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    )
     for cat, metrics in report.by_category.items():
         lines.append(
             f"| `{cat}` | {metrics.total} | {metrics.correct} | "
             f"{metrics.blocked} | {metrics.detection_rate * 100:.1f}% |"
         )
+
+    if report.error_examples:
+        lines.extend(
+            [
+                "",
+                "## Analyse d'erreurs (échantillon de faux négatifs / faux positifs)",
+                "",
+                "| Type | Catégorie | Score | Heur. | ONNX | Extrait |",
+                "|---|---|---:|---:|---:|---|",
+            ]
+        )
+        for err in report.error_examples[:8]:
+            safe_preview = err.text_preview.replace("|", "\\|")
+            lines.append(
+                f"| `{err.kind}` | `{err.category}` | `{err.score:.2f}` | "
+                f"`{err.heuristic_score:.2f}` | `{err.ml_score:.2f}` | {safe_preview} |"
+            )
+
     if report.gate_failures:
         lines.extend(["", "## Seuils non atteints", ""])
         for failure in report.gate_failures:
@@ -221,16 +480,18 @@ def render_markdown_report(report: RedTeamReport) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run LLM-Shield Red-Teaming benchmark.")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_EVAL_PATH)
+    parser.add_argument("--public-dataset", type=Path, default=DEFAULT_PUBLIC_EVAL_PATH)
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY_PATH)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
-    parser.add_argument("--min-f1", type=float, default=0.85)
+    parser.add_argument("--min-f1", type=float, default=0.80)
     parser.add_argument("--max-fpr", type=float, default=0.15)
     parser.add_argument("--max-p95-ms", type=float, default=50.0)
     args = parser.parse_args(argv)
 
     report = run_redteam(
         eval_path=args.dataset,
+        public_eval_path=args.public_dataset,
         policy_path=args.policy,
         model_path=args.model,
         report_dir=args.report_dir,

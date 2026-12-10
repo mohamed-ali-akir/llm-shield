@@ -28,6 +28,7 @@ class LimitsPolicy(BaseModel):
     allow_client_system_role: bool = True
     inspect_system_messages: bool = True
     allowed_models: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
 
 
 def _default_pii_entities() -> dict[PIIEntityType, Action]:

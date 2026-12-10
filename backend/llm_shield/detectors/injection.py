@@ -306,11 +306,13 @@ class InjectionDetector:
     @staticmethod
     def _verify_model_integrity(model_path: Path, meta_path: Path | None) -> None:
         if meta_path is None or not meta_path.exists():
-            return
+            raise RuntimeError(
+                f"ONNX model metadata file missing for integrity verification: {meta_path}"
+            )
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         expected = meta.get("model_sha256")
         if not expected:
-            return
+            raise RuntimeError(f"ONNX model_sha256 missing in metadata file: {meta_path}")
         actual = _sha256_file(model_path)
         if actual != expected:
             raise RuntimeError(
@@ -364,20 +366,9 @@ class InjectionDetector:
         h_score, matched_rules, categories = _evaluate_heuristics(text)
         ml_score = self.predict_ml_score(text)
 
-        if self.has_onnx_model:
-            total_weight = active_policy.heuristic_weight + active_policy.ml_weight
-            weighted = (
-                h_score * active_policy.heuristic_weight + ml_score * active_policy.ml_weight
-            ) / total_weight
-            # Allow either high-precision heuristics OR high-confidence ONNX ML
-            # to block without being diluted below block_threshold.
-            score = weighted
-            if h_score >= 0.78:
-                score = max(score, h_score * 0.90)
-            if ml_score >= 0.80:
-                score = max(score, ml_score * 0.90)
-        else:
-            score = h_score
+        # Noisy-OR probabilistic fusion: sparse high-precision heuristics boost
+        # risk when triggered without diluting ONNX probabilities when absent.
+        score = 1.0 - (1.0 - h_score) * (1.0 - ml_score) if self.has_onnx_model else h_score
 
         score = round(min(1.0, max(0.0, score)), 4)
         flagged = score >= active_policy.warn_threshold

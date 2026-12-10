@@ -217,7 +217,7 @@ class FirewallEngine:
                 self.audit_store.record(
                     AuditEvent(
                         request_id=request_id,
-                        client_ip=client_ip,
+                        client_ip_hash=self.audit_store.anonymize_ip(client_ip),
                         endpoint=endpoint,
                         model=model,
                         decision="block",
@@ -346,7 +346,7 @@ class FirewallEngine:
             self.audit_store.record(
                 AuditEvent(
                     request_id=request_id,
-                    client_ip=client_ip,
+                    client_ip_hash=self.audit_store.anonymize_ip(client_ip),
                     endpoint=endpoint,
                     model=model,
                     decision=decision,

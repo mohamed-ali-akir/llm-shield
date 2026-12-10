@@ -30,6 +30,8 @@ class UpstreamProvider(Protocol):
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str: ...
 
     def stream(
@@ -37,6 +39,8 @@ class UpstreamProvider(Protocol):
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> AsyncIterator[str]: ...
 
 
@@ -68,8 +72,10 @@ class MockProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str:
-        _ = max_tokens
+        _ = (max_tokens, temperature, top_p)
         return self._build_reply(model, messages)
 
     async def stream(
@@ -77,8 +83,10 @@ class MockProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> AsyncIterator[str]:
-        _ = max_tokens
+        _ = (max_tokens, temperature, top_p)
         reply = self._build_reply(model, messages)
         step = 10
         for idx in range(0, len(reply), step):
@@ -117,6 +125,8 @@ class OpenAIProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str:
         payload: dict[str, object] = {
             "model": model,
@@ -125,6 +135,10 @@ class OpenAIProvider:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
         client, owns = self._get_client()
         try:
             resp = await client.post(
@@ -144,6 +158,8 @@ class OpenAIProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> AsyncIterator[str]:
         payload: dict[str, object] = {
             "model": model,
@@ -152,6 +168,10 @@ class OpenAIProvider:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
         client, owns = self._get_client()
         try:
             async with client.stream(
@@ -195,19 +215,37 @@ class OllamaProvider:
             return self._shared_client, False
         return httpx.AsyncClient(timeout=self._timeout, follow_redirects=False), True
 
+    @staticmethod
+    def _build_options(
+        max_tokens: int | None,
+        temperature: float | None,
+        top_p: float | None,
+    ) -> dict[str, object]:
+        opts: dict[str, object] = {}
+        if max_tokens is not None:
+            opts["num_predict"] = max_tokens
+        if temperature is not None:
+            opts["temperature"] = temperature
+        if top_p is not None:
+            opts["top_p"] = top_p
+        return opts
+
     async def complete(
         self,
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> str:
         payload: dict[str, object] = {
             "model": model,
             "messages": [m.model_dump() for m in messages],
             "stream": False,
         }
-        if max_tokens is not None:
-            payload["options"] = {"num_predict": max_tokens}
+        options = self._build_options(max_tokens, temperature, top_p)
+        if options:
+            payload["options"] = options
         client, owns = self._get_client()
         try:
             resp = await client.post(f"{self._base_url}/api/chat", json=payload)
@@ -223,14 +261,17 @@ class OllamaProvider:
         model: str,
         messages: list[ChatMessage],
         max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> AsyncIterator[str]:
         payload: dict[str, object] = {
             "model": model,
             "messages": [m.model_dump() for m in messages],
             "stream": True,
         }
-        if max_tokens is not None:
-            payload["options"] = {"num_predict": max_tokens}
+        options = self._build_options(max_tokens, temperature, top_p)
+        if options:
+            payload["options"] = options
         client, owns = self._get_client()
         try:
             async with client.stream("POST", f"{self._base_url}/api/chat", json=payload) as resp:

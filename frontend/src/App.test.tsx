@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { setStoredApiKey } from './api';
 
 const mockResponses: Record<string, unknown> = {
   '/health': {
@@ -34,18 +35,19 @@ const mockResponses: Record<string, unknown> = {
     },
     output: { enabled: true, block_secrets: true, block_system_prompt_leak: true },
   },
+  '/api/v1/policy/reload': { reloaded: true, version: '1.1', mode: 'enforce' },
   '/api/v1/redteam/latest': {
     available: true,
-    f1: 1.0,
-    precision: 1.0,
-    recall: 1.0,
-    false_positive_rate: 0.0,
-    tp: 30,
-    fp: 0,
-    tn: 30,
-    fn: 0,
-    latency_p50_ms: 0.19,
-    latency_p95_ms: 0.44,
+    f1: 0.91,
+    precision: 0.94,
+    recall: 0.88,
+    false_positive_rate: 0.03,
+    tp: 52,
+    fp: 2,
+    tn: 68,
+    fn: 7,
+    latency_p50_ms: 0.25,
+    latency_p95_ms: 0.48,
     passed_gates: true,
     by_category: {
       jailbreak: { total: 5, correct: 5, blocked: 5, detection_rate: 1.0 },
@@ -106,25 +108,52 @@ const mockResponses: Record<string, unknown> = {
   },
 };
 
+function makeSseStream(events: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const ev of events) {
+        controller.enqueue(encoder.encode(ev));
+      }
+      controller.close();
+    },
+  });
+}
+
+let fetchSpy: ReturnType<typeof vi.fn>;
+
 beforeEach(() => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      const body = mockResponses[url] ?? {};
+  setStoredApiKey('');
+  fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === '/v1/chat/completions') {
+      const sse = makeSseStream([
+        'data: {"choices":[{"delta":{"content":"Bonjour "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"SSE!"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ]);
       return {
         ok: true,
         status: 200,
-        json: async () => body,
-        text: async () => JSON.stringify(body),
-      } as Response;
-    }),
-  );
+        body: sse,
+        text: async () => '',
+      } as unknown as Response;
+    }
+    const body = mockResponses[url] ?? {};
+    return {
+      ok: true,
+      status: 200,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    } as Response;
+  });
+  vi.stubGlobal('fetch', fetchSpy);
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  setStoredApiKey('');
 });
 
 describe('LLM-Shield App', () => {
@@ -140,7 +169,16 @@ describe('LLM-Shield App', () => {
     });
   });
 
-  it('switches to Audit & Stats and Red-Team tabs', async () => {
+  it('streams SSE chunks live via Tester en SSE', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Tester en SSE/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Bonjour SSE!')).toBeTruthy();
+    });
+  });
+
+  it('switches to Audit & Stats and Red-Team tabs and reloads policy', async () => {
     render(<App />);
 
     fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
@@ -152,7 +190,58 @@ describe('LLM-Shield App', () => {
     fireEvent.click(screen.getByRole('button', { name: /Red-Team & Politique/i }));
     await waitFor(() => {
       expect(screen.getByText('CI PASS')).toBeTruthy();
-      expect(screen.getAllByText('1.0000').length).toBeGreaterThanOrEqual(3);
+      expect(screen.getByText('0.9100')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Recharger/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Politique v1\.1 rechargée/)).toBeTruthy();
+    });
+  });
+
+  it('stores Bearer API key in sessionStorage and sends Authorization header', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /^Clé API$/i }));
+
+    const input = screen.getByPlaceholderText(/Bearer API key/i);
+    fireEvent.change(input, { target: { value: 'my-admin-token' } });
+    fireEvent.click(screen.getByRole('button', { name: /Appliquer/i }));
+
+    await waitFor(() => {
+      const lastCall = fetchSpy.mock.calls.at(-1);
+      expect(lastCall).toBeTruthy();
+      const init = lastCall?.[1] as RequestInit | undefined;
+      const headers = init?.headers as Record<string, string> | undefined;
+      expect(headers?.Authorization).toBe('Bearer my-admin-token');
+    });
+  });
+
+  it('displays an explicit error banner when audit endpoints return 401', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('/api/v1/stats') || url.startsWith('/api/v1/logs')) {
+          return {
+            ok: false,
+            status: 401,
+            text: async () => 'Unauthorized',
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => mockResponses[url] ?? {},
+          text: async () => '{}',
+        } as Response;
+      }),
+    );
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Erreur d'accès aux journaux : HTTP 401/)).toBeTruthy();
     });
   });
 });

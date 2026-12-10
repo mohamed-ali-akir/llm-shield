@@ -1,8 +1,10 @@
-"""Thread-safe SQLite audit store with SQL-aggregated stats, retention, pagination, and zero PII."""
+"""Thread-safe SQLite audit store with persistent connection, salted IP hashing, and SQL stats."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -14,13 +16,20 @@ from pydantic import BaseModel, Field
 Decision = Literal["allow", "mask", "log", "block"]
 
 
+def hash_client_ip(client_ip: str, salt: str) -> str:
+    """Return a privacy-preserving 16-char salted SHA-256 hash of a client IP."""
+    if not client_ip:
+        return ""
+    return hashlib.sha256(f"{salt}:{client_ip}".encode()).hexdigest()[:16]
+
+
 class AuditEvent(BaseModel):
-    """Sanitized audit record for one inspected LLM request."""
+    """Sanitized audit record for one inspected LLM request (zero raw PII or raw IP)."""
 
     id: int | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     request_id: str = ""
-    client_ip: str = ""
+    client_ip_hash: str = ""
     endpoint: str
     model: str
     decision: Decision
@@ -52,30 +61,43 @@ class AuditStats(BaseModel):
 
 
 class AuditStore:
-    """SQLite audit event store using WAL mode, bounded retention, and SQL aggregation."""
+    """SQLite audit store reusing a persistent WAL connection under a thread lock."""
 
-    def __init__(self, db_path: str | Path, max_rows: int = 10_000) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        max_rows: int = 10_000,
+        ip_hash_salt: str | None = None,
+    ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._max_rows = max(100, max_rows)
+        self._ip_salt = ip_hash_salt or secrets.token_hex(16)
         self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    def close(self) -> None:
+        """Close the persistent SQLite connection cleanly."""
+        with self._lock:
+            self._conn.close()
+
+    def anonymize_ip(self, raw_ip: str) -> str:
+        """Hash a raw client IP with the store salt for GDPR-compliant logging."""
+        return hash_client_ip(raw_ip, self._ip_salt)
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
+        with self._lock:
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at TEXT NOT NULL,
                     request_id TEXT NOT NULL DEFAULT '',
-                    client_ip TEXT NOT NULL DEFAULT '',
+                    client_ip_hash TEXT NOT NULL DEFAULT '',
                     endpoint TEXT NOT NULL,
                     model TEXT NOT NULL,
                     decision TEXT NOT NULL,
@@ -92,36 +114,39 @@ class AuditStore:
                 )
                 """
             )
-            # Gentle forward migration for databases created with v1.0 schema.
             existing_cols = {
-                str(r["name"]) for r in conn.execute("PRAGMA table_info(audit_events)").fetchall()
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(audit_events)").fetchall()
             }
             if "request_id" not in existing_cols:
-                conn.execute(
+                self._conn.execute(
                     "ALTER TABLE audit_events ADD COLUMN request_id TEXT NOT NULL DEFAULT ''"
                 )
-            if "client_ip" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE audit_events ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''"
+            if "client_ip_hash" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE audit_events ADD COLUMN client_ip_hash TEXT NOT NULL DEFAULT ''"
                 )
             if "output_reasons_json" not in existing_cols:
-                conn.execute(
+                self._conn.execute(
                     "ALTER TABLE audit_events ADD COLUMN "
                     "output_reasons_json TEXT NOT NULL DEFAULT '[]'"
                 )
-            conn.execute(
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_events(created_at DESC)"
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_decision ON audit_events(decision)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_decision ON audit_events(decision)"
+            )
+            self._conn.commit()
 
     def record(self, event: AuditEvent) -> AuditEvent:
         """Persist a sanitized audit event, enforce retention, and return it with id."""
         preview = event.sanitized_prompt_preview[:240]
-        with self._lock, self._connect() as conn:
-            cursor = conn.execute(
+        with self._lock:
+            cursor = self._conn.execute(
                 """
                 INSERT INTO audit_events (
-                    created_at, request_id, client_ip, endpoint, model, decision,
+                    created_at, request_id, client_ip_hash, endpoint, model, decision,
                     injection_score, heuristic_score, ml_score,
                     pii_counts_json, matched_rules_json, categories_json,
                     output_blocked, output_reasons_json, latency_ms, sanitized_prompt_preview
@@ -130,7 +155,7 @@ class AuditStore:
                 (
                     event.created_at,
                     event.request_id,
-                    event.client_ip,
+                    event.client_ip_hash,
                     event.endpoint,
                     event.model,
                     event.decision,
@@ -147,9 +172,8 @@ class AuditStore:
                 ),
             )
             event_id = int(cursor.lastrowid or 0)
-            # Enforce bounded retention so audit.db cannot grow unboundedly.
             if event_id % 100 == 0:
-                conn.execute(
+                self._conn.execute(
                     """
                     DELETE FROM audit_events
                     WHERE id <= (
@@ -158,6 +182,7 @@ class AuditStore:
                     """,
                     (self._max_rows,),
                 )
+            self._conn.commit()
         return event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
 
     def mark_output_blocked(
@@ -168,11 +193,12 @@ class AuditStore:
         """Mark an existing audit event as having its upstream output blocked."""
         if event_id is None or event_id <= 0:
             return
-        with self._lock, self._connect() as conn:
-            conn.execute(
+        with self._lock:
+            self._conn.execute(
                 "UPDATE audit_events SET output_blocked = 1, output_reasons_json = ? WHERE id = ?",
                 (json.dumps(reasons or []), event_id),
             )
+            self._conn.commit()
 
     def list_events(
         self,
@@ -201,15 +227,15 @@ class AuditStore:
         query = f"SELECT * FROM audit_events {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([bounded_limit, bounded_offset])
 
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(query, tuple(params)).fetchall()
+        with self._lock:
+            rows = self._conn.execute(query, tuple(params)).fetchall()
 
         return [
             AuditEvent(
                 id=int(row["id"]),
                 created_at=str(row["created_at"]),
                 request_id=str(row["request_id"]),
-                client_ip=str(row["client_ip"]),
+                client_ip_hash=str(row["client_ip_hash"]),
                 endpoint=str(row["endpoint"]),
                 model=str(row["model"]),
                 decision=row["decision"],
@@ -229,8 +255,8 @@ class AuditStore:
 
     def stats(self) -> AuditStats:
         """Compute aggregate statistics using SQL aggregations + bounded p95 window."""
-        with self._lock, self._connect() as conn:
-            summary = conn.execute(
+        with self._lock:
+            summary = self._conn.execute(
                 """
                 SELECT
                     COUNT(*) AS total,
@@ -259,10 +285,10 @@ class AuditStore:
                     by_pii_type={},
                 )
 
-            lat_rows = conn.execute(
+            lat_rows = self._conn.execute(
                 "SELECT latency_ms FROM audit_events ORDER BY id DESC LIMIT 2000"
             ).fetchall()
-            meta_rows = conn.execute(
+            meta_rows = self._conn.execute(
                 "SELECT categories_json, pii_counts_json "
                 "FROM audit_events ORDER BY id DESC LIMIT 2000"
             ).fetchall()
