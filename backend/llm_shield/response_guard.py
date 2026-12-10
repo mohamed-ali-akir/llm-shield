@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE
+from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, LeakTracker, leak_tracker
 from llm_shield.firewall import FirewallContext, FirewallEngine, SafeStreamProcessor
 
 JSON = dict[str, Any]
@@ -24,9 +24,21 @@ _CHOICE_KEYS = frozenset({"index", "finish_reason", "message", "logprobs"})
 _DELTA_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
 
 
+def _texts(value: Any) -> list[str]:
+    """Every string inside a JSON value."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [text for item in value for text in _texts(item)]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _texts(item)]
+    return []
+
+
 @dataclass
 class _ChoiceState:
     processor: SafeStreamProcessor
+    tracker: LeakTracker | None = None
     tool_calls: dict[int, JSON] = field(default_factory=dict)
     function_call: JSON | None = None
     # Other streamed text fields (`refusal`, `reasoning_content`...), one guard per field.
@@ -52,8 +64,10 @@ class ResponseGuard:
             if reason not in self.reasons:
                 self.reasons.append(reason)
 
-    def _inspect_text(self, text: str) -> tuple[str, bool]:
-        res = self._engine.inspect_output(text, self._ctx.masker, self._ctx.system_prompts)
+    def _inspect_text(self, text: str, rendered: bool = True) -> tuple[str, bool]:
+        res = self._engine.inspect_output(
+            text, self._ctx.masker, self._ctx.system_prompts, rendered=rendered
+        )
         if res.blocked:
             self._block(res.reasons)
         return res.safe_text, res.blocked
@@ -87,12 +101,12 @@ class ResponseGuard:
             return None
         arguments = function.get("arguments")
         if isinstance(arguments, str):
-            safe, blocked = self._inspect_text(arguments)
+            safe, blocked = self._inspect_text(arguments, rendered=False)
             return None if blocked else {**function, "arguments": safe}
         if arguments is None:
             return function
         serialized = json.dumps(arguments, ensure_ascii=False)
-        safe, blocked = self._inspect_text(serialized)
+        safe, blocked = self._inspect_text(serialized, rendered=False)
         if blocked:
             return None
         try:
@@ -150,6 +164,12 @@ class ResponseGuard:
                 filtered = filtered or blocked
         if removed and not out.get("content"):
             out["content"] = BLOCKED_OUTPUT_MESSAGE
+        if not filtered and self._engine.leaks_system_prompt(
+            "\n".join(_texts(message)), self._ctx.system_prompts
+        ):
+            # Each field alone stayed under the threshold; together they leak the prompt.
+            self._block(["system_prompt_leak_detected"])
+            return {**out, "content": BLOCKED_OUTPUT_MESSAGE}, True
         return out, filtered or removed
 
     def inspect_completion(self, data: JSON) -> JSON:
@@ -180,7 +200,10 @@ class ResponseGuard:
     # Streaming ---------------------------------------------------------------------------------
 
     def _new_state(self) -> _ChoiceState:
-        return _ChoiceState(processor=self._stream_processor())
+        # Every text field of a choice feeds the same leak tracker: a prompt split between
+        # `content` and `reasoning_content` is counted once.
+        tracker = leak_tracker(self._engine.policy.output, self._ctx.system_prompts)
+        return _ChoiceState(processor=self._stream_processor(tracker), tracker=tracker)
 
     def _blocked_choice(
         self, state: _ChoiceState, index: int, reasons: list[str] | None = None
@@ -196,7 +219,7 @@ class ResponseGuard:
             }
         ]
 
-    def _stream_processor(self) -> SafeStreamProcessor:
+    def _stream_processor(self, tracker: LeakTracker | None = None) -> SafeStreamProcessor:
         policy = self._engine.policy
         return SafeStreamProcessor(
             output_guard=self._engine.output_guard,
@@ -204,6 +227,8 @@ class ResponseGuard:
             masker=self._ctx.masker,
             unmask_enabled=policy.pii.unmask_response,
             system_prompts=self._ctx.system_prompts,
+            pii_policy=policy.pii,
+            tracker=tracker,
         )
 
     @staticmethod
@@ -286,7 +311,7 @@ class ResponseGuard:
                 continue
             if isinstance(value, str):
                 processor = state.extra.get(key) or state.extra.setdefault(
-                    key, self._stream_processor()
+                    key, self._stream_processor(state.tracker)
                 )
                 text = processor.feed(value)
                 if processor.blocked:

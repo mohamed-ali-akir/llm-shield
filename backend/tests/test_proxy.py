@@ -12,10 +12,11 @@ from pydantic import SecretStr
 from upstream_fakes import FakeUpstream, fixed_reply, stream_of_text
 
 from llm_shield.config import Settings
-from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE
+from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, OutputGuard
 from llm_shield.detectors.pii import PIIMasker
-from llm_shield.firewall import StreamingUnmasker
+from llm_shield.firewall import SafeStreamProcessor
 from llm_shield.main import create_app
+from llm_shield.policy import OutputPolicy
 
 VALID_IBAN = "FR76 3000 6000 0112 3456 7890 189"
 SYNTHETIC_API_KEY = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
@@ -51,7 +52,7 @@ def _make_settings(
 def test_streaming_unmasker_handles_split_placeholders() -> None:
     masker = PIIMasker()
     masker.mask("Contact alice@example.fr")
-    unmasker = StreamingUnmasker(masker, enabled=True)
+    unmasker = SafeStreamProcessor(OutputGuard(), OutputPolicy(), masker)
 
     chunks = ["Bonjour ", "[EMA", "IL_1]", " bienvenue !"]
     emitted = "".join(unmasker.feed(c) for c in chunks) + unmasker.flush()

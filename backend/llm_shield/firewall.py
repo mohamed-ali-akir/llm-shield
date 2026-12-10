@@ -8,59 +8,75 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel
 
 from llm_shield.detectors.injection import InjectionDetector, InjectionResult
-from llm_shield.detectors.output_guard import OutputGuard, OutputInspectionResult
-from llm_shield.detectors.pii import MaskResult, PIIMasker, PIIMatch
-from llm_shield.policy import OutputPolicy, PIIEntityType, ShieldPolicy
+from llm_shield.detectors.output_guard import (
+    BLOCKED_OUTPUT_MESSAGE,
+    LeakTracker,
+    OutputGuard,
+    OutputInspectionResult,
+    construct_spans,
+    defuse_constructs,
+    leak_tracker,
+    pending_construct_start,
+    strip_invisible,
+)
+from llm_shield.detectors.pii import (
+    MaskResult,
+    PIIMasker,
+    PIIMatch,
+    detect_pii,
+    last_words_start,
+    masked_preview,
+    pending_pii_start,
+)
+from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
 
-_MAX_PLACEHOLDER_LEN = 32
 _VERDICT_CACHE_SIZE = 20_000
+_MIN_RELEASE_CHARS = 16
 
 
-class StreamingUnmasker:
-    """Buffer partial ``[TYPE_N]`` placeholders across SSE chunks for clean unmasking."""
+def output_pii_types(output: OutputPolicy, pii: PIIPolicy) -> set[PIIEntityType]:
+    """Entity types masked in responses when they do not come from the request."""
+    if not pii.enabled or output.pii_action == "allow":
+        return set()
+    if output.pii_entities is not None:
+        return set(output.pii_entities)
+    return {e for e in get_args(PIIEntityType) if pii.action_for(e) in ("mask", "block")}
 
-    def __init__(self, masker: PIIMasker, enabled: bool = True) -> None:
-        self._masker = masker
-        self._enabled = enabled
-        self._buffer = ""
 
-    def feed(self, chunk: str) -> str:
-        """Accept a streamed text delta and return safe unmasked text ready to emit."""
-        if not self._enabled or not chunk:
-            return chunk
-        combined = self._buffer + chunk
-        last_open = combined.rfind("[")
-        if last_open != -1:
-            tail = combined[last_open:]
-            if "]" not in tail and len(tail) <= _MAX_PLACEHOLDER_LEN:
-                self._buffer = tail
-                ready = combined[:last_open]
-                return self._masker.unmask(ready)
-        self._buffer = ""
-        return self._masker.unmask(combined)
+def _foreign_pii(
+    text: str, masker: PIIMasker, output: OutputPolicy, pii: PIIPolicy
+) -> tuple[str, list[str], bool]:
+    """Apply `output.pii_action` to PII of the response that the request did not contain.
 
-    def flush(self) -> str:
-        """Flush any remaining buffered characters at stream end."""
-        if not self._buffer:
-            return ""
-        remaining = self._buffer
-        self._buffer = ""
-        return self._masker.unmask(remaining) if self._enabled else remaining
+    Returns the text, the reasons and whether the response must be blocked.
+    """
+    found = masker.mask_foreign(text, output_pii_types(output, pii))
+    if not found.entity_counts:
+        return text, [], False
+    reasons = [f"output_pii:{entity}" for entity in sorted(found.entity_counts)]
+    if output.pii_action == "block":
+        return text, reasons, True
+    if output.pii_action == "log":
+        return text, reasons, False
+    return found.text, reasons, False
 
 
 class SafeStreamProcessor:
-    """O(1)-per-chunk sliding-window streaming guard + reversible PII unmasker.
+    """Streaming output guard with adaptive hold-back and reversible PII unmasking.
 
-    Holds a trailing safety window (default 256 chars) before emitting text and inspects
-    only a bounded rolling tail (1024 chars) so that long secrets (JWT, PEM, API keys)
-    cannot leak partial prefixes and CPU/memory stay bounded O(1) per chunk.
+    Every delta feeds a cumulative `LeakTracker` (O(new characters)). Text is released as soon as
+    nothing sensitive can still be forming in it: only the tail that may be the start of a
+    placeholder, a secret, a PII value or a Markdown/HTML element is kept, and never more than
+    `output.stream_max_holdback_chars` (an element still open beyond that bound is defused). Each
+    released segment goes through the same checks as a complete response: secrets, links, PII
+    of someone else, then placeholders are restored.
     """
 
     def __init__(
@@ -69,87 +85,165 @@ class SafeStreamProcessor:
         output_policy: OutputPolicy,
         masker: PIIMasker,
         unmask_enabled: bool = True,
-        lookbehind_chars: int = 256,
-        inspect_window_chars: int = 1024,
         system_prompts: list[str] | None = None,
+        pii_policy: PIIPolicy | None = None,
+        tracker: LeakTracker | None = None,
     ) -> None:
         self._guard = output_guard
         self._policy = output_policy
-        self._unmasker = StreamingUnmasker(masker, enabled=unmask_enabled)
-        self._lookbehind = max(0, lookbehind_chars)
-        self._window_limit = max(self._lookbehind * 2, inspect_window_chars)
-        self._system_prompts = system_prompts or []
-        self._rolling_window = ""
+        self._pii_policy = pii_policy or PIIPolicy()
+        self._masker = masker
+        self._unmask_enabled = unmask_enabled
+        # One tracker may be shared by every text field of a choice (content, reasoning...).
+        self._tracker = tracker or leak_tracker(output_policy, system_prompts)
         self._pending = ""
+        self._construct_from = 0
         self._total_chars = 0
         self.blocked = False
         self.block_reasons: list[str] = []
+        self.notes: list[str] = []
 
-    def _check_window(self) -> bool:
-        if self._total_chars > self._policy.max_output_chars:
-            self.blocked = True
-            self.block_reasons = ["max_output_chars_exceeded"]
-            self._pending = ""
-            return True
-        check = self._guard.inspect(
-            self._rolling_window,
-            self._policy,
-            system_prompts=self._system_prompts,
-        )
-        if check.blocked:
-            self.blocked = True
-            self.block_reasons = check.reasons
-            self._pending = ""
-            return True
-        return False
+    def _block(self, reasons: list[str]) -> str:
+        self.blocked = True
+        self.block_reasons = reasons
+        self._pending = ""
+        return ""
+
+    def _hold_start(self) -> int:
+        # Elements found finished stay finished as text is appended: resume the scan after them.
+        self._construct_from = pending_construct_start(self._pending, self._construct_from)
+        return min(pending_pii_start(self._pending), self._construct_from)
+
+    def _cut(self) -> int:
+        """Length of the pending prefix that can be released now (0: keep everything).
+
+        Below `_MIN_RELEASE_CHARS` nothing is released, so the segment checks do not run once per
+        token. The cut never falls inside a value already detected in the pending text: it moves
+        back to the value's start, or past its end when the hold-back bound forces a release.
+        """
+        limit = self._policy.stream_max_holdback_chars
+        if len(self._pending) <= limit and last_words_start(self._pending) < _MIN_RELEASE_CHARS:
+            return 0  # cheap early exit: the held words alone already prevent a release
+        cut = self._hold_start()
+        forced = False
+        if len(self._pending) - cut > limit:
+            # Too much held: defuse the unfinished elements of the oldest half in one go, so the
+            # next release is a large segment, then force the cut if a value still holds it.
+            target = len(self._pending) - limit // 2
+            if self._construct_from < target:
+                self._pending, self._construct_from = defuse_constructs(
+                    self._pending, self._construct_from, target
+                )
+                target = self._construct_from
+                cut = self._hold_start()
+            if len(self._pending) - cut > limit:
+                cut, forced = self._force_cut(limit), True
+        if cut < _MIN_RELEASE_CHARS and not forced:
+            return 0
+        if 0 < cut < len(self._pending):
+            # Never split a complete link, tag or URL (each half would pass the checks alone)...
+            for start, end in sorted(construct_spans(self._pending)):
+                if start < cut < end:
+                    cut = end if forced else start
+            # ...nor a value already detected.
+            for match in detect_pii(self._pending):
+                if match.start < cut < match.end:
+                    cut = match.end if forced else match.start
+        return cut if forced or cut >= _MIN_RELEASE_CHARS else 0
+
+    def _force_cut(self, limit: int) -> int:
+        """Cut when a value or word still holds more than `limit` characters.
+
+        The whole pending text is checked first, so a URL or a secret that the cut would split is
+        already neutralized (or the response blocked) before either half is released.
+        """
+        if self._policy.enabled:
+            res = self._guard.check_segment(self._pending, self._policy)
+            if res.blocked:
+                self._block(res.reasons)
+                return 0
+            self._pending = res.safe_text
+            self._construct_from = min(self._construct_from, len(self._pending))
+        return max(0, len(self._pending) - limit // 2)
+
+    def _release(self, cut: int) -> str:
+        segment, self._pending = self._pending[:cut], self._pending[cut:]
+        self._construct_from = max(0, self._construct_from - cut)
+        return self._emit(segment)
+
+    def _emit(self, segment: str) -> str:
+        if not segment:
+            return ""
+        if self._policy.enabled:
+            res = self._guard.check_segment(segment, self._policy)
+            if res.blocked:
+                return self._block(res.reasons)
+            segment = res.safe_text
+            segment, reasons, blocked = _foreign_pii(
+                segment, self._masker, self._policy, self._pii_policy
+            )
+            if blocked:
+                return self._block(reasons)
+            for reason in res.reasons + reasons:
+                if reason not in self.notes:
+                    self.notes.append(reason)
+        return self._masker.unmask(segment) if self._unmask_enabled else segment
 
     def feed(self, delta: str) -> str:
-        """Process one upstream text delta in O(1); returns safe unmasked text ready to emit."""
+        """Process one upstream text delta; returns safe unmasked text ready to emit."""
         if self.blocked or not delta:
             return ""
+        delta = strip_invisible(delta)
         self._total_chars += len(delta)
-        self._rolling_window = (self._rolling_window + delta)[-self._window_limit :]
-        if self._check_window():
-            return ""
+        if self._policy.enabled and self._total_chars > self._policy.max_output_chars:
+            return self._block(["max_output_chars_exceeded"])
+        if self._tracker is not None:
+            self._tracker.feed(delta)
+            if self._tracker.leaked():
+                return self._block(["system_prompt_leak_detected"])
         self._pending += delta
-        if len(self._pending) <= self._lookbehind:
-            return ""
-        safe_prefix = self._pending[: len(self._pending) - self._lookbehind]
-        self._pending = self._pending[len(self._pending) - self._lookbehind :]
-        return self._unmasker.feed(safe_prefix)
+        return self._release(self._cut())
 
     def flush(self) -> str:
         """Validate and emit remaining buffered text at stream end."""
         if self.blocked:
             return ""
-        if self._check_window():
-            return ""
-        emitted = self._unmasker.feed(self._pending)
-        self._pending = ""
-        return emitted + self._unmasker.flush()
+        if self._tracker is not None:
+            self._tracker.finish()
+            if self._tracker.leaked():
+                return self._block(["system_prompt_leak_detected"])
+        return self._release(len(self._pending))
 
 
 def _mask_message(
     msg: ChatMessage, masker: PIIMasker, mask_types: set[PIIEntityType]
-) -> tuple[ChatMessage, list[MaskResult]]:
+) -> tuple[ChatMessage, list[MaskResult], str]:
     """Mask every text part of a message and the arguments of its tool calls.
 
-    Image, audio and file parts and every other field are kept as they are.
+    Image, audio and file parts and every other field are kept as they are. Also returns the
+    message text with every detected value replaced (audit preview), built from the same
+    detection.
     """
     results: list[MaskResult] = []
+    previews: list[str] = []
 
     def mask(text: str) -> str:
         res = masker.mask(text, mask_types=mask_types)
         results.append(res)
         return res.masked_text
 
+    def mask_content(text: str) -> str:
+        masked = mask(text)
+        previews.append(masked_preview(text, results[-1].matches))
+        return masked
+
     data = msg.to_wire()
     content = msg.content
     if isinstance(content, str):
-        data["content"] = mask(content)
+        data["content"] = mask_content(content)
     elif isinstance(content, list):
         data["content"] = [
-            {**part, "text": mask(part["text"])}
+            {**part, "text": mask_content(part["text"])}
             if part.get("type") == "text" and isinstance(part.get("text"), str)
             else part
             for part in content
@@ -159,7 +253,7 @@ def _mask_message(
     legacy_call = data.get("function_call")
     if isinstance(legacy_call, dict):
         data["function_call"] = _mask_function(legacy_call, mask)
-    return ChatMessage.model_validate(data), results
+    return ChatMessage.model_validate(data), results, "\n".join(previews)
 
 
 def _mask_function(function: dict[str, Any], mask: Callable[[str], str]) -> dict[str, Any]:
@@ -297,14 +391,22 @@ class FirewallEngine:
             )
         return worst.model_copy(update={"latency_ms": round(latency_ms, 3)})
 
-    def _audit_preview(self, messages: list[ChatMessage]) -> str:
-        """Return the masked last user message when previews are enabled, else nothing."""
+    def _audit_preview(self, messages: list[ChatMessage], previews: dict[int, str]) -> str:
+        """Return the masked last user message when previews are enabled, else nothing.
+
+        `previews` holds, per message index, the preview built by the masking step; a message
+        that step did not see (PII detection off) is masked here.
+        """
         if not self.store_audit_preview:
             return ""
-        last_user = next((m for m in reversed(messages) if m.role == "user"), None)
-        if last_user is None:
+        index = next(
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), None
+        )
+        if index is None:
             return ""
-        return PIIMasker().mask(message_text(last_user), mask_types=None).masked_text
+        if index in previews:
+            return previews[index]
+        return PIIMasker().mask(message_text(messages[index]), mask_types=None).masked_text
 
     def inspect_messages(
         self,
@@ -411,12 +513,13 @@ class FirewallEngine:
         any_masked = False
         any_logged = False
 
-        for msg in messages:
+        previews: dict[int, str] = {}
+        for index, msg in enumerate(messages):
             if msg.role in SYSTEM_ROLES:
                 system_prompts.append(message_text(msg))
 
             if self.policy.pii.enabled:
-                masked_msg, mask_results = _mask_message(msg, masker, mask_types)
+                masked_msg, mask_results, previews[index] = _mask_message(msg, masker, mask_types)
                 sanitized_messages.append(masked_msg)
                 matches = [m for res in mask_results for m in res.matches]
                 all_pii_matches.extend(matches)
@@ -464,7 +567,7 @@ class FirewallEngine:
         sanitized_prompt = "\n".join(
             message_text(m) for m in sanitized_messages if m.role == "user"
         ) or "\n".join(message_text(m) for m in sanitized_messages)
-        audit_preview = self._audit_preview(messages)
+        audit_preview = self._audit_preview(messages, previews)
 
         summary = InspectionSummary(
             decision=decision,
@@ -514,24 +617,41 @@ class FirewallEngine:
             audit_event=audit_event,
         )
 
+    def leaks_system_prompt(self, text: str, system_prompts: list[str] | None) -> bool:
+        """True when `text` (for example every text field of a message joined) leaks the prompt."""
+        tracker = leak_tracker(self.policy.output, system_prompts)
+        if tracker is None:
+            return False
+        tracker.feed(strip_invisible(text))
+        tracker.finish()
+        return tracker.leaked()
+
     def inspect_output(
         self,
         text: str,
         masker: PIIMasker,
         system_prompts: list[str] | None = None,
+        rendered: bool = True,
     ) -> OutputInspectionResult:
-        """Inspect upstream response for leaks, then unmask PII if allowed."""
-        guard_res = self.output_guard.inspect(
-            text,
-            self.policy.output,
-            system_prompts=system_prompts,
-        )
+        """Inspect a complete upstream response, then unmask PII if allowed.
+
+        `rendered=False` is for text the client does not display (tool-call arguments): links are
+        not rewritten and PII is not masked there, only secrets and leaks are blocked.
+        """
+        output = self.policy.output
+        guard_res = self.output_guard.inspect(text, output, system_prompts, rendered=rendered)
         if guard_res.blocked:
             return guard_res
-        if self.policy.pii.unmask_response:
-            return OutputInspectionResult(
-                blocked=False,
-                reasons=[],
-                safe_text=masker.unmask(guard_res.safe_text),
+        safe_text, reasons = guard_res.safe_text, list(guard_res.reasons)
+        if rendered and output.enabled:
+            safe_text, pii_reasons, blocked = _foreign_pii(
+                safe_text, masker, output, self.policy.pii
             )
-        return guard_res
+            if blocked:
+                return OutputInspectionResult(
+                    blocked=True, reasons=pii_reasons, safe_text=BLOCKED_OUTPUT_MESSAGE
+                )
+            reasons += pii_reasons
+        if self.policy.pii.unmask_response:
+            safe_text = masker.unmask(safe_text)
+        return OutputInspectionResult(blocked=False, reasons=reasons, safe_text=safe_text)

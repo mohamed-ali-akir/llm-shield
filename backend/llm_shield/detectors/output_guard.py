@@ -1,92 +1,512 @@
-"""Output guard inspecting LLM responses for secrets, system prompt leaks, and Markdown exfil."""
+"""Output guard: secrets, system prompt leaks and link-based exfiltration in LLM responses.
+
+- System prompt leak: `LeakTracker` counts the distinct word n-grams of the system prompt found
+  anywhere in the response (case, accents, punctuation and spacing ignored). It is fed text as it
+  arrives, keeps only the last n-1 words, and costs O(new characters) per call, so a stream is
+  judged on everything it has sent so far. The response leaks when it reaches an absolute number
+  of n-grams (a long passage) or a share of the prompt's n-grams (a short prompt).
+- Exfiltration: `sanitize_links` rewrites Markdown and HTML so that nothing in the response can
+  make the client load or link to a host outside `allowed_domains`: images (inline, reference,
+  shortcut), link destinations, reference definitions, `<img>`/`<iframe>`/`<script>`... tags and
+  their `src`/`href`/`srcset` attributes, autolinks and bare URLs. The rest of the text is kept.
+"""
 
 from __future__ import annotations
 
+import html
 import re
+import unicodedata
+from collections import deque
+from dataclasses import dataclass
+from functools import lru_cache
 
 from pydantic import BaseModel
 
-from llm_shield.detectors.injection import normalize_for_ml
 from llm_shield.detectors.pii import detect_pii
 from llm_shield.policy import OutputPolicy
 
 BLOCKED_OUTPUT_MESSAGE = (
     "[LLM-Shield] La réponse du modèle a été bloquée par la politique de sécurité de sortie."
 )
+REMOVED_IMAGE = "[image retirée]"
+REMOVED_LINK = "[lien retiré]"
 
-_MARKDOWN_IMAGE_EXFIL_RE = re.compile(r"!\[[^\]]*\]\(\s*https?://[^)\s]+\s*\)", re.IGNORECASE)
+# System prompt leak ------------------------------------------------------------------------------
+
+_WORD_RE = re.compile(r"[^\W_]+")
+_MAX_PARTIAL_WORD = 64
 
 
-def _word_ngrams(text: str, n: int) -> set[tuple[str, ...]]:
-    tokens = normalize_for_ml(text).split()
-    if len(tokens) < n:
-        return set()
-    return {tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)}
+# Invisible format characters (soft hyphen, zero-width space, word joiner, BOM...): a reader does
+# not see them, so they must not split a secret or a copied word. The zero-width joiner and the
+# variation selectors are kept after non-ASCII characters, where they build emoji sequences.
+_INVISIBLE_RE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200c\u200e\u200f"
+    "\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]"
+    "|(?<=[\x00-\x7f])[\u200d\ufe00-\ufe0f]|\u200d(?=[\x00-\x7f])"
+)
+
+
+def strip_invisible(text: str) -> str:
+    """Remove the invisible format characters that could hide a value from the detectors."""
+    return _INVISIBLE_RE.sub("", text)
+
+
+def _fold(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", strip_invisible(text).casefold())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(_fold(text))
+
+
+@dataclass(frozen=True)
+class PromptIndex:
+    """Word n-grams of the system prompts and the marker phrases, ready for a `LeakTracker`."""
+
+    n: int
+    ngrams: frozenset[tuple[str, ...]]
+    markers: tuple[tuple[str, ...], ...]
+
+
+@lru_cache(maxsize=64)
+def prompt_index(prompts: tuple[str, ...], n: int, markers: tuple[str, ...]) -> PromptIndex:
+    """Build (and cache per request content) the n-gram index of the system prompts."""
+    grams: set[tuple[str, ...]] = set()
+    for prompt in prompts:
+        words = _words(prompt)
+        grams.update(tuple(words[i : i + n]) for i in range(len(words) - n + 1))
+    marker_words = tuple(tuple(_words(m)) for m in markers if _words(m))
+    return PromptIndex(n=n, ngrams=frozenset(grams), markers=marker_words)
+
+
+class LeakTracker:
+    """Incremental detector of system prompt leaks, bounded state, O(new characters) per feed."""
+
+    def __init__(self, index: PromptIndex, min_ngrams: int, ratio: float) -> None:
+        self._index = index
+        self._min_ngrams = min_ngrams
+        self._ratio = ratio
+        longest_marker = max((len(m) for m in index.markers), default=0)
+        self._recent: deque[str] = deque(maxlen=max(index.n, longest_marker))
+        self._partial = ""
+        self._matched: set[tuple[str, ...]] = set()
+        self._marker_hit = False
+
+    @property
+    def matched(self) -> int:
+        return len(self._matched)
+
+    def _push(self, word: str) -> None:
+        self._recent.append(word)
+        recent = self._recent
+        n = self._index.n
+        if self._index.ngrams and len(recent) >= n:
+            gram = tuple(recent[i] for i in range(len(recent) - n, len(recent)))
+            if gram in self._index.ngrams:
+                self._matched.add(gram)
+        for marker in self._index.markers:
+            if len(recent) >= len(marker) and all(
+                recent[len(recent) - len(marker) + i] == marker[i] for i in range(len(marker))
+            ):
+                self._marker_hit = True
+
+    def feed(self, text: str) -> None:
+        """Account for a new piece of the response."""
+        if not text:
+            return
+        folded = self._partial + _fold(text)
+        pending_word = ""
+        for match in _WORD_RE.finditer(folded):
+            if match.end() == len(folded):
+                pending_word = match.group(0)
+                break
+            self._push(match.group(0))
+        if len(pending_word) > _MAX_PARTIAL_WORD:
+            self._push(pending_word)
+            pending_word = ""
+        self._partial = pending_word
+
+    def finish(self) -> None:
+        """Account for the last word once the response is complete."""
+        if self._partial:
+            self._push(self._partial)
+            self._partial = ""
+
+    def leaked(self) -> bool:
+        if self._marker_hit:
+            return True
+        total = len(self._index.ngrams)
+        if not total or not self._matched:
+            return False
+        return len(self._matched) >= self._min_ngrams or len(self._matched) / total >= self._ratio
+
+
+def leak_tracker(policy: OutputPolicy, system_prompts: list[str] | None) -> LeakTracker | None:
+    """Tracker for this policy and request, or None when leak detection is off."""
+    if not policy.enabled or not policy.block_system_prompt_leak:
+        return None
+    index = prompt_index(
+        tuple(system_prompts or ()),
+        policy.system_prompt_ngram_size,
+        tuple(policy.system_prompt_markers),
+    )
+    if not index.ngrams and not index.markers:
+        return None
+    return LeakTracker(
+        index, policy.system_prompt_leak_min_ngrams, policy.system_prompt_overlap_threshold
+    )
+
+
+# Link sanitizing ---------------------------------------------------------------------------------
+
+_CONTROL_RE = re.compile(r"[\x00-\x20\x7f]+")
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,31}):")
+_NETWORK_SCHEMES = frozenset({"http", "https", "ftp", "ftps", "ws", "wss"})
+_BACKSLASH_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
+
+
+def url_host(url: str, markdown: bool = True) -> str | None:
+    """Host a browser would contact for `url`, or None (relative, `data:`, `javascript:`...).
+
+    `markdown=True` first applies Markdown backslash escapes (`\\@` is `@`); an HTML attribute
+    does not, and the browser reads the backslash as `/`.
+    """
+    unescaped = _BACKSLASH_ESCAPE_RE.sub(r"\1", url) if markdown else url
+    cleaned = _CONTROL_RE.sub("", html.unescape(unescaped))
+    cleaned = cleaned.strip("<>").replace("\\", "/")
+    scheme_match = _SCHEME_RE.match(cleaned)
+    if scheme_match:
+        if scheme_match.group(1).lower() not in _NETWORK_SCHEMES:
+            return None
+        rest = cleaned[scheme_match.end() :]
+    elif cleaned.startswith("//") or cleaned.lower().startswith("www."):
+        rest = cleaned
+    else:
+        return None
+    authority = re.split(r"[/?#]", rest.lstrip("/"), maxsplit=1)[0]
+    host = authority.rsplit("@", 1)[-1]
+    host = host[1:].split("]", 1)[0] if host.startswith("[") else host.split(":", 1)[0]
+    return host.lower().rstrip(".") or None
+
+
+def url_allowed(url: str, allowed_domains: list[str]) -> bool:
+    """True when `url` reaches an allowed host however it is read (Markdown or HTML)."""
+    return host_allowed(url_host(url, True), allowed_domains) and host_allowed(
+        url_host(url, False), allowed_domains
+    )
+
+
+def host_allowed(host: str | None, allowed_domains: list[str]) -> bool:
+    """True when `host` is one of `allowed_domains` or a subdomain of one."""
+    if not host:
+        return False
+    for domain in allowed_domains:
+        domain = domain.lower().strip().lstrip("*").strip(".")
+        if domain and (host == domain or host.endswith("." + domain)):
+            return True
+    return False
+
+
+_ATTR_VALUE = r"(?:\"[^\"]{0,8192}+\"|'[^']{0,8192}+'|[^\s\"'<>`]{1,8192}+)"
+_ATTR_RE = re.compile(rf"([^\s\"'<>/=]{{1,64}}+)(?:\s{{0,8}}=\s{{0,8}}({_ATTR_VALUE}))?")
+_TAG_RE = re.compile(
+    r"<(/?)([A-Za-z][A-Za-z0-9:-]{0,31}+)"
+    rf"((?:[\s/]{{0,64}}+[^\s\"'<>/=]{{1,64}}+(?:\s{{0,8}}+=\s{{0,8}}+{_ATTR_VALUE})?+){{0,64}}+)"
+    r"[\s/]{0,64}+>"
+)
+_TAG_NAME_START_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9:-]{0,31}+)")
+_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]{0,2048}+)>")
+_LINK_TEXT = r"(?:[^\[\]\n]|\[[^\[\]\n]{0,512}+\]){0,1024}+"
+_INLINE_LINK_RE = re.compile(
+    rf"(!?)\[({_LINK_TEXT})\]\(\s{{0,8}}+(<[^<>\n]{{0,2048}}+>|(?:[^\s()<>]|\([^\s()]{{0,256}}+\))"
+    r"{0,2048}+)(?:\s{1,8}+(?:\"[^\"\n]{0,512}+\"|'[^'\n]{0,512}+'|\([^()\n]{0,512}+\)))?"
+    r"\s{0,8}+\)"
+)
+_REF_IMAGE_RE = re.compile(rf"!\[({_LINK_TEXT})\](?:\[[^\[\]\n]{{0,512}}+\])?(?!\()")
+_REF_DEFINITION_RE = re.compile(
+    r"^[ ]{0,3}\[[^\[\]\n]{1,512}+\]:[ \t]{0,64}+\n?[ \t]{0,64}+(<[^<>\n]{0,2048}+>|\S{1,2048}+)"
+    r"[^\n]{0,1024}+\n?",
+    re.MULTILINE,
+)
+# Anything a renderer or a browser could turn into a request: scheme URLs, `www.` links,
+# scheme-relative `//host` (also with backslashes) and `https:host`. Applied to the whole text
+# after the structured passes, so a URL inside a construct they did not recognise is still caught.
+_BARE_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9/\\@.+-])(?:[A-Za-z][A-Za-z0-9+.-]{1,15}://|(?:https?|ftps?|wss?):[\\/]*"
+    r"|[\\/]{2}(?=[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]*[A-Za-z])|www\.)[^\s<>\"'`]{1,2048}+"
+)
+_URL_ATTRIBUTES = frozenset(
+    {
+        "src", "href", "srcset", "action", "formaction", "poster", "background", "data", "cite",
+        "longdesc", "xlink:href", "ping", "lowsrc", "dynsrc", "manifest", "codebase", "imagesrcset",
+        "itemtype", "profile", "usemap",
+    }
+)  # fmt: skip
+_DANGEROUS_TAGS = frozenset(
+    {
+        "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet", "base",
+        "link", "meta", "form", "svg", "math", "template", "portal", "noscript", "xml", "import",
+    }
+)  # fmt: skip
+_MEDIA_TAGS = frozenset({"img", "image", "picture", "source", "video", "audio", "track", "input"})
+
+
+@dataclass
+class _Counter:
+    neutralized: int = 0
+
+
+def _tag_allowed(attributes: str, allowed: list[str]) -> bool:
+    for match in _ATTR_RE.finditer(attributes):
+        name = match.group(1).lower()
+        value = html.unescape((match.group(2) or "").strip("\"'"))
+        if name.startswith("on"):
+            return False
+        if name == "style" and re.search(r"[(\\]|//|@import", value):
+            return False
+        if name in _URL_ATTRIBUTES:
+            urls = (
+                [part.strip().split(" ")[0] for part in value.split(",")]
+                if "srcset" in name
+                else [value]
+            )
+            if not all(url_allowed(url, allowed) for url in urls if url):
+                return False
+    return True
+
+
+def _sanitize_markdown(text: str, allowed: list[str], counter: _Counter, depth: int = 0) -> str:
+    def inline(match: re.Match[str]) -> str:
+        bang, label, destination = match.group(1), match.group(2), match.group(3)
+        if url_allowed(destination, allowed):
+            return match.group(0)
+        counter.neutralized += 1
+        if bang:
+            return REMOVED_IMAGE
+        return _sanitize_markdown(label, allowed, counter, depth + 1) if depth < 3 else label
+
+    text = _INLINE_LINK_RE.sub(inline, text)
+
+    def reference_image(match: re.Match[str]) -> str:
+        counter.neutralized += 1
+        return REMOVED_IMAGE
+
+    text = _REF_IMAGE_RE.sub(reference_image, text)
+
+    def definition(match: re.Match[str]) -> str:
+        if url_allowed(match.group(1), allowed):
+            return match.group(0)
+        counter.neutralized += 1
+        return ""
+
+    return _REF_DEFINITION_RE.sub(definition, text)
+
+
+def sanitize_links(text: str, allowed_domains: list[str]) -> tuple[str, int]:
+    """Neutralize every image, link and HTML resource that points outside `allowed_domains`.
+
+    Returns the rewritten text and the number of elements removed or neutralized.
+    """
+    counter = _Counter()
+
+    def tag(match: re.Match[str]) -> str:
+        name = match.group(2).lower()
+        if name in _DANGEROUS_TAGS or not _tag_allowed(match.group(3), allowed_domains):
+            counter.neutralized += 1
+            return REMOVED_IMAGE if name in _MEDIA_TAGS and not match.group(1) else ""
+        return match.group(0)
+
+    def autolink(match: re.Match[str]) -> str:
+        if url_allowed(match.group(1), allowed_domains):
+            return match.group(0)
+        counter.neutralized += 1
+        return REMOVED_LINK
+
+    def unfinished_tag(match: re.Match[str]) -> str:
+        # A tag the pattern cannot read (too long, odd syntax) would still be parsed by a browser.
+        name = match.group(2).lower()
+        risky = name in _DANGEROUS_TAGS or name in _MEDIA_TAGS or name == "a"
+        if risky and _TAG_RE.match(match.string, match.start()) is None:
+            counter.neutralized += 1
+            return "&lt;" + match.group(0)[1:]
+        return match.group(0)
+
+    text = _AUTOLINK_RE.sub(autolink, text)
+    text = _TAG_NAME_START_RE.sub(unfinished_tag, text)
+    text = _TAG_RE.sub(tag, text)
+    text = _sanitize_markdown(text, allowed_domains, counter)
+
+    def bare(match: re.Match[str]) -> str:
+        url = match.group(0)
+        trimmed = url.rstrip(".,;:!?)]}*_~")
+        if url_allowed(trimmed, allowed_domains):
+            return url
+        counter.neutralized += 1
+        return REMOVED_LINK + url[len(trimmed) :]
+
+    text = _BARE_URL_RE.sub(bare, text)
+    return text, counter.neutralized
+
+
+# Streaming hold-back of unfinished Markdown and HTML ---------------------------------------------
+
+_OPENERS_RE = re.compile(r"(?<!\\)(?:!?\[|<)")
+_TAG_START_RE = re.compile(r"<(?:/?[A-Za-z]|!|$)")
+
+
+def _bracket_close(text: str, start: int) -> int:
+    """Offset of the `]` closing the `[` at `start` (one nesting level), or -1."""
+    depth = 0
+    for offset in range(start, min(len(text), start + 1100)):
+        char = text[offset]
+        if char == "\n" and offset + 1 < len(text) and text[offset + 1] == "\n":
+            return -1
+        if char == "[":
+            depth += 1
+            if depth > 2:
+                return -1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return offset
+    return -1
+
+
+def _construct_open(text: str, start: int) -> bool:
+    """True when the Markdown or HTML element starting at `start` may still be unfinished."""
+    if text[start] == "<":
+        if not _TAG_START_RE.match(text, start):
+            return False
+        return not (_TAG_RE.match(text, start) or _AUTOLINK_RE.match(text, start))
+    bracket = start + 1 if text[start] == "!" else start
+    close = _bracket_close(text, bracket)
+    if close == -1:
+        return len(text) - bracket < 1100
+    following = text[close + 1 : close + 2]
+    if following == "":
+        return True
+    if following == "(":
+        return _INLINE_LINK_RE.match(text, start) is None and ")" not in text[close + 1 :]
+    if following == "[":
+        return "]" not in text[close + 2 :]
+    if following == ":":
+        rest = text[close + 2 :].lstrip(" \t")
+        return "\n" not in rest.lstrip("\n") or rest == ""
+    return False
+
+
+def pending_construct_start(text: str, start: int = 0) -> int:
+    """Offset of the earliest Markdown or HTML element of `text[start:]` that may be unfinished.
+
+    An element found finished stays finished when text is appended, so a caller that feeds a
+    growing buffer passes the previous result as `start`. Escaped openers (`\\[`) are skipped.
+    """
+    candidate = len(text) - 1 if text.endswith("!") else len(text)
+    for match in _OPENERS_RE.finditer(text, start):
+        if match.start() >= candidate:
+            break
+        if _construct_open(text, match.start()):
+            return match.start()
+    return candidate
+
+
+def _defused(match: re.Match[str]) -> str:
+    opener = match.group(0)
+    return "&lt;" if opener == "<" else opener[:-1] + "\\["
+
+
+def construct_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of the complete Markdown/HTML elements and URLs of `text` (not to be cut)."""
+    spans: list[tuple[int, int]] = []
+    for pattern in (
+        _INLINE_LINK_RE,
+        _REF_IMAGE_RE,
+        _REF_DEFINITION_RE,
+        _AUTOLINK_RE,
+        _TAG_RE,
+        _BARE_URL_RE,
+    ):
+        spans.extend(match.span() for match in pattern.finditer(text))
+    return spans
+
+
+def defuse_constructs(text: str, start: int, end: int) -> tuple[str, int]:
+    """Make every element opened in `text[start:end]` inert, so later text cannot complete it.
+
+    Returns the new text and the offset where the untouched part (old `end`) now starts.
+    """
+    head = _OPENERS_RE.sub(_defused, text[start:end])
+    return text[:start] + head + text[end:], start + len(head)
+
+
+# Guard -------------------------------------------------------------------------------------------
 
 
 class OutputInspectionResult(BaseModel):
-    """Result of inspecting an upstream LLM response."""
+    """Result of inspecting an upstream LLM response.
+
+    `reasons` may be set on a response that is not blocked (elements neutralized, PII masked).
+    """
 
     blocked: bool
     reasons: list[str]
     safe_text: str
 
 
+def _blocked(reasons: list[str]) -> OutputInspectionResult:
+    return OutputInspectionResult(blocked=True, reasons=reasons, safe_text=BLOCKED_OUTPUT_MESSAGE)
+
+
 class OutputGuard:
     """Inspect model responses before returning them to the client."""
+
+    def check_segment(
+        self, text: str, policy: OutputPolicy, rendered: bool = True
+    ) -> OutputInspectionResult:
+        """Checks that only need the text itself: secrets and links (no cumulative state)."""
+        if not policy.enabled or not text:
+            return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+        if policy.block_secrets and any(m.entity_type == "api_key" for m in detect_pii(text)):
+            return _blocked(["secret_leak_detected"])
+        if not rendered or not policy.block_markdown_exfiltration:
+            return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+        sanitized, neutralized = sanitize_links(text, policy.allowed_domains)
+        if not neutralized:
+            return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+        if policy.exfiltration_action == "block":
+            return _blocked(["markdown_exfiltration_detected"])
+        if policy.exfiltration_action == "log":
+            return OutputInspectionResult(
+                blocked=False, reasons=["markdown_exfiltration_detected"], safe_text=text
+            )
+        return OutputInspectionResult(
+            blocked=False, reasons=["exfiltration_neutralized"], safe_text=sanitized
+        )
 
     def inspect(
         self,
         text: str,
         policy: OutputPolicy | None = None,
         system_prompts: list[str] | None = None,
+        rendered: bool = True,
     ) -> OutputInspectionResult:
+        """Inspect a complete response. `rendered=False` (tool arguments) skips link rewriting."""
         active_policy = policy or OutputPolicy()
         if not active_policy.enabled or not text:
             return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+        text = strip_invisible(text)
 
         reasons: list[str] = []
-
         if len(text) > active_policy.max_output_chars:
             reasons.append("max_output_chars_exceeded")
-
-        if active_policy.block_secrets:
-            pii_matches = detect_pii(text)
-            if any(match.entity_type == "api_key" for match in pii_matches):
-                reasons.append("secret_leak_detected")
-
-        if active_policy.block_system_prompt_leak:
-            lowered = text.lower()
-            static_hit = any(
-                marker and marker.lower() in lowered
-                for marker in active_policy.system_prompt_markers
-            )
-            dynamic_hit = False
-            if system_prompts:
-                out_ngrams = _word_ngrams(text, active_policy.system_prompt_ngram_size)
-                if out_ngrams:
-                    for sys_prompt in system_prompts:
-                        sys_ngrams = _word_ngrams(
-                            sys_prompt,
-                            active_policy.system_prompt_ngram_size,
-                        )
-                        if not sys_ngrams:
-                            continue
-                        overlap = len(sys_ngrams & out_ngrams) / len(sys_ngrams)
-                        if overlap >= active_policy.system_prompt_overlap_threshold:
-                            dynamic_hit = True
-                            break
-            if static_hit or dynamic_hit:
+        tracker = leak_tracker(active_policy, system_prompts)
+        if tracker is not None:
+            tracker.feed(text)
+            tracker.finish()
+            if tracker.leaked():
                 reasons.append("system_prompt_leak_detected")
-
-        if active_policy.block_markdown_exfiltration and _MARKDOWN_IMAGE_EXFIL_RE.search(text):
-            reasons.append("markdown_exfiltration_detected")
-
         if reasons:
-            return OutputInspectionResult(
-                blocked=True,
-                reasons=reasons,
-                safe_text=BLOCKED_OUTPUT_MESSAGE,
-            )
-
-        return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+            return _blocked(reasons)
+        return self.check_segment(text, active_policy, rendered)

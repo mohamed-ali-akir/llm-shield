@@ -423,7 +423,11 @@ def test_ollama_native_stream_ndjson(tmp_path: Path) -> None:
     with _client(tmp_path, upstream).stream(
         "POST",
         "/api/chat",
-        json={"model": "llama3.2", "stream": True, "messages": [_user("Salut")]},
+        json={
+            "model": "llama3.2",
+            "stream": True,
+            "messages": [_user("Salut, je suis clara@example.fr")],
+        },
     ) as resp:
         assert resp.status_code == 200
         assert "application/x-ndjson" in resp.headers["content-type"]

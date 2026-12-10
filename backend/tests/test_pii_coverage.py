@@ -8,11 +8,19 @@ technical traffic that must yield no span of the new entities.
 from __future__ import annotations
 
 import time
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from llm_shield.detectors import pii as pii_module
+from llm_shield.detectors.injection import InjectionDetector
+from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.pii import PIIMasker, detect_pii, is_valid_iban
-from llm_shield.policy import PIIEntityType
+from llm_shield.firewall import FirewallEngine
+from llm_shield.policy import PIIEntityType, ShieldPolicy
+from llm_shield.providers import ChatMessage
+from llm_shield.storage.audit import AuditStore
 
 POSITIVES: dict[PIIEntityType, list[tuple[str, str]]] = {
     "iban": [
@@ -166,3 +174,29 @@ def test_detection_is_linear_on_adversarial_inputs(text: str) -> None:
     elapsed_ms = (time.perf_counter() - start) * 1000
     assert elapsed_ms < 100, f"{elapsed_ms:.0f} ms"
 
+
+def test_pii_detection_runs_once_per_message_even_with_audit_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    original = pii_module._collect_raw_spans
+
+    def counting(text: str) -> list[Any]:
+        calls.append(text)
+        return original(text)
+
+    monkeypatch.setattr(pii_module, "_collect_raw_spans", counting)
+    engine = FirewallEngine(
+        ShieldPolicy(),
+        InjectionDetector(),
+        OutputGuard(),
+        AuditStore(tmp_path / "a.db"),
+        store_audit_preview=True,
+    )
+    text = "Écrivez-moi à jean.dupont@exemple.fr"
+    ctx = engine.inspect_messages(
+        [ChatMessage(role="user", content=text)], "/v1/chat/completions", "m", True
+    )
+    assert calls == [text]
+    assert ctx.audit_event is not None
+    assert ctx.audit_event.sanitized_prompt_preview == "Écrivez-moi à [EMAIL_1]"
