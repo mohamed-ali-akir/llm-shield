@@ -15,16 +15,20 @@ _LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 
 def _validate_upstream_url(url: str, allow_private: bool = False) -> str:
-    """Validate upstream URL scheme and block metadata/private IP ranges unless opted in."""
+    """Validate upstream URL scheme and block credentials, metadata, and private IP ranges."""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Upstream URL must use http or https scheme: {url}")
+    if parsed.username or parsed.password:
+        raise ValueError("Upstream URL must not embed credentials")
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError(f"Upstream URL must contain a hostname: {url}")
 
     try:
         ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
             raise ValueError(f"Upstream URL targets a forbidden IP range: {host}")
         if ip.is_private and not ip.is_loopback and not allow_private:

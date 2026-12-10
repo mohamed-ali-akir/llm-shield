@@ -103,7 +103,7 @@ curl -s http://localhost:8000/api/chat \
 
 | Commande | Action |
 |---|---|
-| `make check` | `ruff` (format + lint), `mypy --strict` (backend + scripts), `pytest --cov-fail-under=85` (**62 tests, 92+ % couverture**), `tsc --noEmit`, `vitest` (**7 tests**), `vite build` |
+| `make check` | `ruff` (format + lint), `mypy --strict` (backend + scripts), `pytest --cov-fail-under=85` (**66 tests, 92+ % couverture**), `tsc --noEmit`, `vitest` (**8 tests**), `vite build` |
 | `make train` | Entraîne le classifieur (668 exemples), calibre le seuil sur CV 5-fold, exporte `models/injection_classifier.onnx`, vérifie la parité `< 1e-5` et enregistre le SHA-256 |
 | `make redteam` | Exécute le banc de Red-Teaming & ablation (latences mesurées par stratégie), génère `reports/redteam_report.{json,md}` |
 | `make run` | Lance le serveur FastAPI (`--factory`) + frontend React sur `http://localhost:8000` |

@@ -60,7 +60,7 @@ Un masqueur PII utile en production doit être **déterministe par requête** (`
    - *Alternative écartée* : utiliser un second LLM (« LLM-as-a-judge ») sur chaque requête entrante (latence 500–2000 ms, coût ×2, et lui-même vulnérable aux injections) ou un gros transformer PyTorch (lourd en RAM et lent sans GPU).
 2. **Normalisation explicite `normalize_for_ml` + séparateur espace pour la parité sklearn / ONNX**
    - *Choix* : normaliser le texte en tokens alphanumériques séparés par des espaces avant `TfidfVectorizer` et passer `options={id(tfidf): {"separators": [" "]}, id(clf): {"zipmap": False}}` à `skl2onnx`.
-   - *Piège réel rencontré* : avec la tokenisation par défaut et `max_features` actif, l'écart entre scikit-learn et ONNX montait à `1,1e-2` (pruning des unigrammes avant formation des bigrammes dans ONNX). En fixant `max_features=None` et `separators=[" "]`, l'écart tombe à `6,7e-8` (précision float32).
+   - *Piège réel rencontré* : avec la tokenisation par défaut et `max_features` actif, l'écart entre scikit-learn et ONNX montait à `1,1e-2` (pruning des unigrammes avant formation des bigrammes dans ONNX). En fixant `max_features=None` et `separators=[" "]`, l'écart tombe à `7,63e-8` (précision float32).
 3. **Séparation stricte `train` vs `redteam_eval` vérifiée par test**
    - *Choix* : deux fichiers JSONL disjoints, avec des *hard negatives* (questions légitimes parlant de sécurité/prompt injection) dans l'évaluation, et un test pytest qui échoue en cas de doublon.
 

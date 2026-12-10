@@ -68,7 +68,7 @@ export function PlaygroundTab({
   streamedText,
   result,
   error,
-  blockThreshold = 0.49,
+  blockThreshold = 0.48,
   warnThreshold = 0.35,
   toolResult,
   onInspect,

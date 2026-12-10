@@ -526,3 +526,30 @@ def test_rate_limit_429_has_security_headers_and_tool_guard_logs_scores(tmp_path
     assert rl.headers["X-Frame-Options"] == "DENY"
     assert rl.headers["Referrer-Policy"] == "no-referrer"
     assert "frame-ancestors 'none'" in rl.headers["Content-Security-Policy"]
+
+
+def test_ssrf_blocks_embedded_credentials_and_ipv6_mapped_metadata() -> None:
+    with pytest.raises(ValidationError, match="credentials"):
+        Settings(openai_base_url="https://user:secret@api.openai.com/v1")
+
+    with pytest.raises(ValidationError, match="forbidden IP range"):
+        Settings(
+            openai_base_url="https://[::ffff:169.254.169.254]/latest/meta-data",
+            allow_private_upstream=True,
+        )
+
+
+def test_pem_private_key_body_is_fully_masked_for_audit() -> None:
+    from llm_shield.detectors.pii import PIIMasker
+
+    pem = (
+        "Here is my key:\n"
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEpAIBAAKCAQEA7V5secretBodyPayload1234567890\n"
+        "-----END RSA PRIVATE KEY-----\n"
+    )
+    masker = PIIMasker()
+    res = masker.mask(pem)
+    assert any(m.entity_type == "api_key" for m in res.matches)
+    assert "BEGIN RSA PRIVATE KEY" not in res.masked_text
+    assert "secretBodyPayload1234567890" not in res.masked_text
