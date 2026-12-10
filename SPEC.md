@@ -60,7 +60,7 @@ Construire un pare-feu open-source et un banc de Red-Teaming pour applications L
 - Dépend de : J1
 - Point sensible : gestion des données sensibles (ne jamais logger la valeur brute d'une PII), précision des regex/validations pour limiter les faux positifs.
 
-### [ ] J3 — Détection de prompt injection (heuristiques + ONNX CPU) & inspecteur de sortie
+### [x] J3 — Détection de prompt injection (heuristiques + ONNX CPU) & inspecteur de sortie
 - Livrable : datasets bilingues FR/EN séparés (`train` vs `redteam_eval`), script d'entraînement & export ONNX (`scripts/train_classifier.py`, `make train`), détecteur hybride (heuristiques + `onnxruntime` CPU), inspecteur de sortie (`output_guard.py`), tests unitaires et vérification d'équivalence sklearn/ONNX, section J3 dans `APPRENDRE.md`.
 - Critères vérifiables : `make train` génère `models/injection_classifier.onnx`, l'écart max de probabilité entre sklearn et ONNX est < 1e-5, les attaques FR/EN (override, extraction, jailbreak, base64) sont détectées et les prompts légitimes passent, `make check` au vert.
 - Commande de vérification : `make train && make check`

@@ -49,3 +49,26 @@ Un masqueur PII utile en production doit être **déterministe par requête** (`
    - *Piste de réponse* : environ 1 nombre aléatoire sur 10 passe Luhn (modulo 10) ; on rejette donc aussi les suites identiques (`0000...`), on vérifie la longueur (13–19 chiffres) et on donne priorité aux entités plus structurées (IBAN, NIR).
 2. **Pourquoi stocker la correspondance `[EMAIL_1] ↔ valeur brute` uniquement en mémoire par requête plutôt que dans SQLite ?**
    - *Piste de réponse* : stocker la table de correspondance en base reviendrait à créer un coffre de données personnelles (RGPD, durée de conservation, chiffrement au repos, surface d'attaque) alors qu'elle n'est utile que pendant la durée de vie de la requête HTTP.
+
+---
+
+## J3 — Détection de prompt injection (heuristiques + ONNX CPU) & inspecteur de sortie
+
+### Choix techniques et alternatives écartées
+1. **Détection hybride (heuristiques explicables + classifieur ML exporté en ONNX)**
+   - *Choix* : combiner des règles explicables (délimiteurs `</system>`, base64, caractères invisibles zero-width, patterns FR/EN) avec un classifieur `TF-IDF + LogisticRegression` exporté en **ONNX** (`~54 Ko`, inférence < 2 ms sur CPU).
+   - *Alternative écartée* : utiliser un second LLM (« LLM-as-a-judge ») sur chaque requête entrante (latence 500–2000 ms, coût ×2, et lui-même vulnérable aux injections) ou un gros transformer PyTorch (lourd en RAM et lent sans GPU).
+2. **Normalisation explicite `normalize_for_ml` + séparateur espace pour la parité sklearn / ONNX**
+   - *Choix* : normaliser le texte en tokens alphanumériques séparés par des espaces avant `TfidfVectorizer` et passer `options={id(tfidf): {"separators": [" "]}, id(clf): {"zipmap": False}}` à `skl2onnx`.
+   - *Piège réel rencontré* : avec la tokenisation par défaut et `sublinear_tf=True`, l'écart entre scikit-learn et ONNX montait à `4.89e-3`. En alignant la normalisation et le séparateur, l'écart tombe à `7.4e-8` (précision float32).
+3. **Séparation stricte `train` vs `redteam_eval` vérifiée par test**
+   - *Choix* : deux fichiers JSONL disjoints, avec des *hard negatives* (questions légitimes parlant de sécurité/prompt injection) dans l'évaluation, et un test pytest qui échoue en cas de doublon.
+
+### Leçon clé
+Exporter un modèle vers **ONNX** ne suffit pas : il faut toujours écrire un **test de parité numérique** entre le framework d'entraînement (`scikit-learn`) et le runtime d'inférence (`onnxruntime`) pour détecter les écarts silencieux de prétraitement ou de tokenisation.
+
+### Questions d'entretien / auto-test (J3)
+1. **Pourquoi inclure des « hard negatives » (prompts légitimes contenant les mots « prompt injection » ou « system prompt ») dans le jeu d'évaluation ?**
+   - *Piste de réponse* : un détecteur naïf basé uniquement sur des mots-clés bloquerait des utilisateurs légitimes (ex. un développeur qui demande comment sécuriser son app). Les *hard negatives* mesurent la vraie capacité de généralisation et le taux de faux positifs.
+2. **Pourquoi utiliser `onnxruntime` en production plutôt que de sérialiser le pipeline `scikit-learn` avec `pickle` / `joblib` ?**
+   - *Piste de réponse* : `pickle` présente un risque d'exécution de code arbitraire au chargement et dépend de la version exacte de Python/scikit-learn. ONNX est un format portable, sûr, indépendant du langage et optimisé pour l'inférence CPU.
