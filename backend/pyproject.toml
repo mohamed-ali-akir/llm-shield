@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-shield"
-version = "0.6.0"
+dynamic = ["version"]
 description = "Open-source LLM firewall, reversible PII masker, ONNX prompt-injection detector, and Red-Teaming suite."
 requires-python = ">=3.12"
 dependencies = [
@@ -57,3 +57,6 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.setuptools.dynamic]
+version = {attr = "llm_shield.__version__"}

@@ -4,14 +4,14 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      LLM_SHIELD_ENV: "${LLM_SHIELD_ENV:-development}"
+      LLM_SHIELD_ENV: "${LLM_SHIELD_ENV:-production}"
       LLM_SHIELD_PROVIDER: "${LLM_SHIELD_PROVIDER:-mock}"
       LLM_SHIELD_OPENAI_BASE_URL: "${LLM_SHIELD_OPENAI_BASE_URL:-https://api.openai.com/v1}"
       LLM_SHIELD_OPENAI_API_KEY: "${LLM_SHIELD_OPENAI_API_KEY:-}"
       LLM_SHIELD_OLLAMA_BASE_URL: "${LLM_SHIELD_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
-      LLM_SHIELD_API_KEY: "${LLM_SHIELD_API_KEY:-}"
-      LLM_SHIELD_ADMIN_API_KEY: "${LLM_SHIELD_ADMIN_API_KEY:-}"
-      LLM_SHIELD_IP_HASH_SALT: "${LLM_SHIELD_IP_HASH_SALT:-llm-shield-dev-ip-salt}"
+      LLM_SHIELD_API_KEY: "${LLM_SHIELD_API_KEY:?définir LLM_SHIELD_API_KEY (clé du proxy)}"
+      LLM_SHIELD_ADMIN_API_KEY: "${LLM_SHIELD_ADMIN_API_KEY:?définir LLM_SHIELD_ADMIN_API_KEY (clé admin, distincte)}"
+      LLM_SHIELD_IP_HASH_SALT: "${LLM_SHIELD_IP_HASH_SALT:?définir LLM_SHIELD_IP_HASH_SALT (32 caractères aléatoires)}"
       LLM_SHIELD_CORS_ORIGINS: "${LLM_SHIELD_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
     volumes:
       - llm_shield_data:/app/data

@@ -51,6 +51,7 @@ def build_admin_router(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid policy file: {exc}") from exc
         engine.policy = reloaded
+        engine.clear_verdict_cache()
         return {"reloaded": True, "version": reloaded.version, "mode": reloaded.mode}
 
     @router.get("/api/v1/redteam/latest")

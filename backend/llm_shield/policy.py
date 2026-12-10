@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 Action = Literal["block", "mask", "log", "allow"]
 Mode = Literal["enforce", "audit"]
+InspectionScope = Literal["turn", "conversation"]
 PIIEntityType = Literal[
     "api_key",
     "credit_card",
@@ -26,7 +27,12 @@ class LimitsPolicy(BaseModel):
     max_messages: int = Field(default=100, ge=1, le=1000)
     max_output_tokens: int = Field(default=4096, ge=16, le=128_000)
     allow_client_system_role: bool = True
-    inspect_system_messages: bool = True
+    # The leading system messages are the operator's prompt: classifying them only produces false
+    # positives. A system message placed after another role is always classified.
+    inspect_system_messages: bool = False
+    # "conversation": classify every user and tool message (the client may forge history).
+    # "turn": trust the history and classify only what follows the last assistant reply.
+    inspection_scope: InspectionScope = "conversation"
     allowed_models: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
 

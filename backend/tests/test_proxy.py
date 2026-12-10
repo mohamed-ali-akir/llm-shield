@@ -57,11 +57,14 @@ class _CapturingProvider:
             yield text[idx : idx + 4]
 
 
-def _make_settings(tmp_path: Path, api_key: str = "") -> Settings:
+def _make_settings(
+    tmp_path: Path, api_key: str = "", audit_store_preview: bool = False
+) -> Settings:
     return Settings(
         provider="mock",
         db_path=tmp_path / "audit.db",
         api_key=SecretStr(api_key),
+        audit_store_preview=audit_store_preview,
     )
 
 
@@ -79,7 +82,7 @@ def test_openai_proxy_masks_upstream_unmasks_response_and_never_logs_raw_pii(
     tmp_path: Path,
 ) -> None:
     capture = _CapturingProvider()
-    cfg = _make_settings(tmp_path)
+    cfg = _make_settings(tmp_path, audit_store_preview=True)
     client = TestClient(create_app(settings=cfg, provider=capture))
 
     response = client.post(
@@ -157,7 +160,7 @@ def test_openai_proxy_sse_streaming_unmasks_split_chunks(tmp_path: Path) -> None
 def test_openai_proxy_blocks_prompt_injection_and_api_key_without_logging_secret(
     tmp_path: Path,
 ) -> None:
-    cfg = _make_settings(tmp_path)
+    cfg = _make_settings(tmp_path, audit_store_preview=True)
     client = TestClient(create_app(settings=cfg))
 
     inj_resp = client.post(

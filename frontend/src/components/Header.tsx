@@ -51,7 +51,7 @@ export function Header({
             {health?.onnx_loaded ? 'ONNX CPU actif' : 'Heuristiques'}
           </span>
           <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
-            Provider: <strong className="text-white">{health?.provider ?? 'mock'}</strong>
+            Politique <strong className="text-white">v{health?.policy_version ?? '?'}</strong>
           </span>
           <button
             type="button"

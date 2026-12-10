@@ -47,7 +47,10 @@ class _TimeoutProvider:
 
 def test_role_system_injection_is_blocked_and_invalid_role_rejected(tmp_path: Path) -> None:
     cfg = Settings(provider="mock", db_path=tmp_path / "audit.db")
-    client = TestClient(create_app(settings=cfg))
+    # Deployments where end users can write the system role must opt in to classifying it.
+    policy = ShieldPolicy()
+    policy.limits.inspect_system_messages = True
+    client = TestClient(create_app(settings=cfg, policy=policy))
 
     # 1. Injection hidden in role="system" must be blocked (OWASP LLM01 / A03).
     resp = client.post(

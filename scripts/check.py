@@ -6,6 +6,7 @@ Works on Linux, macOS and Windows: tools are launched through the current interp
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -56,6 +57,9 @@ def frontend_steps() -> list[list[str]]:
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
     steps = backend_steps()
     if "--backend-only" not in argv:
         steps += frontend_steps()

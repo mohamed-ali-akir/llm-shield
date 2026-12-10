@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from pydantic import BaseModel
@@ -15,6 +18,7 @@ from llm_shield.providers import ChatMessage
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
 
 _MAX_PLACEHOLDER_LEN = 32
+_VERDICT_CACHE_SIZE = 20_000
 
 
 class StreamingUnmasker:
@@ -156,11 +160,102 @@ class FirewallEngine:
         injection_detector: InjectionDetector,
         output_guard: OutputGuard,
         audit_store: AuditStore,
+        store_audit_preview: bool = False,
     ) -> None:
         self.policy = policy
         self.injection_detector = injection_detector
         self.output_guard = output_guard
         self.audit_store = audit_store
+        self.store_audit_preview = store_audit_preview
+        self._verdicts: OrderedDict[str, InjectionResult] = OrderedDict()
+        self._verdict_lock = threading.Lock()
+
+    def _messages_to_classify(self, messages: list[ChatMessage]) -> list[ChatMessage]:
+        """Pick the messages whose text must go through the injection detector.
+
+        The proxy is stateless and many chat front-ends send the whole history from the browser,
+        so the client can forge earlier turns: by default every user and tool message is
+        classified ("conversation" scope; the verdict cache keeps the cost of history low).
+        "turn" scope trusts the history and only classifies what follows the last assistant reply,
+        for deployments whose backend owns the conversation.
+
+        The leading system messages are the operator's prompt and are skipped unless
+        `inspect_system_messages` is set; a system message anywhere else is classified. A trailing
+        assistant message (prefill) is sent to the model as instructions and is classified too.
+        """
+        limits = self.policy.limits
+        leading_system = 0
+        while leading_system < len(messages) and messages[leading_system].role == "system":
+            leading_system += 1
+        start = 0
+        if limits.inspection_scope == "turn":
+            for index in range(len(messages) - 1, -1, -1):
+                if messages[index].role == "assistant":
+                    start = index + 1
+                    break
+        selected: list[ChatMessage] = []
+        for index, msg in enumerate(messages):
+            if msg.role == "system":
+                if index >= leading_system or limits.inspect_system_messages:
+                    selected.append(msg)
+            elif index >= start and msg.role in ("user", "tool"):
+                selected.append(msg)
+        if messages and messages[-1].role == "assistant":
+            selected.append(messages[-1])
+        return selected
+
+    def _classify(self, msg: ChatMessage, policy_key: str) -> InjectionResult:
+        """Classify one message, reusing the verdict of an identical message seen recently."""
+        key = hashlib.sha256(f"{policy_key}\x00{msg.role}\x00{msg.content}".encode()).hexdigest()
+        with self._verdict_lock:
+            cached = self._verdicts.get(key)
+            if cached is not None:
+                self._verdicts.move_to_end(key)
+                return cached
+        result = self.injection_detector.inspect(msg.content, self.policy.injection)
+        with self._verdict_lock:
+            self._verdicts[key] = result
+            if len(self._verdicts) > _VERDICT_CACHE_SIZE:
+                self._verdicts.popitem(last=False)
+        return result
+
+    def clear_verdict_cache(self) -> None:
+        """Forget cached verdicts (call after a policy or model change)."""
+        with self._verdict_lock:
+            self._verdicts.clear()
+
+    def _inspect_injection(self, messages: list[ChatMessage]) -> InjectionResult:
+        """Classify each selected message on its own and keep the most suspicious result."""
+        worst: InjectionResult | None = None
+        latency_ms = 0.0
+        # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
+        policy_key = self.policy.injection.model_dump_json()
+        for msg in self._messages_to_classify(messages):
+            result = self._classify(msg, policy_key)
+            latency_ms += result.latency_ms
+            if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
+                worst = result
+        if worst is None:
+            return InjectionResult(
+                score=0.0,
+                heuristic_score=0.0,
+                ml_score=0.0,
+                flagged=False,
+                blocked=False,
+                matched_rules=[],
+                categories=[],
+                latency_ms=0.0,
+            )
+        return worst.model_copy(update={"latency_ms": round(latency_ms, 3)})
+
+    def _audit_preview(self, messages: list[ChatMessage]) -> str:
+        """Return the masked last user message when previews are enabled, else nothing."""
+        if not self.store_audit_preview:
+            return ""
+        last_user = next((m for m in reversed(messages) if m.role == "user"), None)
+        if last_user is None:
+            return ""
+        return PIIMasker().mask(last_user.content, mask_types=None).masked_text
 
     def inspect_messages(
         self,
@@ -174,7 +269,6 @@ class FirewallEngine:
         """Inspect incoming chat messages with immediate short-circuit on structural violations."""
         start = time.perf_counter()
         masker = PIIMasker()
-        audit_masker = PIIMasker()
         reasons: list[str] = []
         blocked = False
 
@@ -259,17 +353,12 @@ class FirewallEngine:
         system_prompts: list[str] = []
         all_pii_matches: list[PIIMatch] = []
         pii_counts: dict[str, int] = {}
-        audit_previews: list[str] = []
         any_masked = False
         any_logged = False
 
         for msg in messages:
             if msg.role == "system":
                 system_prompts.append(msg.content)
-
-            # Always mask everything for the audit preview so raw PII never reaches SQLite.
-            audit_res = audit_masker.mask(msg.content, mask_types=None)
-            audit_previews.append(f"[{msg.role}] {audit_res.masked_text}")
 
             if self.policy.pii.enabled:
                 mask_res = masker.mask(msg.content, mask_types=mask_types)
@@ -293,13 +382,8 @@ class FirewallEngine:
             else:
                 sanitized_messages.append(msg)
 
-        # 3. Prompt injection detection (inspects system role too when configured)
-        if self.policy.limits.inspect_system_messages:
-            texts_to_inspect = [m.content for m in messages]
-        else:
-            texts_to_inspect = [m.content for m in messages if m.role != "system"]
-        combined_text = "\n".join(texts_to_inspect)
-        injection_res = self.injection_detector.inspect(combined_text, self.policy.injection)
+        # 3. Prompt injection detection, one message at a time, on the messages of this turn
+        injection_res = self._inspect_injection(messages)
         if injection_res.blocked:
             reasons.append("prompt_injection_detected")
             if self.policy.mode == "enforce":
@@ -323,7 +407,7 @@ class FirewallEngine:
         sanitized_prompt = "\n".join(
             m.content for m in sanitized_messages if m.role == "user"
         ) or "\n".join(m.content for m in sanitized_messages)
-        audit_preview = " | ".join(audit_previews)
+        audit_preview = self._audit_preview(messages)
 
         summary = InspectionSummary(
             decision=decision,

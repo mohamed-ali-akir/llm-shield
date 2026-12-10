@@ -11,4 +11,5 @@ def test_health_endpoint_returns_ok() -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert "version" in payload
+    assert payload["onnx_loaded"] is True
+    assert "env" not in payload

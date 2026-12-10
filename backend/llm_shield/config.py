@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     max_body_bytes: int = 262_144  # 256 KiB
     rate_limit_per_minute: int = 120
     audit_max_rows: int = 10_000
+    audit_retention_days: int = 30
+    # Off by default: a preview is user text, kept only if the operator opts in (GDPR).
+    audit_store_preview: bool = False
     verify_onnx_sha256: bool = True
 
     policy_path: Path = ROOT_DIR / "config" / "policy.yaml"

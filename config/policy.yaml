@@ -7,7 +7,8 @@ limits:
   max_messages: 100
   max_output_tokens: 4096
   allow_client_system_role: true
-  inspect_system_messages: true
+  inspect_system_messages: false
+  inspection_scope: "conversation"  # conversation (défaut, historique non fiable) | turn
   allowed_models: []  # vide = tous les modèles autorisés
   allowed_tools:
     - "search_docs"

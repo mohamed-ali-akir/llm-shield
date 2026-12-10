@@ -9,6 +9,7 @@ Usage: python scripts/smoke.py [-k substring]
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import socket
@@ -392,6 +393,10 @@ class Smoke:
 
 
 def main() -> int:
+    # Windows consoles default to cp1252: force UTF-8 so non-Latin attack samples print.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-k", default="", help="ne joue que les scénarios dont le nom contient ce texte"

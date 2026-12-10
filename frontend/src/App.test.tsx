@@ -6,8 +6,6 @@ import { setStoredAdminKey, setStoredProxyKey } from './api';
 const mockResponses: Record<string, unknown> = {
   '/health': {
     status: 'ok',
-    version: '0.5.0',
-    provider: 'mock',
     onnx_loaded: true,
     policy_version: '1.1',
   },

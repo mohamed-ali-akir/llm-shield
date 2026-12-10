@@ -189,11 +189,17 @@ def create_app(
         meta_path=cfg.model_meta_path,
         verify_sha256=cfg.verify_onnx_sha256,
     )
+    if cfg.env == "production" and not detector.has_onnx_model:
+        raise RuntimeError(
+            f"Injection model not loaded from {cfg.model_path}: refusing to start in production "
+            "(the firewall would let every prompt through)."
+        )
     output_guard = OutputGuard()
     audit_store = AuditStore(
         cfg.db_path,
         max_rows=cfg.audit_max_rows,
         ip_hash_salt=cfg.ip_hash_salt.get_secret_value(),
+        retention_days=cfg.audit_retention_days,
     )
     shared_http = httpx.AsyncClient(timeout=60.0, follow_redirects=False)
     upstream = provider or _build_provider(cfg, shared_client=shared_http)
@@ -202,6 +208,7 @@ def create_app(
         injection_detector=detector,
         output_guard=output_guard,
         audit_store=audit_store,
+        store_audit_preview=cfg.audit_store_preview,
     )
     rate_limiter = SlidingWindowRateLimiter(max_per_minute=cfg.rate_limit_per_minute)
 
@@ -317,15 +324,17 @@ def create_app(
             raise HTTPException(status_code=502, detail="Upstream LLM error") from exc
 
     @application.get("/health")
-    async def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "version": __version__,
-            "env": cfg.env,
-            "provider": cfg.provider,
-            "onnx_loaded": detector.has_onnx_model,
-            "policy_version": engine.policy.version,
-        }
+    async def health() -> JSONResponse:
+        # Public endpoint: no environment, provider or version details.
+        loaded = detector.has_onnx_model
+        return JSONResponse(
+            {
+                "status": "ok" if loaded else "degraded",
+                "onnx_loaded": loaded,
+                "policy_version": engine.policy.version,
+            },
+            status_code=200 if loaded else 503,
+        )
 
     @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)])
     async def list_models() -> dict[str, Any]:
@@ -630,11 +639,14 @@ def create_app(
                 ml_score=decision.ml_score,
                 categories=decision.reasons,
                 latency_ms=elapsed_ms,
-                sanitized_prompt_preview=f"[tool] {req.tool_name}",
+                sanitized_prompt_preview=(
+                    f"[tool] {req.tool_name}" if cfg.audit_store_preview else ""
+                ),
             ),
         )
         return decision
 
+    application.state.engine = engine
     application.include_router(build_admin_router(cfg, engine, audit_store, verify_admin_key))
 
     dist_dir = cfg.frontend_dist_dir

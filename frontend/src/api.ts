@@ -31,9 +31,6 @@ export const setStoredAdminKey = (key: string): void => writeSession(ADMIN_KEY_S
 
 export interface HealthInfo {
   status: string;
-  version: string;
-  env?: string;
-  provider: string;
   onnx_loaded: boolean;
   policy_version: string;
 }

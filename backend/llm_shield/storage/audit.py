@@ -7,11 +7,15 @@ import json
 import secrets
 import sqlite3
 import threading
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+# Expired rows are deleted at most once an hour on write, and at startup.
+_PURGE_INTERVAL_S = 3600.0
 
 Decision = Literal["allow", "mask", "log", "block"]
 
@@ -68,10 +72,13 @@ class AuditStore:
         db_path: str | Path,
         max_rows: int = 10_000,
         ip_hash_salt: str | None = None,
+        retention_days: int = 30,
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._max_rows = max(100, max_rows)
+        self._retention = timedelta(days=max(1, retention_days))
+        self._last_purge = 0.0
         self._ip_salt = ip_hash_salt or secrets.token_hex(16)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
@@ -79,6 +86,20 @@ class AuditStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
+        self.purge_expired()
+
+    def purge_expired(self) -> int:
+        """Delete events older than the retention period and return how many were removed."""
+        with self._lock:
+            removed = self._purge_expired_locked()
+            self._conn.commit()
+        return removed
+
+    def _purge_expired_locked(self) -> int:
+        cutoff = (datetime.now(UTC) - self._retention).isoformat()
+        cursor = self._conn.execute("DELETE FROM audit_events WHERE created_at < ?", (cutoff,))
+        self._last_purge = time.monotonic()
+        return cursor.rowcount
 
     def close(self) -> None:
         """Close the persistent SQLite connection cleanly."""
@@ -172,6 +193,8 @@ class AuditStore:
                 ),
             )
             event_id = int(cursor.lastrowid or 0)
+            if time.monotonic() - self._last_purge > _PURGE_INTERVAL_S:
+                self._purge_expired_locked()
             if event_id % 100 == 0:
                 self._conn.execute(
                     """
