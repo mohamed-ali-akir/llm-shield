@@ -39,9 +39,9 @@ La colonne « Statut » est mise à jour à chaque correction.
 | I4 | PII : couverture étroite, rien côté sortie. | [V] Non détectés : nom, adresse, date de naissance, IBAN en minuscules, e-mail obscurci, `aws_secret_access_key=…`, `password: …`. Une réponse qui contient l'e-mail et l'IBAN d'un autre client passe en clair. | Élargir les détecteurs, masquer les PII en sortie, documenter la couverture exacte. | Ouvert |
 | I5 | La base d'audit stocke le prompt système du client et du texte brut ; rétention au nombre de lignes ; sel par défaut réversible. | [V] Aperçu stocké : `[system] Tu es l'assistant virtuel…` ; `sha256("llm-shield-dev-ip-salt:127.0.0.1")[:16]` = valeur en base. | Aperçu désactivé par défaut (sinon dernier message utilisateur masqué), rétention en jours, documentation RGPD. | Corrigé (J2) : aperçu désactivé par défaut, rétention en jours, sel obligatoire en production et dans docker-compose |
 | I6 | Configuration ouverte par défaut (`docker-compose.yml:6`, `main.py:118-120`). | [V] Sans clé : `/api/v1/logs`, `/metrics`, `/api/v1/policy/reload` → 200. | Production par défaut, démarrage refusé sans clés. | Corrigé (J2) : production par défaut, docker-compose refuse de démarrer sans clés ni sel |
-| I7 | Rate limit par IP alors que le client du proxy est un seul serveur ; compteur en mémoire par worker (`security.py:287-289`). | [V] 150 requêtes : 116 en 200, 34 en 429 : tout le chatbot plafonné à 120 req/min. | Limite par clé API, backend partagé (Redis) optionnel. | Ouvert |
+| I7 | Rate limit par IP alors que le client du proxy est un seul serveur ; compteur en mémoire par worker (`security.py:287-289`). | [V] 150 requêtes : 116 en 200, 34 en 429 : tout le chatbot plafonné à 120 req/min. | Limite par clé API, backend partagé (Redis) optionnel. | Corrigé (J6) : rate limit par nom de clé (IP sans clé valide), limites par clé, backend Redis atomique partagé, fermé par défaut si Redis tombe ; mesuré dans `docs/EXPLOITATION.md` |
 | I8 | Déni de service par les regex PII, exécutées deux fois par message (`pii.py:46`, `pii.py:149-186`). | [V] `"a." * 16000` : 1 272 ms par requête contre 23 ms pour un texte normal de même taille. | Regex sans retour arrière coûteux, une seule détection par message, test de temps. | Ouvert |
-| I9 | Métriques fausses : compteurs recalculés depuis la table d'audit purgée (`routes/admin.py:353-371`). | [L] | `prometheus_client`, latence et erreurs de l'amont. | Ouvert |
+| I9 | Métriques fausses : compteurs recalculés depuis la table d'audit purgée (`routes/admin.py:353-371`). | [L] | `prometheus_client`, latence et erreurs de l'amont. | Partiel (J6) : `prometheus_client` (registre propre, multiprocess), requêtes et latences HTTP, décisions, refus ; API `observe_upstream` prête, pas encore appelée par le proxy |
 | I10 | Rien n'est émis avant 256 caractères en streaming (`firewall.py:109-110`). | [L] | Émettre dès qu'aucune règle ne peut plus matcher le début du tampon. | Ouvert |
 
 ## Défauts mineurs
@@ -51,7 +51,7 @@ La colonne « Statut » est mise à jour à chaque correction.
 | M1 | Version 0.6.0 dans `pyproject.toml` alors que la release est 0.6.1 ; `/health` public révèle environnement et fournisseur. | Corrigé (J2) : version unique dans `__init__.py`, `/health` sans version ni environnement |
 | M2 | `Makefile` en chemins `.venv/bin`, inutilisable sous Windows. | Corrigé (J1) : `scripts/check.py` multiplateforme |
 | M3 | CI : `pip-audit … \|\| true`, jamais bloquant ; la CI réentraîne le modèle avant les tests et ne teste donc pas le modèle livré. | Partiel (J1) : audits bloquants ; le modèle livré sera testé en J3 |
-| M4 | Une seule clé proxy pour tous les clients. | Ouvert |
+| M4 | Une seule clé proxy pour tous les clients. | Corrigé (J6) : `LLM_SHIELD_PROXY_KEYS` (nom:clé), nom dans `request.state.api_key_name` |
 | M5 | Pas de fiche du modèle ni de licence des données d'entraînement. | Ouvert |
 | M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Ouvert |
 

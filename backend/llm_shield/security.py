@@ -162,7 +162,13 @@ return 1
 
 
 def _redis_client_from_url(url: str) -> Any:
-    import redis.asyncio as aioredis
+    try:
+        import redis.asyncio as aioredis
+    except ImportError as exc:
+        raise RuntimeError(
+            "LLM_SHIELD_REDIS_URL is set but the redis package is missing: "
+            'pip install "./backend[redis]"'
+        ) from exc
 
     return aioredis.from_url(
         url,

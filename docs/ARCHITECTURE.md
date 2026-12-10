@@ -11,7 +11,7 @@ Client (SDK OpenAI / Ollama / UI React)
 ┌────────────────────────────────────────────────────────────────┐
 │                  Middleware ASGI & Sécurité                    │
 │  • MaxBodySizeMiddleware (413, Content-Length & chunked)       │
-│  • SecurityMiddleware (Rate Limit IP borné, CSP/XFO, Req-ID)   │
+│  • SecurityMiddleware (clés nommées, rate limit par clé)       │
 │  • RBAC temps constant (hmac.compare_digest, Proxy vs Admin)   │
 └───────────────────────────────┬────────────────────────────────┘
                                 │
@@ -34,7 +34,7 @@ Client (SDK OpenAI / Ollama / UI React)
 - **Détection de prompt injection (`backend/llm_shield/detectors/injection.py`, `scripts/train_classifier.py`)** : prétraitement canonique unique `prepare_for_ml()` partagé entre entraînement et inférence (zéro train/serve skew : NFKC, homoglyphes cyrilliques/grecs, zero-width, URL-decode, recollement des lettres espacées avec préservation des frontières de mots, leetspeak sur tokens mixtes sans altérer les nombres purs, Base64), classifieur `TF-IDF + LogisticRegression` entraîné sur 668 exemples (bilingue FR/EN + `deepset/prompt-injections:train`), seuil calibré sur validation croisée 5-fold (`0.48`), exporté en ONNX avec parité numérique `< 1e-5` et vérification SHA-256 fail-closed au chargement. Fusion probabiliste **Noisy-OR pondérée**.
 - **Protection de sortie & streaming (`backend/llm_shield/detectors/output_guard.py`, `firewall.py`)** : `SafeStreamProcessor` en complexité `O(1)` par chunk avec fenêtre glissante de 256 caractères, détection dynamique de fuite de prompt système par recouvrement de n-grammes et blocage de l'exfiltration par images Markdown.
 - **Protection des appels d'outils (`backend/llm_shield/detectors/tool_guard.py`)** : `ToolCallGuard` exposé via `POST /api/v1/tools/inspect` (liste blanche d'outils + inspection PII/injection des arguments avec propagation des scores dans l'audit SQLite).
-- **Observabilité & Audit (`backend/llm_shield/storage/audit.py`)** : SQLite en mode WAL avec connexion persistante, rétention bornée, requêtes agrégées SQL, IP client hachée avec sel (`client_ip_hash`), et métriques Prometheus (`GET /metrics`).
+- **Observabilité & Audit (`backend/llm_shield/storage/audit.py`)** : SQLite en mode WAL avec connexion persistante, rétention bornée, requêtes agrégées SQL, IP client hachée avec sel (`client_ip_hash`), et métriques Prometheus (`GET /metrics`, `llm_shield/metrics.py`, voir `docs/EXPLOITATION.md`).
 - **Frontend (`frontend/src/`)** : React + TypeScript strict + Tailwind v4 découpé en composants modulaires (`Header`, `PlaygroundTab`, `AuditTab`, `RedTeamTab`), buildé et servi par FastAPI dans un conteneur durci (`read_only`, `cap_drop: ALL`, `appuser`).
 
 ## Threat Model & Limites connues
