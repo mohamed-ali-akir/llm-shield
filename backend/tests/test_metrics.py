@@ -160,6 +160,20 @@ def test_rate_limited_and_upstream_errors_are_counted(tmp_path: Path) -> None:
     )
 
 
+def test_unknown_http_methods_share_one_label() -> None:
+    metrics = ShieldMetrics()
+    for method in ("FOO", "BAR", "GET"):
+        metrics.observe_http("/health", method, 405, 0.001)
+    reg = metrics.registry
+    labels = {"route": "/health", "status": "405"}
+    assert (
+        reg.get_sample_value("llm_shield_http_requests_total", {**labels, "method": "OTHER"}) == 2
+    )
+    assert (
+        reg.get_sample_value("llm_shield_http_requests_total", {**labels, "method": "FOO"}) is None
+    )
+
+
 def test_observe_upstream_api_and_output_blocked() -> None:
     metrics = ShieldMetrics()
     metrics.observe_upstream("openai", 200, 0.12)

@@ -30,7 +30,7 @@ def test_named_proxy_keys_include_legacy_key_as_default() -> None:
     [
         ("bot", "name:key"),
         ("bot:", "name:key"),
-        ("bad name:k", "Invalid proxy key name"),
+        ("bad name:k", "invalid proxy key name"),
         ("bot:k1,bot:k2", "defined twice"),
         ("bot:same,batch:same", "reuses the key"),
         ("default:k2", "defined twice"),
@@ -42,9 +42,15 @@ def test_malformed_proxy_keys_are_rejected(raw: str, message: str) -> None:
 
 
 def test_malformed_proxy_key_error_never_echoes_the_key() -> None:
-    with pytest.raises(ValidationError) as exc:
-        Settings(proxy_keys=SecretStr("bot:sk-very-secret,other:sk-very-secret"))
-    assert "sk-very-secret" not in str(exc.value)
+    for raw in (
+        "bot:sk-very-secret,other:sk-very-secret",
+        "sk-very-secret",
+        "sk very secret:x",
+    ):
+        with pytest.raises(ValidationError) as exc:
+            Settings(proxy_keys=SecretStr(raw))
+        assert "sk-very-secret" not in str(exc.value)
+        assert "sk very secret" not in str(exc.value)
 
 
 def test_production_accepts_proxy_keys_without_legacy_key(tmp_path: Path) -> None:

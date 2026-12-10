@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from llm_shield.storage.audit import AuditEvent
 
 UNMATCHED_ROUTE = "<unmatched>"
+_KNOWN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 _HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 _FIREWALL_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0)
 
@@ -92,6 +93,8 @@ class ShieldMetrics:
         )
 
     def observe_http(self, route: str, method: str, status: int, seconds: float) -> None:
+        # Any token is a valid HTTP method: map unknown ones to one label to bound cardinality.
+        method = method if method in _KNOWN_METHODS else "OTHER"
         self.http_requests.labels(route, method, str(status)).inc()
         self.http_latency.labels(route, method).observe(seconds)
 

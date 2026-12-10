@@ -75,8 +75,7 @@ class PolicyWatcher:
             current = await asyncio.to_thread(_signature, self._path)
             if current == self._seen:
                 return False
-            # Remember this version even if it is invalid: it is reported once, not every check.
-            self._seen = current
+            previous, self._seen = self._seen, current
             if current is None:
                 logger.warning(
                     json.dumps({"event": "policy_file_missing", "path": str(self._path)})
@@ -84,7 +83,22 @@ class PolicyWatcher:
                 return False
             try:
                 policy = await asyncio.to_thread(load_policy, self._path)
+            except OSError as exc:
+                # Transient read failure (lock, antivirus, file being replaced): retry at the
+                # next interval instead of treating this version as seen.
+                self._seen = previous
+                logger.warning(
+                    json.dumps(
+                        {
+                            "event": "policy_read_retry",
+                            "path": str(self._path),
+                            "error": type(exc).__name__,
+                        }
+                    )
+                )
+                return False
             except Exception as exc:
+                # Invalid content: remembered as seen, so it is reported once, not every check.
                 self._count("error")
                 logger.error(
                     json.dumps(

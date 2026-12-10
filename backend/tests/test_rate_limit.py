@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -86,7 +87,12 @@ def test_rate_limit_settings_are_validated() -> None:
         Settings(rate_limit_per_key="bot:many")
     with pytest.raises(ValueError, match=">= 0"):
         Settings(rate_limit_per_key="bot:-1")
-    assert Settings(rate_limit_per_key=" bot:5 ,").rate_limit_overrides() == {"bot": 5}
+    keys = SecretStr("bot:k1")
+    cfg = Settings(proxy_keys=keys, rate_limit_per_key=" bot:5 ,")
+    assert cfg.rate_limit_overrides() == {"bot": 5}
+    # A typo in a key name must not silently leave that client on the default limit.
+    with pytest.raises(ValueError, match="unknown proxy keys: boot"):
+        Settings(proxy_keys=keys, rate_limit_per_key="boot:5")
 
 
 def test_backend_failure_mode_defaults_closed_in_production(tmp_path: Path) -> None:
@@ -167,14 +173,19 @@ def test_two_apps_share_redis_counters(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_redis_down_rejects_when_fail_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     server = fakeredis.FakeServer()
     server.connected = False
     client = _redis_app(tmp_path, monkeypatch, server, rate_limit_backend_failure="reject")
-    resp = client.get("/v1/models", headers=_bearer("k1"))
+    with caplog.at_level(logging.ERROR, logger="llm_shield.security"):
+        resp = client.get("/v1/models", headers=_bearer("k1"))
+        for _ in range(5):
+            assert client.get("/v1/models", headers=_bearer("k1")).status_code == 503
     assert resp.status_code == 503
     assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    # An outage fails every request: it is logged once a minute, not once per request.
+    assert caplog.text.count("rate_limit_backend_error") == 1
     # Endpoints outside the rate-limited prefixes stay up.
     assert client.get("/health").status_code in (200, 503)
 

@@ -27,6 +27,7 @@ from llm_shield.metrics import ShieldMetrics
 logger = logging.getLogger("llm_shield.security")
 
 _BEARER_PREFIX = "Bearer "
+_BACKEND_ERROR_LOG_INTERVAL_S = 60.0
 
 
 def _token_digest(authorization: str | None) -> bytes | None:
@@ -335,6 +336,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         self._keyring = keyring or ProxyKeyRing({})
         self._limits = limits or RateLimitPolicy()
         self._metrics = metrics
+        self._last_backend_log = float("-inf")
+        self._suppressed_backend_errors = 0
 
     @staticmethod
     def _apply_security_headers(response: Response, req_id: str) -> Response:
@@ -361,6 +364,25 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         client_ip = request.client.host if request.client else "unknown"
         return f"ip:{client_ip}", self._limits.limit_for(None), "anonymous"
 
+    def _log_backend_error(self, error: str) -> None:
+        """Log a backend outage at most once a minute (every request fails during an outage)."""
+        now = time.monotonic()
+        if now - self._last_backend_log < _BACKEND_ERROR_LOG_INTERVAL_S:
+            self._suppressed_backend_errors += 1
+            return
+        logger.error(
+            json.dumps(
+                {
+                    "event": "rate_limit_backend_error",
+                    "error": error,
+                    "fail_open": self._limits.fail_open,
+                    "suppressed_since_last_log": self._suppressed_backend_errors,
+                }
+            )
+        )
+        self._last_backend_log = now
+        self._suppressed_backend_errors = 0
+
     async def _rate_limited_response(
         self, request: Request, rate_limiter: RateLimiter, key_name: str | None
     ) -> Response | None:
@@ -368,15 +390,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         try:
             allowed = await rate_limiter.hit(bucket, limit)
         except RateLimitBackendError as exc:
-            logger.error(
-                json.dumps(
-                    {
-                        "event": "rate_limit_backend_error",
-                        "error": str(exc),
-                        "fail_open": self._limits.fail_open,
-                    }
-                )
-            )
+            self._log_backend_error(str(exc))
             if self._metrics is not None:
                 outcome = "allowed" if self._limits.fail_open else "rejected"
                 self._metrics.rate_limit_backend_errors.labels(outcome).inc()

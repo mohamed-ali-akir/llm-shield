@@ -106,7 +106,11 @@ class Settings(BaseSettings):
         _validate_upstream_url(self.ollama_base_url, allow_private=self.allow_private_upstream)
 
         proxy_keys = self.named_proxy_keys()
-        self.rate_limit_overrides()
+        unknown = sorted(set(self.rate_limit_overrides()) - set(proxy_keys))
+        if unknown:
+            raise ValueError(
+                f"LLM_SHIELD_RATE_LIMIT_PER_KEY names unknown proxy keys: {', '.join(unknown)}."
+            )
 
         if self.env == "production":
             admin_key = self.admin_api_key.get_secret_value().strip()
@@ -134,31 +138,29 @@ class Settings(BaseSettings):
         """Return proxy keys by name: `api_key` as "default", plus every `proxy_keys` entry.
 
         Raises ValueError on a malformed entry, an invalid or duplicate name, or a key shared
-        by two names (the key name must identify exactly one client).
+        by two names (the key name must identify exactly one client). Errors give the entry's
+        position, never its text: a malformed entry may be a bare key.
         """
         keys: dict[str, str] = {}
         default_key = self.api_key.get_secret_value().strip()
         if default_key:
             keys[DEFAULT_KEY_NAME] = default_key
         raw = self.proxy_keys.get_secret_value()
-        for entry in (part.strip() for part in raw.split(",")):
-            if not entry:
-                continue
+        entries = [part.strip() for part in raw.split(",") if part.strip()]
+        for position, entry in enumerate(entries, start=1):
+            where = f"LLM_SHIELD_PROXY_KEYS entry #{position}"
             name, sep, key = entry.partition(":")
             name, key = name.strip(), key.strip()
             if not sep or not key:
-                raise ValueError(
-                    "LLM_SHIELD_PROXY_KEYS entries must look like name:key "
-                    f"(entry for name {name!r} has no key)."
-                )
+                raise ValueError(f"{where} must look like name:key.")
             if not _KEY_NAME_RE.fullmatch(name):
                 raise ValueError(
-                    f"Invalid proxy key name {name!r}: use 1-64 letters, digits, '.', '_' or '-'."
+                    f"{where}: invalid proxy key name, use 1-64 letters, digits, '.', '_' or '-'."
                 )
             if name in keys:
-                raise ValueError(f"Proxy key name {name!r} is defined twice.")
+                raise ValueError(f"{where}: this name is defined twice.")
             if key in keys.values():
-                raise ValueError(f"Proxy key {name!r} reuses the key of another name.")
+                raise ValueError(f"{where} reuses the key of another name.")
             keys[name] = key
         return keys
 

@@ -107,6 +107,29 @@ async def test_invalid_policy_is_refused_logged_and_old_one_kept(
     assert engine.policy.version == "3"
 
 
+async def test_transient_read_error_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "policy.yaml"
+    _write(path, "1")
+    clock = _Clock()
+    watcher = PolicyWatcher(path, interval_s=1.0, clock=clock)
+    engine = _Engine(ShieldPolicy(version="1"))
+    _write(path, "2")
+
+    def locked(_path: Path) -> ShieldPolicy:
+        raise PermissionError("file locked")
+
+    monkeypatch.setattr("llm_shield.policy_reload.load_policy", locked)
+    clock.now += 2
+    assert await watcher.maybe_reload(engine) is False
+    monkeypatch.undo()
+    # Same file, unchanged since: the read is retried and the new policy is loaded.
+    clock.now += 2
+    assert await watcher.maybe_reload(engine) is True
+    assert engine.policy.version == "2"
+
+
 async def test_missing_file_keeps_policy_and_zero_interval_disables(tmp_path: Path) -> None:
     path = tmp_path / "policy.yaml"
     _write(path, "1")
