@@ -16,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 COPY backend/pyproject.toml ./backend/
 COPY backend/llm_shield ./backend/llm_shield
-RUN pip install --no-cache-dir ./backend
+RUN pip install --no-cache-dir "./backend[redis]"
 
 COPY config ./config
 COPY models ./models

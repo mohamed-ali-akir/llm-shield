@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -64,6 +64,14 @@ class AuditStats(BaseModel):
     by_pii_type: dict[str, int]
 
 
+class AuditObserver(Protocol):
+    """Notified after each stored event (e.g. Prometheus counters that must never decrease)."""
+
+    def on_record(self, event: AuditEvent) -> None: ...
+
+    def on_output_blocked(self) -> None: ...
+
+
 class AuditStore:
     """SQLite audit store reusing a persistent WAL connection under a thread lock."""
 
@@ -80,6 +88,7 @@ class AuditStore:
         self._retention = timedelta(days=max(1, retention_days))
         self._last_purge = 0.0
         self._ip_salt = ip_hash_salt or secrets.token_hex(16)
+        self._observer: AuditObserver | None = None
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -87,6 +96,10 @@ class AuditStore:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
         self.purge_expired()
+
+    def set_observer(self, observer: AuditObserver | None) -> None:
+        """Notify `observer` of every event recorded and output blocked from now on."""
+        self._observer = observer
 
     def purge_expired(self) -> int:
         """Delete events older than the retention period and return how many were removed."""
@@ -206,7 +219,10 @@ class AuditStore:
                     (self._max_rows,),
                 )
             self._conn.commit()
-        return event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
+        stored = event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
+        if self._observer is not None:
+            self._observer.on_record(stored)
+        return stored
 
     def mark_output_blocked(
         self,
@@ -222,6 +238,8 @@ class AuditStore:
                 (json.dumps(reasons or []), event_id),
             )
             self._conn.commit()
+        if self._observer is not None:
+            self._observer.on_output_blocked()
 
     def list_events(
         self,
