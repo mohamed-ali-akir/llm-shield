@@ -135,6 +135,22 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self._rate_limiter = rate_limiter
 
+    @staticmethod
+    def _apply_security_headers(response: Response, req_id: str) -> Response:
+        response.headers["X-Request-ID"] = req_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "img-src 'self' data:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'"
+        )
+        return response
+
     async def dispatch(
         self,
         request: Request,
@@ -150,24 +166,12 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         if self._rate_limiter is not None and (path.startswith("/v1/") or path.startswith("/api/")):
             client_ip = request.client.host if request.client else "unknown"
             if not self._rate_limiter.allow(client_ip):
-                return JSONResponse(
+                resp = JSONResponse(
                     status_code=429,
                     content={"error": "Rate limit exceeded. Please retry later."},
-                    headers={"X-Request-ID": req_id, "Retry-After": "60"},
+                    headers={"Retry-After": "60"},
                 )
+                return self._apply_security_headers(resp, req_id)
 
         response = await call_next(request)
-
-        response.headers["X-Request-ID"] = req_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; "
-            "img-src 'self' data:; "
-            "style-src 'self' 'unsafe-inline'; "
-            "script-src 'self'; "
-            "connect-src 'self'; "
-            "frame-ancestors 'none'"
-        )
-        return response
+        return self._apply_security_headers(response, req_id)

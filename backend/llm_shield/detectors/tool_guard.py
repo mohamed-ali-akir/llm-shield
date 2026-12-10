@@ -18,6 +18,9 @@ class ToolCallDecision(BaseModel):
     tool_name: str
     allowed: bool
     reasons: list[str]
+    injection_score: float = 0.0
+    heuristic_score: float = 0.0
+    ml_score: float = 0.0
 
 
 class ToolCallGuard:
@@ -56,4 +59,7 @@ class ToolCallGuard:
             tool_name=tool_name,
             allowed=len(reasons) == 0,
             reasons=reasons,
+            injection_score=inj.score,
+            heuristic_score=inj.heuristic_score,
+            ml_score=inj.ml_score,
         )

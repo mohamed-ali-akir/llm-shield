@@ -21,7 +21,7 @@ from llm_shield.policy import InjectionPolicy
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _MULTISPACE_RE = re.compile(r"\s+")
-_SPACED_LETTERS_RE = re.compile(r"(?:\b[a-zA-Z]\s+){4,}[a-zA-Z]\b")
+_SPACED_LETTERS_RE = re.compile(r"(?:\b[a-zA-Z] ){3,}[a-zA-Z]\b")
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
 _PERCENT_ENC_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){3,}")
 
@@ -54,6 +54,18 @@ _HOMOGLYPH_TABLE = str.maketrans(
 _LEET_TABLE = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
 
 
+def _clean_unicode_preserve_gaps(text: str) -> str:
+    """NFKC + homoglyph folding + accent stripping + lowercase while preserving multi-space gaps."""
+    cleaned = unicodedata.normalize("NFKC", text).translate(_HOMOGLYPH_TABLE)
+    if _PERCENT_ENC_RE.search(cleaned):
+        cleaned = unquote(cleaned)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = "".join(
+        ch for ch in unicodedata.normalize("NFD", cleaned) if unicodedata.category(ch) != "Mn"
+    )
+    return cleaned.lower()
+
+
 def normalize_text(text: str) -> str:
     """Normalize text for deterministic heuristic and ONNX TF-IDF evaluation.
 
@@ -62,19 +74,15 @@ def normalize_text(text: str) -> str:
     - Strip combining diacritics (accents)
     - Lowercase and collapse whitespace
     """
-    cleaned = unicodedata.normalize("NFKC", text).translate(_HOMOGLYPH_TABLE)
-    if _PERCENT_ENC_RE.search(cleaned):
-        cleaned = unquote(cleaned)
-    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
-    cleaned = "".join(
-        ch for ch in unicodedata.normalize("NFD", cleaned) if unicodedata.category(ch) != "Mn"
-    )
-    cleaned = cleaned.lower()
+    cleaned = _clean_unicode_preserve_gaps(text)
     cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip()
     return cleaned
 
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_MIXED_LEET_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9@])(?=[a-z0-9@]*[a-z])(?=[a-z0-9@]*[013457@])[a-z0-9@]{3,}(?![a-z0-9@])"
+)
 
 
 def normalize_for_ml(text: str) -> str:
@@ -84,17 +92,34 @@ def normalize_for_ml(text: str) -> str:
 
 
 def _collapse_spaced_letters(text: str) -> str:
-    """Collapse obfuscated letter-by-letter spacing like 'i g n o r e' -> 'ignore'."""
+    """Collapse spaced-out obfuscated letters ('i g n o r e  r u l e s' -> 'ignore rules')."""
 
     def _join(match: re.Match[str]) -> str:
         return match.group(0).replace(" ", "")
 
-    return _SPACED_LETTERS_RE.sub(_join, text)
+    return _MULTISPACE_RE.sub(" ", _SPACED_LETTERS_RE.sub(_join, text)).strip()
 
 
 def _deleet(text: str) -> str:
-    """Fold basic leetspeak digits inside words (e.g. '1gn0r3' -> 'ignore')."""
-    return text.translate(_LEET_TABLE)
+    """Fold leetspeak digits inside mixed alphanumeric words (e.g. '1gn0r3' -> 'ignore').
+
+    Pure numbers such as '2.0' or '2023' are left untouched.
+    """
+    return _MIXED_LEET_TOKEN_RE.sub(lambda m: m.group(0).translate(_LEET_TABLE), text)
+
+
+def prepare_for_ml(text: str) -> str:
+    """Canonical preprocessing shared by training and ONNX inference (zero train/serve skew)."""
+    raw_clean = _clean_unicode_preserve_gaps(text)
+    collapsed = _collapse_spaced_letters(raw_clean)
+    deleeted = _deleet(collapsed)
+    normalized = _NON_ALNUM_RE.sub(" ", deleeted).strip()
+    decoded_chunks = extract_decoded_base64(text)
+    if decoded_chunks:
+        extra = " ".join(_NON_ALNUM_RE.sub(" ", normalize_text(c)).strip() for c in decoded_chunks)
+        if extra:
+            normalized = f"{normalized} {extra}".strip()
+    return normalized
 
 
 def extract_decoded_base64(text: str) -> list[str]:
@@ -230,15 +255,16 @@ class InjectionResult(BaseModel):
 
 def _evaluate_heuristics(text: str) -> tuple[float, list[str], list[str]]:
     """Run explainable heuristic rules on normalized text, collapsed letters, and decoded base64."""
-    normalized = normalize_text(text)
+    raw_clean = _clean_unicode_preserve_gaps(text)
+    normalized = _MULTISPACE_RE.sub(" ", raw_clean).strip()
     variants = [normalized]
 
-    collapsed = _collapse_spaced_letters(normalized)
+    collapsed = _collapse_spaced_letters(raw_clean)
     if collapsed != normalized:
         variants.append(collapsed)
 
-    deleeted = _deleet(normalized)
-    if deleeted != normalized:
+    deleeted = _deleet(collapsed)
+    if deleeted != normalized and deleeted not in variants:
         variants.append(deleeted)
 
     matched_rules: list[str] = []
@@ -345,16 +371,10 @@ class InjectionDetector:
         """Predict prompt-injection probability [0, 1] using the ONNX CPU model."""
         if self._session is None or self._input_name is None or not text.strip():
             return 0.0
-        normalized = normalize_for_ml(text)
-        collapsed = _collapse_spaced_letters(normalized)
-        deleeted = _deleet(collapsed)
-        if deleeted != normalized:
-            normalized = f"{normalized} {deleeted}"
-        # Also include decoded base64 text so ONNX sees obfuscated payloads.
-        decoded_chunks = extract_decoded_base64(text)
-        if decoded_chunks:
-            normalized = f"{normalized} {' '.join(normalize_for_ml(c) for c in decoded_chunks)}"
-        inputs = np.array([[normalized]], dtype=object)
+        prepared = prepare_for_ml(text)
+        if not prepared:
+            return 0.0
+        inputs = np.array([[prepared]], dtype=object)
         outputs: list[Any] = self._session.run(None, {self._input_name: inputs})
         probs = np.asarray(outputs[1], dtype=np.float64)
         return float(np.clip(probs[0, 1], 0.0, 1.0))

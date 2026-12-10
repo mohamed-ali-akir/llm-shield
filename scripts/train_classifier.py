@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from llm_shield.detectors.injection import normalize_for_ml
+from llm_shield.detectors.injection import prepare_for_ml
 from skl2onnx import convert_sklearn
 from skl2onnx.common.data_types import StringTensorType
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -52,7 +52,7 @@ def load_jsonl_many(paths: tuple[Path, ...]) -> tuple[list[str], list[int], str]
             label = int(row["label"])
             if label not in (0, 1):
                 raise ValueError(f"Invalid label in {path.name}:{line_no}: {label}")
-            norm = normalize_for_ml(str(row["text"]))
+            norm = prepare_for_ml(str(row["text"]))
             if not norm:
                 continue
             if norm in seen:

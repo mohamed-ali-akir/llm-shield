@@ -4,6 +4,7 @@ import type { RedTeamLatest, ShieldPolicy } from '../api';
 interface RedTeamTabProps {
   redteam: RedTeamLatest | null;
   policy: ShieldPolicy | null;
+  error: string | null;
   policyNotice: string | null;
   onReloadPolicy: () => void;
 }
@@ -11,11 +12,26 @@ interface RedTeamTabProps {
 export function RedTeamTab({
   redteam,
   policy,
+  error,
   policyNotice,
   onReloadPolicy,
 }: RedTeamTabProps) {
   return (
-    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <section className="space-y-4">
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>
+            Accès Admin Red-Team / Politique refusé : {error}. Renseigne une clé Admin valide dans{' '}
+            <strong>Clés API</strong>.
+          </span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       <div className="lg:col-span-8 space-y-6">
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -49,7 +65,9 @@ export function RedTeamTab({
 
           {!redteam?.available ? (
             <p className="text-xs text-slate-400">
-              Lance <code className="text-emerald-400">make redteam</code> pour générer le rapport.
+              {error
+                ? 'Authentification Admin requise pour afficher le rapport Red-Team.'
+                : 'Lance make redteam pour générer le rapport.'}
             </p>
           ) : (
             <>
@@ -249,8 +267,13 @@ export function RedTeamTab({
             </div>
           </div>
         ) : (
-          <p className="text-xs text-slate-500">Chargement de la politique…</p>
+          <p className="text-xs text-slate-500">
+            {error
+              ? 'Authentification Admin requise pour afficher la politique.'
+              : 'Chargement de la politique…'}
+          </p>
         )}
+      </div>
       </div>
     </section>
   );

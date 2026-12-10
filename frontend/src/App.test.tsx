@@ -321,4 +321,36 @@ describe('LLM-Shield App', () => {
       expect(screen.getByText(/Erreur d'accès aux journaux : HTTP 401/)).toBeTruthy();
     });
   });
+
+  it('displays an explicit error banner in RedTeamTab when policy/redteam endpoints return 401', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('/api/v1/policy') || url.startsWith('/api/v1/redteam')) {
+          return {
+            ok: false,
+            status: 401,
+            text: async () => 'Unauthorized',
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => mockResponses[url] ?? {},
+          text: async () => '{}',
+        } as Response;
+      }),
+    );
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Red-Team & Politique/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Accès Admin Red-Team \/ Politique refusé : HTTP 401/)).toBeTruthy();
+      expect(
+        screen.getByText(/Authentification Admin requise pour afficher la politique/),
+      ).toBeTruthy();
+    });
+  });
 });

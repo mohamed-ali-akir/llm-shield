@@ -48,6 +48,7 @@ export default function App() {
 
   const [policy, setPolicy] = useState<ShieldPolicy | null>(null);
   const [redteam, setRedteam] = useState<RedTeamLatest | null>(null);
+  const [redteamError, setRedteamError] = useState<string | null>(null);
   const [policyNotice, setPolicyNotice] = useState<string | null>(null);
 
   // Debounce search query so typing does not spam the backend.
@@ -59,8 +60,17 @@ export default function App() {
   // Load static metadata (health, policy, redteam) only on mount or API key change.
   useEffect(() => {
     api.health().then(setHealth).catch(() => null);
-    api.policy().then(setPolicy).catch(() => null);
-    api.redteamLatest().then(setRedteam).catch(() => null);
+    setRedteamError(null);
+    Promise.all([api.policy(), api.redteamLatest()])
+      .then(([pol, rt]) => {
+        setPolicy(pol);
+        setRedteam(rt);
+      })
+      .catch((err) => {
+        setRedteamError(
+          err instanceof Error ? err.message : 'Erreur de chargement politique / Red-Team',
+        );
+      });
   }, [authVersion]);
 
   const loadObservability = useCallback(
@@ -184,7 +194,7 @@ export default function App() {
             streamedText={streamedText}
             result={result}
             error={error}
-            blockThreshold={policy?.injection.block_threshold ?? 0.49}
+            blockThreshold={policy?.injection.block_threshold ?? 0.48}
             warnThreshold={policy?.injection.warn_threshold ?? 0.35}
             toolResult={toolResult}
             onInspect={() => void handleInspect()}
@@ -220,6 +230,7 @@ export default function App() {
           <RedTeamTab
             redteam={redteam}
             policy={policy}
+            error={redteamError}
             policyNotice={policyNotice}
             onReloadPolicy={() => void handleReloadPolicy()}
           />

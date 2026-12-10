@@ -16,7 +16,7 @@ export function decisionBadge(decision: Decision): string {
 export function ScoreBar({
   label,
   value,
-  blockThreshold = 0.55,
+  blockThreshold = 0.48,
   warnThreshold = 0.35,
 }: {
   label: string;

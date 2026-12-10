@@ -94,7 +94,7 @@ export function AuditTab({
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              JSON
+              Export page (JSON)
             </button>
             <button
               type="button"
