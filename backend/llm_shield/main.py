@@ -24,6 +24,7 @@ from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
 from llm_shield.firewall import FirewallContext, FirewallEngine, InspectionSummary
+from llm_shield.metrics import HttpMetricsMiddleware, InstrumentedUpstream, ShieldMetrics
 from llm_shield.ollama_compat import (
     OllamaChatRequest,
     OllamaStreamWriter,
@@ -32,6 +33,7 @@ from llm_shield.ollama_compat import (
     to_openai_params,
 )
 from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy_reload import PolicyReloadMiddleware, PolicyWatcher
 from llm_shield.providers import (
     ChatMessage,
     UpstreamError,
@@ -45,8 +47,10 @@ from llm_shield.response_guard import ResponseGuard
 from llm_shield.routes.admin import build_admin_router
 from llm_shield.security import (
     MaxBodySizeMiddleware,
+    ProxyKeyRing,
+    RateLimitPolicy,
     SecurityMiddleware,
-    SlidingWindowRateLimiter,
+    build_rate_limiter,
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
 
@@ -195,7 +199,11 @@ def create_app(
         audit_store=audit_store,
         store_audit_preview=cfg.audit_store_preview,
     )
-    rate_limiter = SlidingWindowRateLimiter(max_per_minute=cfg.rate_limit_per_minute)
+    rate_limiter = build_rate_limiter(cfg)
+    keyring = ProxyKeyRing.from_settings(cfg)
+    metrics = ShieldMetrics()
+    audit_store.set_observer(metrics)
+    upstream = InstrumentedUpstream(upstream, metrics, cfg.provider)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -219,7 +227,19 @@ def create_app(
     # Middleware order (LIFO): MaxBodySize runs inside SecurityMiddleware so 413 responses
     # still receive full security headers and X-Request-ID.
     application.add_middleware(MaxBodySizeMiddleware, max_body_bytes=cfg.max_body_bytes)
-    application.add_middleware(SecurityMiddleware, rate_limiter=rate_limiter)
+    application.add_middleware(
+        SecurityMiddleware,
+        rate_limiter=rate_limiter,
+        keyring=keyring,
+        limits=RateLimitPolicy.from_settings(cfg),
+        metrics=metrics,
+    )
+    application.add_middleware(
+        PolicyReloadMiddleware,
+        watcher=PolicyWatcher(cfg.policy_path, cfg.policy_reload_interval_s, metrics=metrics),
+    )
+    application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
+    application.state.metrics = metrics
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_cors_origins(),
@@ -245,8 +265,7 @@ def create_app(
         request: Request,
         authorization: Annotated[str | None, Header()] = None,
     ) -> None:
-        secret = cfg.api_key.get_secret_value().strip()
-        if not _constant_time_bearer_ok(authorization, secret):
+        if not keyring.authorize(request, authorization):
             _log_auth_failure("proxy", request)
             raise HTTPException(status_code=401, detail="Invalid or missing proxy API key")
 
