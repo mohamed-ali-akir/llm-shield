@@ -1,0 +1,33 @@
+.PHONY: check check-backend check-frontend format train redteam run
+
+PYTHON := .venv/bin/python
+RUFF := .venv/bin/ruff
+MYPY := .venv/bin/mypy
+PYTEST := .venv/bin/pytest
+UVICORN := .venv/bin/uvicorn
+
+check: check-backend check-frontend
+
+check-backend:
+	$(RUFF) format --check backend scripts
+	$(RUFF) check backend scripts
+	$(MYPY) backend/llm_shield
+	PYTHONPATH=backend $(PYTEST) backend/tests -q
+
+check-frontend:
+	npm --prefix frontend run typecheck
+	npm --prefix frontend run test
+	npm --prefix frontend run build
+
+format:
+	$(RUFF) format backend scripts
+	$(RUFF) check --fix backend scripts
+
+train:
+	PYTHONPATH=backend $(PYTHON) scripts/train_classifier.py
+
+redteam:
+	PYTHONPATH=backend $(PYTHON) -m llm_shield.redteam
+
+run:
+	PYTHONPATH=backend $(UVICORN) llm_shield.main:app --host 0.0.0.0 --port 8000
