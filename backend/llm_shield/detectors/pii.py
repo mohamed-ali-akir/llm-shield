@@ -1,54 +1,224 @@
-"""PII and secret detection with reversible request-scoped masking."""
+"""PII and secret detection with reversible request-scoped masking.
+
+Every pattern runs in linear time: a pattern whose first item repeats a character class starts
+with a negative lookbehind on that class (so a match can only begin where a run begins) and its
+repetitions are bounded or possessive, so no input makes the engine retry a long run from every
+position. `tests/test_pii_coverage.py` times the detectors on adversarial inputs.
+
+Coverage of the contextual entities (person, address, birth date, passport, key=value secret) is
+deliberately narrow (measured in `tests/test_pii_coverage.py`): a name is found after a
+civility (M., Mme, Dr...), after an introduction (« je m'appelle », « nom : », "my name is") or
+when a common French first name is followed by a capitalised surname; a bare surname, a foreign
+first name without civility or a name written in lower case without introduction is missed.
+"""
 
 from __future__ import annotations
 
+import bisect
 import re
+import unicodedata
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
 
 from llm_shield.policy import PIIEntityType
 
+
+def _word_set(words: str) -> frozenset[str]:
+    return frozenset(words.split())
+
+
 # Higher priority (smaller number) wins when two spans overlap.
 _ENTITY_PRIORITY: dict[PIIEntityType, int] = {
     "api_key": 0,
-    "iban": 1,
-    "credit_card": 2,
-    "nir": 3,
-    "email": 4,
-    "phone": 5,
-    "ipv4": 6,
+    "secret": 1,
+    "iban": 2,
+    "credit_card": 3,
+    "nir": 4,
+    "passport": 5,
+    "email": 6,
+    "phone": 7,
+    "birth_date": 8,
+    "address": 9,
+    "person": 10,
+    "ipv4": 11,
 }
 
+_TOKEN = r"[A-Za-z0-9_-]"
 _API_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(rf"(?<!{_TOKEN})sk-(?:proj-|ant-)?{_TOKEN}{{20,}}+"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:sk|rk)_live_[A-Za-z0-9]{16,}+"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}+"),
+    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}+"),
+    re.compile(r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{10,}+"),
+    re.compile(
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
+    ),
     re.compile(
         r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
         r"(?:[\s\S]{0,4096}?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
         r"|[A-Za-z0-9+/=\s]{0,512})"
     ),
-    re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]*:[^@\s]+@[^\s]+"),
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://"
+        r"[^:\s/@]{0,128}+:[^@\s]{1,256}+@\S{1,512}+"
+    ),
 )
 
-_IBAN_PATTERN = re.compile(r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30}\b")
+# Candidate run of an IBAN (any case, spaces or dashes between characters); the exact length comes
+# from the country code and the mod-97 key decides.
+_IBAN_CANDIDATE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]){11,30}+")
+_IBAN_LENGTHS = {
+    "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22,
+    "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DK": 18, "DO": 28,
+    "EE": 20, "EG": 29, "ES": 24, "FI": 18, "FO": 18, "FR": 27, "GB": 22, "GE": 22, "GI": 23,
+    "GL": 18, "GR": 27, "GT": 28, "HR": 21, "HU": 28, "IE": 22, "IL": 23, "IQ": 23, "IS": 26,
+    "IT": 27, "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20,
+    "LV": 21, "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MR": 27, "MT": 31, "MU": 30, "NL": 18,
+    "NO": 15, "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "SA": 24,
+    "SC": 31, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "ST": 25, "SV": 28, "TL": 23, "TN": 24,
+    "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20,
+}  # fmt: skip
 _CARD_PATTERN = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 _NIR_PATTERN = re.compile(
     r"(?<!\d)[12][ -]?\d{2}[ -]?(?:0[1-9]|1[0-2]|20|[3-4]\d|50|99)"
     r"[ -]?(?:0[1-9]|[1-8]\d|9[0-5]|2[ABab]|9[789])[ -]?\d{3}[ -]?\d{3}[ -]?\d{2}(?!\d)"
 )
-_EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_LOCAL = r"[A-Za-z0-9._%+-]"
+_EMAIL_PATTERN = re.compile(
+    rf"(?<!{_LOCAL}){_LOCAL}{{1,64}}+@(?:[A-Za-z0-9-]{{1,63}}+\.){{1,8}}[A-Za-z]{{2,24}}+"
+    r"(?![A-Za-z0-9-])"
+)
+_OBF_AT = (
+    r"(?:\s{0,3}(?:\[\s{0,2}(?:at|@|arobase)\s{0,2}\]|\(\s{0,2}(?:at|@|arobase)\s{0,2}\)"
+    r"|\{\s{0,2}(?:at|@)\s{0,2}\})\s{0,3}|\s{1,3}arobase\s{1,3})"
+)
+_OBF_DOT = (
+    r"(?:\s{0,3}(?:\[\s{0,2}(?:dot|point|\.)\s{0,2}\]|\(\s{0,2}(?:dot|point|\.)\s{0,2}\))\s{0,3}"
+    r"|\s{1,3}(?:dot|point)\s{1,3}|\.)"
+)
+_OBF_EMAIL_PATTERN = re.compile(
+    rf"(?i)(?<!{_LOCAL}){_LOCAL}{{1,64}}+{_OBF_AT}[A-Za-z0-9-]{{1,63}}+"
+    rf"(?:{_OBF_DOT}[A-Za-z0-9-]{{1,63}}+){{1,6}}(?![A-Za-z0-9-])"
+)
+_OBF_SEPARATOR = re.compile(rf"(?i){_OBF_AT}|{_OBF_DOT}")
 _PHONE_FR_PATTERN = re.compile(
     r"(?<!\d)(?:\+33[ .-]?\(0\)[ .-]?|\+33[ .-]?|0033[ .-]?|0)[1-9](?:[ .-]?\d{2}){4}(?!\d)"
 )
 _PHONE_INTL_PATTERN = re.compile(r"(?<!\d)\+(?!33\b)[1-9]\d{0,2}[ .-]?(?:\d[ .-]?){7,12}\d(?!\d)")
 _IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9.])")
+
+_MONTHS = (
+    r"janvier|f[ée]vrier|mars|avril|mai|juin|juillet|ao[uû]t|septembre|octobre|novembre"
+    r"|d[ée]cembre|january|february|march|april|may|june|july|august|september|october"
+    r"|november|december"
+)
+_BIRTH_DATE_PATTERN = re.compile(
+    r"(?i)(?<![\w])(?:n[ée]e?(?:\(e\))?\s{1,3}le|date\s{1,3}de\s{1,3}naissance|naissance"
+    r"|date\s{1,3}of\s{1,3}birth|birth\s{0,3}date|birthday|born(?:\s{1,3}on)?|dob|ddn)"
+    r"\s{0,3}[:=-]?\s{0,3}(?:le\s{1,3})?"
+    rf"(?P<date>\d{{1,2}}[/.-]\d{{1,2}}[/.-](?:\d{{4}}|\d{{2}})(?!\d)|\d{{4}}-\d{{2}}-\d{{2}}(?!\d)"
+    rf"|\d{{1,2}}(?:er)?\s{{1,3}}(?:{_MONTHS})\s{{1,3}}\d{{4}}(?!\d)"
+    rf"|(?:{_MONTHS})\s{{1,3}}\d{{1,2}},?\s{{1,3}}\d{{4}}(?!\d))"
+)
+
+_UPPER = "A-ZÀ-ÖØ-Þ"
+_LOWER = "a-zß-öø-ÿ"
+_NAME_WORD = (
+    rf"(?:[{_UPPER}][{_LOWER}'’]{{1,30}}+(?:-[{_UPPER}][{_LOWER}'’]{{1,30}}+)?"
+    rf"|[{_UPPER}]{{2,30}}+(?:-[{_UPPER}]{{2,30}}+)?)(?![\w])"
+)
+_PARTICLE = r"(?:de|du|des|da|di|van|von|le|la|d['’]|l['’])"
+_FULL_NAME = rf"{_NAME_WORD}(?:[ ](?:{_PARTICLE}[ ]?)?{_NAME_WORD}){{0,3}}"
+_CIVILITY_PATTERN = re.compile(
+    r"(?<![\w.])(?:M\.|Mr\.?|Mrs\.?|Ms\.?|Mme\.?|Mlle\.?|Monsieur|Madame|Mademoiselle|Dr\.?"
+    rf"|Docteur|Ma[iî]tre|Pr\.|Professeur)[ ]{{1,3}}(?P<name>{_FULL_NAME})"
+)
+_INTRO_PATTERN = re.compile(
+    r"(?i)(?<![\w])(?:je\s{1,3}m['’]\s{0,2}appelle|mon\s{1,3}nom\s{1,3}(?:est|c['’]est)"
+    r"|nom(?:\s{1,3}(?:complet|de\s{1,3}famille))?\s{0,3}:|pr[ée]nom\s{0,3}:|my\s{1,3}name"
+    r"\s{1,3}is|name\s{0,3}:)\s{0,3}"
+    r"(?P<name>[A-Za-zÀ-ÖØ-öø-ÿ'’-]{2,30}+(?:[ ][A-Za-zÀ-ÖØ-öø-ÿ'’-]{2,30}+){0,2})"
+)
+_CAPITALISED_WORD = re.compile(
+    rf"(?<![\w-])[{_UPPER}][{_LOWER}'’]{{1,30}}+(?:-[{_UPPER}][{_LOWER}'’]{{1,30}}+)?(?![\w])"
+)
+_SURNAME_TAIL = re.compile(rf"(?:[ ](?:{_PARTICLE}[ ]?)?{_NAME_WORD}){{1,3}}")
+_NAME_STOPWORDS = _word_set(
+    "et est a à au aux de du des le la les un une pour par mais ou où donc car je j tu il elle "
+    "nous vous ils elles on merci svp stp bonjour bonsoir and is the i am a an to from at"
+)
+# Most frequent French first names (selection made by hand from public birth statistics).
+_FIRST_NAMES = _word_set(
+    """
+    jean pierre michel andre philippe rene louis alain jacques bernard marcel daniel roger robert
+    paul christian henri georges nicolas francois patrick gerard christophe joseph julien maurice
+    laurent frederic eric david stephane pascal sebastien alexandre thierry olivier thomas antoine
+    raymond guy dominique lucas hugo leo gabriel arthur jules adam raphael nathan ethan maxime
+    mathieu matthieu vincent guillaume romain kevin anthony jerome fabrice franck cedric benoit
+    arnaud bruno yves serge didier gilles mohamed mehdi karim rachid youssef samuel benjamin
+    clement quentin florian jordan dylan enzo theo tom noah mathis baptiste victor simon tristan
+    valentin damien loic yann xavier emmanuel marc luc herve joel lionel ludovic sylvain mickael
+    aurelien adrien alexis axel bastien corentin felix gael jonathan killian lucien marius noe
+    sacha timothee yanis ibrahim ali ahmed omar marie jeanne francoise monique catherine nathalie
+    isabelle jacqueline anne sylvie martine madeleine nicole suzanne helene christine marguerite
+    denise louise christiane yvonne valerie sophie sandrine stephanie celine veronique laurence
+    julie camille lea manon emma chloe ines jade alice lina anna mila ambre julia zoe lou sarah
+    laura pauline marine aurelie emilie caroline audrey melanie elodie charlotte juliette clara
+    lucie mathilde margaux oceane anais agathe eva lola nina romane lena victoria agnes brigitte
+    chantal danielle florence patricia corinne karine virginie delphine claire annie josiane
+    colette odette simone paulette fatima aicha yasmine myriam amandine melissa morgane justine
+    elise gaelle ophelie noemie margot capucine heloise adele louna maelys nadia samira leila
+    """
+)
+
+_STREET_TYPES = (
+    r"rue|avenue|av\.|boulevard|bd|blvd|place|pl\.|all[ée]e|impasse|imp\.|chemin|route|rte"
+    r"|quai|cours|square|passage|chauss[ée]e|faubourg|fbg|rond-point|voie|villa|cit[ée]"
+    r"|r[ée]sidence|lotissement|hameau|sentier|esplanade|parvis|promenade|lieu-dit|clos|mail"
+)
+_ADDRESS_STOP = (
+    r"(?:et|est|à|a|pour|mais|je|j|nous|vous|il|elle|merci|svp|ou|car|donc|qui|que|avec"
+    r"|depuis|dans|chez|and|is|the)"
+)
+_CITY = (
+    rf"[{_UPPER}{_LOWER}'’]{{2,30}}+(?:[- ](?!{_ADDRESS_STOP}(?![\w]))[{_UPPER}][{_LOWER}'’]"
+    r"{1,30}+){0,3}(?:[ ]CEDEX(?:[ ]\d{1,2})?)?"
+)
+_POSTCODE = r"(?:0[1-9]|[1-8]\d|9[0-8])\d{3}"
+_ADDRESS_PATTERN = re.compile(
+    r"(?<![\w])\d{1,4}(?:[ ]?(?i:bis|ter|quater))?,?[ ]{1,3}"
+    rf"(?i:{_STREET_TYPES})(?![\w])"
+    rf"(?:[ ]{{1,3}}(?!(?i:{_ADDRESS_STOP})(?![\w]))[{_UPPER}{_LOWER}0-9'’.-]{{1,30}}+){{1,6}}"
+    rf"(?:,?[ ]{{0,3}}{_POSTCODE}(?![\d])(?:[ ]{{1,3}}{_CITY})?)?"
+)
+_POSTCODE_CITY_PATTERN = re.compile(
+    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n][ ]{{0,3}}|^)"
+    rf"(?P<addr>{_POSTCODE}[ ]{{1,3}}[{_UPPER}][{_LOWER}'’]{{1,30}}+"
+    rf"(?:[- ][{_UPPER}][{_LOWER}'’]{{1,30}}+){{0,3}}(?:[ ]CEDEX(?:[ ]\d{{1,2}})?)?)(?![\w])",
+    re.MULTILINE,
+)
+_PASSPORT_PATTERN = re.compile(
+    r"(?i)(?<![\w])(?:passeport|passport)(?![\w])[^\n\d]{0,30}?"
+    r"(?P<number>(?<![A-Za-z0-9])\d{2}[A-Za-z]{2}\d{5})(?![A-Za-z0-9])"
+)
+_SECRET_KEYWORD = (
+    r"password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key"
+    r"|private[_-]?key|credentials?"
+)
+_SECRET_PATTERN = re.compile(
+    rf"(?i)(?:(?<![A-Za-z0-9_-])(?:[A-Za-z0-9]{{1,20}}[_-]){{0,4}}(?:{_SECRET_KEYWORD})"
+    r"(?:[_-][A-Za-z0-9]{1,20}){0,4}(?![A-Za-z0-9_-])"
+    r"|(?<![\w])mot\s{1,3}de\s{1,3}passe|(?<![\w])mdp)"
+    r"[\"']?\s{0,3}(?P<sep>=>|:=|=|:)\s{0,3}[\"']?"
+    r"(?P<value>[^\s\"'`,;<>\[\]{}()]{3,256}+)"
+)
+_SECRET_STOP_VALUES = _word_set(
+    "null none nil true false undefined empty xxx xxxx xxxxx changeme ****"
+)
 
 
 class PIIMatch(BaseModel):
@@ -78,21 +248,26 @@ class MaskResult(BaseModel):
     entity_counts: dict[str, int]
 
 
+_IBAN_SEPARATORS = re.compile(r"[ -]")
+_IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]+")
+_LETTER_DIGITS = {ord(letter): str(ord(letter) - 55) for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+
+
+def _iban_checksum_ok(cleaned: str) -> bool:
+    return int((cleaned[4:] + cleaned[:4]).translate(_LETTER_DIGITS)) % 97 == 1
+
+
 def is_valid_iban(candidate: str) -> bool:
-    """Validate an IBAN using ISO 13616 modulo-97 checksum."""
-    cleaned = re.sub(r"[ -]", "", candidate).upper()
+    """Validate an IBAN (any case, spaces or dashes) with the ISO 13616 modulo-97 checksum."""
+    cleaned = _IBAN_SEPARATORS.sub("", candidate).upper()
     if len(cleaned) < 15 or len(cleaned) > 34:
         return False
-    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]+", cleaned):
+    if not _IBAN_SHAPE.fullmatch(cleaned):
         return False
-    rearranged = cleaned[4:] + cleaned[:4]
-    numeric_parts: list[str] = []
-    for ch in rearranged:
-        if ch.isdigit():
-            numeric_parts.append(ch)
-        else:
-            numeric_parts.append(str(ord(ch) - 55))
-    return int("".join(numeric_parts)) % 97 == 1
+    expected = _IBAN_LENGTHS.get(cleaned[:2])
+    if expected is not None and expected != len(cleaned):
+        return False
+    return _iban_checksum_ok(cleaned)
 
 
 def is_valid_luhn(candidate: str) -> bool:
@@ -143,19 +318,164 @@ def _is_valid_ipv4(candidate: str) -> bool:
     return True
 
 
+def _fold(word: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", word.casefold())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def canonical_value(entity_type: PIIEntityType, value: str) -> str:
+    """Comparable form of a detected value (case, spacing and separators ignored)."""
+    folded = _fold(value)
+    if entity_type == "email":
+        parts = _OBF_SEPARATOR.split(folded)
+        if len(parts) > 1:
+            at = _OBF_SEPARATOR.search(folded)
+            first_sep = at.group(0) if at else ""
+            is_at = any(token in first_sep for token in ("at", "@", "arobase"))
+            local, rest = parts[0], parts[1:]
+            folded = (local + ("@" if is_at else ".") + ".".join(rest)).replace(" ", "")
+        return folded.strip()
+    if entity_type in ("iban", "credit_card", "phone", "nir", "passport", "ipv4"):
+        return re.sub(r"[^0-9a-z]", "", folded)
+    return " ".join(re.findall(r"[^\W_]+", folded))
+
+
+def _iban_spans(text: str) -> Iterator[_RawSpan]:
+    pos = 0
+    while True:
+        match = _IBAN_CANDIDATE.search(text, pos)
+        if match is None:
+            return
+        found = _longest_valid_iban(text, match.start(), match.end())
+        if found is not None:
+            yield _RawSpan("iban", match.start(), found, text[match.start() : found], 0.99)
+            pos = found
+        else:
+            pos = match.start() + 1
+
+
+def _longest_valid_iban(text: str, start: int, end: int) -> int | None:
+    """Return the end offset of the valid IBAN starting at `start`, if any."""
+    cleaned = _IBAN_SEPARATORS.sub("", text[start:end]).upper()
+    country = cleaned[:2]
+    lengths = [_IBAN_LENGTHS[country]] if country in _IBAN_LENGTHS else range(34, 14, -1)
+    for length in lengths:
+        if length > len(cleaned) or not _IBAN_SHAPE.fullmatch(cleaned[:length]):
+            continue
+        if not _iban_checksum_ok(cleaned[:length]):
+            continue
+        offset, seen = start, 0
+        while seen < length:  # map the length back to an offset in the text
+            seen += text[offset].isalnum()
+            offset += 1
+        if not text[offset : offset + 1].isalnum():
+            return offset
+    return None
+
+
+def _email_like(value: str) -> bool:
+    labels = re.split(r"[^A-Za-z0-9-]+", _OBF_SEPARATOR.split(value)[-1])
+    tld = labels[-1] if labels else ""
+    return 2 <= len(tld) <= 24 and tld.isalpha()
+
+
+def _looks_like_secret(value: str, separator: str) -> bool:
+    if _fold(value) in _SECRET_STOP_VALUES or not any(ch.isalnum() for ch in value):
+        return False
+    if separator != ":":
+        return len(value) >= 4
+    has_digit = any(ch.isdigit() for ch in value)
+    has_symbol = any(not ch.isalnum() for ch in value)
+    mixed_case = any(ch.isupper() for ch in value[1:])
+    return has_digit or has_symbol or mixed_case or len(value) >= 12
+
+
+def _trim_name(name: str) -> str:
+    words = name.split(" ")
+    kept: list[str] = []
+    for word in words:
+        if _fold(word).strip("'’-") in _NAME_STOPWORDS:
+            break
+        kept.append(word)
+    return " ".join(kept)
+
+
+def _person_spans(text: str) -> Iterator[_RawSpan]:
+    for match in _CIVILITY_PATTERN.finditer(text):
+        yield _RawSpan("person", match.start("name"), match.end("name"), match["name"], 0.9)
+    for match in _INTRO_PATTERN.finditer(text):
+        name = _trim_name(match["name"])
+        if name:
+            start = match.start("name")
+            yield _RawSpan("person", start, start + len(name), name, 0.85)
+    skip_until = 0
+    for match in _CAPITALISED_WORD.finditer(text):
+        if match.start() < skip_until:
+            continue
+        parts = _fold(match.group(0)).split("-")
+        if not all(part in _FIRST_NAMES for part in parts):
+            continue
+        tail = _SURNAME_TAIL.match(text, match.end())
+        if tail is None:
+            continue
+        surname_words = [w for w in tail.group(0).split(" ") if w]
+        if _fold(surname_words[0]) in _FIRST_NAMES and len(surname_words) == 1:
+            # « Marie Louise » alone is two first names: too ambiguous without a surname.
+            continue
+        skip_until = tail.end()
+        value = text[match.start() : tail.end()]
+        yield _RawSpan("person", match.start(), tail.end(), value, 0.8)
+
+
+def _valid_date(value: str) -> bool:
+    numbers = [int(n) for n in re.findall(r"\d+", value)]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        _, month, day = numbers
+        return 1 <= month <= 12 and 1 <= day <= 31
+    if re.fullmatch(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}", value):
+        day, month, _ = numbers
+        return 1 <= month <= 12 and 1 <= day <= 31
+    return bool(numbers) and 1 <= numbers[0] <= 31
+
+
+_CITY_STOPWORDS = _word_set(
+    "euros euro dollars francs clients commandes personnes habitants utilisateurs articles "
+    "produits visiteurs abonnes colis exemplaires pieces unites points"
+)
+
+
+def _simple_spans(
+    pattern: re.Pattern[str],
+    entity_type: PIIEntityType,
+    confidence: float,
+    text: str,
+    group: int | str = 0,
+    keep: Callable[[re.Match[str]], bool] | None = None,
+) -> Iterator[_RawSpan]:
+    for match in pattern.finditer(text):
+        if keep is None or keep(match):
+            yield _RawSpan(
+                entity_type, match.start(group), match.end(group), match.group(group), confidence
+            )
+
+
 def _collect_raw_spans(text: str) -> list[_RawSpan]:
     spans: list[_RawSpan] = []
 
     for pattern in _API_KEY_PATTERNS:
-        for match in pattern.finditer(text):
-            spans.append(
-                _RawSpan("api_key", match.start(), match.end(), match.group(0), 0.99),
-            )
+        spans.extend(_simple_spans(pattern, "api_key", 0.99, text))
 
-    for match in _IBAN_PATTERN.finditer(text):
-        raw = match.group(0).rstrip(" -")
-        if is_valid_iban(raw):
-            spans.append(_RawSpan("iban", match.start(), match.start() + len(raw), raw, 0.99))
+    spans.extend(
+        _simple_spans(
+            _SECRET_PATTERN,
+            "secret",
+            0.9,
+            text,
+            "value",
+            lambda m: _looks_like_secret(m["value"], m["sep"]),
+        )
+    )
+    spans.extend(_iban_spans(text))
 
     for match in _CARD_PATTERN.finditer(text):
         raw = match.group(0).strip(" -")
@@ -163,16 +483,13 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
         if is_valid_luhn(raw):
             spans.append(_RawSpan("credit_card", start, start + len(raw), raw, 0.97))
 
-    for match in _NIR_PATTERN.finditer(text):
-        raw = match.group(0)
-        if is_valid_nir(raw):
-            spans.append(_RawSpan("nir", match.start(), match.end(), raw, 0.99))
-
-    for match in _EMAIL_PATTERN.finditer(text):
-        spans.append(_RawSpan("email", match.start(), match.end(), match.group(0), 0.98))
-
-    for match in _PHONE_FR_PATTERN.finditer(text):
-        spans.append(_RawSpan("phone", match.start(), match.end(), match.group(0), 0.90))
+    spans.extend(_simple_spans(_NIR_PATTERN, "nir", 0.99, text, keep=lambda m: is_valid_nir(m[0])))
+    spans.extend(_simple_spans(_PASSPORT_PATTERN, "passport", 0.9, text, "number"))
+    spans.extend(_simple_spans(_EMAIL_PATTERN, "email", 0.98, text))
+    spans.extend(
+        _simple_spans(_OBF_EMAIL_PATTERN, "email", 0.9, text, keep=lambda m: _email_like(m[0]))
+    )
+    spans.extend(_simple_spans(_PHONE_FR_PATTERN, "phone", 0.90, text))
 
     for match in _PHONE_INTL_PATTERN.finditer(text):
         raw = match.group(0).rstrip(" .-")
@@ -180,28 +497,46 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
         if 8 <= len(digits) <= 15:
             spans.append(_RawSpan("phone", match.start(), match.start() + len(raw), raw, 0.85))
 
-    for match in _IPV4_PATTERN.finditer(text):
-        raw = match.group(0)
-        if _is_valid_ipv4(raw):
-            spans.append(_RawSpan("ipv4", match.start(), match.end(), raw, 0.92))
-
+    spans.extend(
+        _simple_spans(
+            _BIRTH_DATE_PATTERN, "birth_date", 0.9, text, "date", lambda m: _valid_date(m["date"])
+        )
+    )
+    spans.extend(_simple_spans(_ADDRESS_PATTERN, "address", 0.85, text))
+    spans.extend(
+        _simple_spans(
+            _POSTCODE_CITY_PATTERN,
+            "address",
+            0.75,
+            text,
+            "addr",
+            lambda m: _fold(m["addr"].split(" ")[1]) not in _CITY_STOPWORDS,
+        )
+    )
+    spans.extend(_person_spans(text))
+    spans.extend(
+        _simple_spans(_IPV4_PATTERN, "ipv4", 0.92, text, keep=lambda m: _is_valid_ipv4(m[0]))
+    )
     return _resolve_overlaps(spans)
 
 
 def _resolve_overlaps(spans: list[_RawSpan]) -> list[_RawSpan]:
-    """Keep non-overlapping spans, preferring higher-priority and longer matches."""
+    """Keep non-overlapping spans, preferring higher-priority and longer matches (O(k log k))."""
     ranked = sorted(
         spans,
         key=lambda s: (_ENTITY_PRIORITY[s.entity_type], -(s.end - s.start), s.start),
     )
-    selected: list[_RawSpan] = []
+    starts: list[int] = []
+    selected: list[_RawSpan] = []  # sorted by start, never overlapping
     for candidate in ranked:
-        if any(
-            not (candidate.end <= kept.start or candidate.start >= kept.end) for kept in selected
-        ):
+        index = bisect.bisect_left(starts, candidate.start)
+        if index > 0 and selected[index - 1].end > candidate.start:
             continue
-        selected.append(candidate)
-    return sorted(selected, key=lambda s: s.start)
+        if index < len(selected) and selected[index].start < candidate.end:
+            continue
+        starts.insert(index, candidate.start)
+        selected.insert(index, candidate)
+    return selected
 
 
 def detect_pii(text: str) -> list[PIIMatch]:
@@ -219,17 +554,49 @@ def detect_pii(text: str) -> list[PIIMatch]:
     ]
 
 
+def masked_preview(text: str, matches: list[PIIMatch]) -> str:
+    """Rebuild `text` with every match replaced by a ``[TYPE_N]`` placeholder (audit preview).
+
+    Uses the spans of a detection already made, so the text is not scanned a second time.
+    """
+    numbering: dict[tuple[str, str], str] = {}
+    counters: dict[str, int] = {}
+    out: list[str] = []
+    cursor = 0
+    for match in sorted(matches, key=lambda m: m.start):
+        value = canonical_value(match.entity_type, text[match.start : match.end])
+        key = (match.entity_type, value)
+        if key not in numbering:
+            counters[match.entity_type] = counters.get(match.entity_type, 0) + 1
+            numbering[key] = f"[{match.entity_type.upper()}_{counters[match.entity_type]}]"
+        out.append(text[cursor : match.start])
+        out.append(numbering[key])
+        cursor = match.end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+class ForeignPIIResult(BaseModel):
+    """PII found in a response that the request did not contain."""
+
+    text: str
+    entity_counts: dict[str, int]
+
+
 class PIIMasker:
     """Request-scoped reversible PII masker.
 
     Replaces sensitive spans with deterministic placeholders like ``[EMAIL_1]``
     and keeps the mapping strictly in memory so it can be unmasked on response.
+    It also remembers every value seen in the request (masked or not) so that PII in the response
+    which belongs to someone else can be told apart from the user's own.
     """
 
     def __init__(self) -> None:
         self._value_to_placeholder: dict[tuple[PIIEntityType, str], str] = {}
         self._placeholder_to_value: dict[str, str] = {}
         self._counters: dict[PIIEntityType, int] = {}
+        self._known: set[tuple[PIIEntityType, str]] = set()
         self._unmask_pattern: re.Pattern[str] | None = None
 
     def _placeholder_for(self, entity_type: PIIEntityType, raw_value: str) -> str:
@@ -262,6 +629,7 @@ class PIIMasker:
 
         for span in raw_spans:
             counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
+            self._known.add((span.entity_type, canonical_value(span.entity_type, span.value)))
             should_mask = mask_types is None or span.entity_type in mask_types
             placeholder: str | None = None
 
@@ -288,6 +656,29 @@ class PIIMasker:
             entity_counts=counts,
         )
 
+    def mask_foreign(self, text: str, types: set[PIIEntityType]) -> ForeignPIIResult:
+        """Replace PII of `types` that the request did not contain with ``[TYPE]``.
+
+        Run it on a response *before* unmasking: the user's own values are still placeholders
+        there, and a value the request carried unmasked (action `log`) is recognised and kept.
+        """
+        if not text or not types:
+            return ForeignPIIResult(text=text, entity_counts={})
+        out: list[str] = []
+        counts: dict[str, int] = {}
+        cursor = 0
+        for span in _collect_raw_spans(text):
+            if span.entity_type not in types:
+                continue
+            if (span.entity_type, canonical_value(span.entity_type, span.value)) in self._known:
+                continue
+            counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
+            out.append(text[cursor : span.start])
+            out.append(f"[{span.entity_type.upper()}]")
+            cursor = span.end
+        out.append(text[cursor:])
+        return ForeignPIIResult(text="".join(out), entity_counts=counts)
+
     def unmask(self, text: str) -> str:
         """Restore masked placeholders in a single cached regex pass (collision-free)."""
         if not text or not self._placeholder_to_value:
@@ -304,3 +695,61 @@ class PIIMasker:
     def vault_summary(self) -> dict[str, int]:
         """Return count of masked unique values per entity type (never raw values)."""
         return {k: v for k, v in self._counters.items()}
+
+
+# Streaming hold-back ----------------------------------------------------------------------------
+
+_HOLD_WINDOW = 256
+_HOLD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # A number still being written (phone, card, NIR, postcode, date) with its separators.
+    re.compile(r"(?<![\w])[+(]?\d[\d \t.()/-]{0,48}\Z"),
+    # An IBAN still being written.
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]){0,30}[ -]?\Z"),
+    # A word that introduces a value: civility, name, birth date, passport, secret, street.
+    re.compile(
+        r"(?:(?<![\w.])(?:M\.|Mr|Mrs|Ms|Mme|Mlle|Dr|Pr\.)"
+        r"|(?i:(?<![\w])(?:monsieur|madame|mademoiselle|docteur|ma[iî]tre|professeur"
+        r"|appelle|nom|pr[ée]nom|name|n[ée]e?|naissance|birth|born|dob|ddn"
+        r"|passeport|passport|passe|mdp|\w{0,40}(?:password|passwd|pwd|secret|token|key|"
+        r"credentials?)\w{0,40}"
+        rf"|\d{{1,4}}[ ]?(?:bis|ter)?,?[ ]{{1,3}}(?:{_STREET_TYPES}))(?![\w])))"
+        r"[^\n]{0,64}\Z"
+    ),
+    # An obfuscated e-mail address: local part followed by [at], (at) or « arobase ».
+    re.compile(rf"(?i)(?<!{_LOCAL}){_LOCAL}{{1,64}}+{_OBF_AT}[^\n]{{0,96}}\Z"),
+)
+_HELD_WORDS = 3
+
+
+def last_words_start(text: str, count: int = _HELD_WORDS) -> int:
+    """Offset of the last `count` whitespace-separated words of `text` (and the spaces after)."""
+    end = len(text.rstrip())
+    for _ in range(count):
+        if end <= 0:
+            return 0
+        space = max(text.rfind(" ", 0, end), text.rfind("\n", 0, end), text.rfind("\t", 0, end))
+        if space == -1:
+            return 0
+        end = len(text[:space].rstrip())
+        start = space + 1
+    return start if end > 0 else 0
+
+
+def pending_pii_start(text: str) -> int:
+    """Offset from which `text` may still be the beginning of a PII or secret value.
+
+    A streaming guard emits `text[:offset]` and keeps the rest until more text arrives: the last
+    three words (a value may still be growing), and any longer value announced by its context.
+    The patterns look at a bounded tail only; the caller bounds `text` itself.
+    """
+    start = last_words_start(text) if text else 0
+    key_block = text.rfind("-----BEGIN")
+    if key_block != -1 and "-----END" not in text[key_block:]:
+        start = min(start, key_block)
+    base = max(0, len(text) - _HOLD_WINDOW)
+    tail = text[base:]
+    for pattern in _HOLD_PATTERNS:
+        match = pattern.search(tail)
+        if match is not None and match.start() < len(tail):
+            start = min(start, base + match.start())
+    return start

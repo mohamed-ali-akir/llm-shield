@@ -24,6 +24,11 @@ pii:
     email: "mask"
     phone: "mask"
     ipv4: "log"
+    person: "mask"  # après civilité, « je m'appelle », « nom : », ou prénom courant + nom
+    address: "mask"  # numéro + type de voie + nom, code postal + ville
+    birth_date: "mask"  # date introduite comme date de naissance
+    passport: "mask"  # passeport français (2 chiffres, 2 lettres, 5 chiffres) annoncé comme tel
+    secret: "mask"  # valeur de password, token, api_key, aws_secret_access_key... en clé=valeur
 
 injection:
   enabled: true
@@ -38,10 +43,23 @@ output:
   max_output_chars: 32000
   block_secrets: true
   block_system_prompt_leak: true
-  block_markdown_exfiltration: true
-  system_prompt_ngram_size: 6
+  # Fuite du prompt système, comptée sur toute la réponse (streaming compris) : bloquée dès que la
+  # réponse contient system_prompt_leak_min_ngrams n-grammes distincts du prompt, ou la part
+  # system_prompt_overlap_threshold de ses n-grammes (prompts courts).
+  system_prompt_ngram_size: 5
+  system_prompt_leak_min_ngrams: 8
   system_prompt_overlap_threshold: 0.50
   system_prompt_markers:
     - "BEGIN SYSTEM PROMPT"
     - "END SYSTEM PROMPT"
     - "CONFIDENTIAL SYSTEM INSTRUCTIONS"
+  # Images, liens et ressources HTML vers un domaine hors liste : sanitize (retirés, le reste du
+  # texte est rendu) | block (réponse bloquée) | log (signalés seulement).
+  block_markdown_exfiltration: true
+  exfiltration_action: "sanitize"
+  allowed_domains: []  # vide = aucun lien externe ni image ; sous-domaines inclus
+  # PII de la réponse absentes de la requête (données d'un autre) : mask ([EMAIL], [IBAN]...) |
+  # block | log | allow. pii_entities absent = toutes les entités en mask ou block côté requête.
+  pii_action: "mask"
+  # Streaming : retenue maximale d'un élément inachevé (lien, balise, valeur sensible).
+  stream_max_holdback_chars: 1024
