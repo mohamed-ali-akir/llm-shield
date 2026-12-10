@@ -74,7 +74,7 @@ Construire un pare-feu open-source et un banc de Red-Teaming pour applications L
 - Dépend de : J3
 - Point sensible : streaming SSE (réinjection PII et contrôle de sortie sur flux fragmenté), concurrence SQLite, isolation des secrets.
 
-### [ ] J5 — Banc de Red-Teaming CLI & métriques reproductibles
+### [x] J5 — Banc de Red-Teaming CLI & métriques reproductibles
 - Livrable : module `llm_shield.redteam` (`make redteam`), calcul matrice de confusion, Précision, Rappel, F1, taux de faux positifs, ventilation par catégorie, latences p50/p95/p99, export rapport JSON et Markdown (`reports/redteam_report.md`), tests de non-régression, section J5 dans `APPRENDRE.md`.
 - Critères vérifiables : `make redteam` réussit avec F1 >= 0.85, faux positifs <= 15 %, latence p95 < 50 ms sur CPU ; rapport généré ; `make check` au vert.
 - Commande de vérification : `make redteam && make check`

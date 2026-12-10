@@ -96,3 +96,25 @@ Sur un pare-feu de sécurité, le journal d'audit est souvent la **première sou
    - *Piste de réponse* : un placeholder `[IBAN_1]` peut être coupé entre deux tokens/chunks réseau. Il faut un petit tampon qui ne retient le flux que lorsqu'un `[` ouvert sans `]` fermé apparaît en fin de chunk, tout en flushant le reste immédiatement.
 2. **Pourquoi activer `PRAGMA journal_mode=WAL` sur SQLite dans une API FastAPI ?**
    - *Piste de réponse* : le mode Write-Ahead Logging permet aux lecteurs (ex. le dashboard qui interroge `/api/v1/logs` et `/api/v1/stats`) de lire sans bloquer les écrivains (les requêtes proxy qui insèrent des événements), tout en protégeant les écritures concurrentes par un verrou.
+
+---
+
+## J5 — Banc de Red-Teaming CLI & métriques reproductibles
+
+### Choix techniques et alternatives écartées
+1. **Évaluation complète avec seuils bloquants en CI (`min_f1`, `max_fpr`, `max_p95_ms`)**
+   - *Choix* : traiter la sécurité IA comme des tests de non-régression quantitatifs (matrice de confusion, Précision, Rappel, F1, taux de faux positifs, latences p50/p95/p99, code retour 1 si un seuil échoue).
+   - *Alternative écartée* : tester manuellement 3 prompts dans le navigateur à chaque changement (non reproductible et aveugle aux régressions sur les faux positifs).
+2. **Warmup ONNX avant mesure des percentiles de latence**
+   - *Choix* : exécuter une inférence de chauffe avant la boucle de benchmark afin que `p95` et `p99` reflètent la latence réelle en régime permanent sur CPU (et non l'initialisation unique de la session ONNX).
+3. **Export double JSON + Markdown**
+   - *Choix* : `redteam_report.json` alimente l'API `/api/v1/redteam/latest` (et le Dashboard React), tandis que `redteam_report.md` peut être lu directement sur GitHub ou joint dans une PR.
+
+### Leçon clé
+Sur un système de sécurité, **Précision** et **Rappel** sont en tension permanente : un pare-feu qui bloque tout a un Rappel de 100 % mais un taux de faux positifs (FPR) catastrophique qui le rend inutilisable. Piloter à la fois `F1`, `FPR` et `p95` oblige à équilibrer sécurité, UX et performance.
+
+### Questions d'entretien / auto-test (J5)
+1. **Pourquoi mesurer la latence p95 et p99 plutôt que seulement la latence moyenne ?**
+   - *Piste de réponse* : la moyenne masque les pics de latence (garbage collector, entrées longues, décodage base64). En production sur un proxy synchrone devant un LLM, le p95/p99 indique ce que subissent les 5 % ou 1 % de requêtes les plus lentes.
+2. **Si un recruteur te demande comment réduire les faux positifs de `LLM-Shield` sans casser le rappel, quelle démarche suis-tu ?**
+   - *Piste de réponse* : inspecter les faux positifs par catégorie dans le rapport Red-Team, ajouter des *hard negatives* représentatifs dans le jeu d'entraînement, réentraîner et exporter le modèle ONNX, puis comparer la courbe Précision/Rappel en ajustant `block_threshold` dans `config/policy.yaml`.
