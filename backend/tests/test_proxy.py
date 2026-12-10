@@ -334,10 +334,15 @@ def test_ollama_chat_ndjson_streaming_unmasks_pii(tmp_path: Path) -> None:
 
 
 def test_cors_respects_configured_origins_and_root_has_favicon(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    source_index = Path(__file__).resolve().parents[2] / "frontend" / "index.html"
+    (dist_dir / "index.html").write_text(source_index.read_text(encoding="utf-8"), encoding="utf-8")
     cfg = Settings(
         provider="mock",
         db_path=tmp_path / "audit.db",
         cors_origins="https://app.example.fr",
+        frontend_dist_dir=dist_dir,
     )
     client = TestClient(create_app(settings=cfg))
 
