@@ -22,6 +22,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from llm_shield.config import Settings
+from llm_shield.metrics import ShieldMetrics
 
 logger = logging.getLogger("llm_shield.security")
 
@@ -321,11 +322,13 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         rate_limiter: RateLimiter | None = None,
         keyring: ProxyKeyRing | None = None,
         limits: RateLimitPolicy | None = None,
+        metrics: ShieldMetrics | None = None,
     ) -> None:
         super().__init__(app)
         self._rate_limiter = rate_limiter
         self._keyring = keyring or ProxyKeyRing({})
         self._limits = limits or RateLimitPolicy()
+        self._metrics = metrics
 
     @staticmethod
     def _apply_security_headers(response: Response, req_id: str) -> Response:
@@ -343,18 +346,19 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         )
         return response
 
-    def _bucket(self, request: Request, key_name: str | None) -> tuple[str, int | None]:
+    def _bucket(self, request: Request, key_name: str | None) -> tuple[str, int | None, str]:
+        """Return (bucket, requests per minute, client label for metrics)."""
         if key_name is not None:
-            return f"key:{key_name}", self._limits.limit_for(key_name)
+            return f"key:{key_name}", self._limits.limit_for(key_name), key_name
         if self._keyring.is_admin(request.headers.get("Authorization")):
-            return "admin", self._limits.limit_for(None)
+            return "admin", self._limits.limit_for(None), "admin"
         client_ip = request.client.host if request.client else "unknown"
-        return f"ip:{client_ip}", self._limits.limit_for(None)
+        return f"ip:{client_ip}", self._limits.limit_for(None), "anonymous"
 
     async def _rate_limited_response(
         self, request: Request, rate_limiter: RateLimiter, key_name: str | None
     ) -> Response | None:
-        bucket, limit = self._bucket(request, key_name)
+        bucket, limit, client = self._bucket(request, key_name)
         try:
             allowed = await rate_limiter.hit(bucket, limit)
         except RateLimitBackendError as exc:
@@ -367,6 +371,9 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                     }
                 )
             )
+            if self._metrics is not None:
+                outcome = "allowed" if self._limits.fail_open else "rejected"
+                self._metrics.rate_limit_backend_errors.labels(outcome).inc()
             if self._limits.fail_open:
                 return None
             return JSONResponse(
@@ -376,6 +383,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             )
         if allowed:
             return None
+        if self._metrics is not None:
+            self._metrics.rate_limited.labels(client).inc()
         return JSONResponse(
             status_code=429,
             content={"error": "Rate limit exceeded. Please retry later."},

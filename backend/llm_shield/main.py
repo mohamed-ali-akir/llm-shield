@@ -30,6 +30,7 @@ from llm_shield.firewall import (
     InspectionSummary,
     SafeStreamProcessor,
 )
+from llm_shield.metrics import HttpMetricsMiddleware, ShieldMetrics
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.providers import (
     ChatMessage,
@@ -214,6 +215,8 @@ def create_app(
     )
     rate_limiter = build_rate_limiter(cfg)
     keyring = ProxyKeyRing.from_settings(cfg)
+    metrics = ShieldMetrics()
+    audit_store.set_observer(metrics)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -241,7 +244,10 @@ def create_app(
         rate_limiter=rate_limiter,
         keyring=keyring,
         limits=RateLimitPolicy.from_settings(cfg),
+        metrics=metrics,
     )
+    application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
+    application.state.metrics = metrics
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_cors_origins(),
