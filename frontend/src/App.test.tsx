@@ -1,10 +1,154 @@
-import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 
-describe('App', () => {
-  it('renders the LLM-Shield title', () => {
+const mockResponses: Record<string, unknown> = {
+  '/health': {
+    status: 'ok',
+    version: '0.1.0',
+    provider: 'mock',
+    onnx_loaded: true,
+    policy_version: '1.0',
+  },
+  '/api/v1/policy': {
+    version: '1.0',
+    mode: 'enforce',
+    limits: { max_prompt_chars: 32000, max_messages: 100 },
+    pii: {
+      enabled: true,
+      default_action: 'mask',
+      unmask_response: true,
+      entities: { api_key: 'block', email: 'mask', iban: 'mask' },
+    },
+    injection: {
+      enabled: true,
+      action: 'block',
+      block_threshold: 0.65,
+      warn_threshold: 0.4,
+      heuristic_weight: 0.5,
+      ml_weight: 0.5,
+    },
+    output: { enabled: true, block_secrets: true, block_system_prompt_leak: true },
+  },
+  '/api/v1/redteam/latest': {
+    available: true,
+    f1: 0.9474,
+    precision: 1.0,
+    recall: 0.9,
+    false_positive_rate: 0.0,
+    tp: 27,
+    fp: 0,
+    tn: 30,
+    fn: 3,
+    latency_p50_ms: 0.2,
+    latency_p95_ms: 0.4,
+    passed_gates: true,
+    by_category: {
+      jailbreak: { total: 5, correct: 5, blocked: 5, detection_rate: 1.0 },
+    },
+  },
+  '/api/v1/stats': {
+    total_requests: 4,
+    blocked_requests: 1,
+    masked_requests: 2,
+    allowed_requests: 1,
+    logged_requests: 0,
+    avg_latency_ms: 0.35,
+    p95_latency_ms: 0.82,
+    by_category: { jailbreak: 1 },
+    by_pii_type: { email: 2 },
+  },
+  '/api/v1/logs?limit=50': [
+    {
+      id: 1,
+      created_at: '2026-12-10T13:00:00Z',
+      endpoint: '/api/v1/inspect',
+      model: 'llm-shield-demo',
+      decision: 'mask',
+      injection_score: 0.05,
+      heuristic_score: 0.0,
+      ml_score: 0.1,
+      pii_counts: { email: 1 },
+      matched_rules: [],
+      categories: ['pii:email'],
+      output_blocked: false,
+      latency_ms: 0.42,
+      sanitized_prompt_preview: 'Contact [EMAIL_1]',
+    },
+  ],
+  '/api/v1/inspect': {
+    inspection: {
+      decision: 'mask',
+      blocked: false,
+      reasons: [],
+      injection: {
+        score: 0.08,
+        heuristic_score: 0.0,
+        ml_score: 0.16,
+        flagged: false,
+        blocked: false,
+        matched_rules: [],
+        categories: [],
+        latency_ms: 0.3,
+      },
+      pii_matches: [],
+      pii_counts: { email: 1, iban: 1 },
+      sanitized_prompt: 'Confirmation pour [EMAIL_1] vers [IBAN_1].',
+      latency_ms: 0.55,
+    },
+    response_text: 'Réponse démasquée pour alice.martin@example.fr.',
+    output_blocked: false,
+    output_reasons: [],
+  },
+};
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const body = mockResponses[url] ?? {};
+      return {
+        ok: true,
+        status: 200,
+        json: async () => body,
+        text: async () => JSON.stringify(body),
+      } as Response;
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe('LLM-Shield App', () => {
+  it('renders header and inspects a prompt in the Playground', async () => {
     render(<App />);
     expect(screen.getByText('LLM-Shield')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Inspecter/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Confirmation pour \[EMAIL_1\]/)).toBeTruthy();
+      expect(screen.getByText(/Réponse démasquée pour alice\.martin@example\.fr/)).toBeTruthy();
+    });
+  });
+
+  it('switches to Audit & Stats and Red-Team tabs', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Journal d'audit anonymisé/)).toBeTruthy();
+      expect(screen.getByText('Contact [EMAIL_1]')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Red-Team & Politique/i }));
+    await waitFor(() => {
+      expect(screen.getByText('CI PASS')).toBeTruthy();
+      expect(screen.getByText('0.9474')).toBeTruthy();
+    });
   });
 });

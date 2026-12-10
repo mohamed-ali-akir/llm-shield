@@ -80,7 +80,7 @@ Construire un pare-feu open-source et un banc de Red-Teaming pour applications L
 - Commande de vérification : `make redteam && make check`
 - Dépend de : J4
 
-### [ ] J6 — Dashboard & Playground React, Docker, CI et clôture
+### [x] J6 — Dashboard & Playground React, Docker, CI et clôture
 - Livrable : interface React + TypeScript + Tailwind (Playground interactif avec scénarios, Dashboard d'audit avec stats/filtres, vue Politique & Red-Team), service statique intégré dans FastAPI, `Dockerfile` multi-stage, `docker-compose.yml`, `.github/workflows/ci.yml`, `README.md` complet, validation navigateur avec captures, section J6 dans `APPRENDRE.md`.
 - Critères vérifiables : `make check` et `make redteam` au vert, parcours complet vérifié dans le navigateur sur le serveur lancé, `README.md` complet, `.agent/progress.md` supprimé.
 - Commande de vérification : `make check && make redteam`

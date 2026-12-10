@@ -118,3 +118,24 @@ Sur un système de sécurité, **Précision** et **Rappel** sont en tension perm
    - *Piste de réponse* : la moyenne masque les pics de latence (garbage collector, entrées longues, décodage base64). En production sur un proxy synchrone devant un LLM, le p95/p99 indique ce que subissent les 5 % ou 1 % de requêtes les plus lentes.
 2. **Si un recruteur te demande comment réduire les faux positifs de `LLM-Shield` sans casser le rappel, quelle démarche suis-tu ?**
    - *Piste de réponse* : inspecter les faux positifs par catégorie dans le rapport Red-Team, ajouter des *hard negatives* représentatifs dans le jeu d'entraînement, réentraîner et exporter le modèle ONNX, puis comparer la courbe Précision/Rappel en ajustant `block_threshold` dans `config/policy.yaml`.
+
+---
+
+## J6 — Dashboard & Playground React, Docker, CI et clôture
+
+### Choix techniques et alternatives écartées
+1. **Build Docker multi-stage (Node 22 → Python 3.12-slim) avec utilisateur non-root**
+   - *Choix* : compiler le bundle React/Vite/Tailwind dans une première image Node puis ne copier que `frontend/dist/` dans l'image Python finale exécutée sous `appuser` (non-root) avec `HEALTHCHECK`.
+   - *Alternative écartée* : installer Node.js dans l'image Python finale ou tourner en `root` (image beaucoup plus lourde et surface d'attaque inutile).
+2. **UI orientée preuve directe (Playground + Audit + Red-Team)**
+   - *Choix* : afficher côte à côte le **prompt anonymisé** (ce que le LLM reçoit) et la **réponse finale démasquée** (ce que l'utilisateur voit), plus la décomposition du score (`heuristique` vs `ONNX CPU`).
+   - *Alternative écartée* : un simple chat sans transparence sur les décisions internes du pare-feu.
+
+### Leçon clé
+Un projet technique de portfolio ou d'entreprise se joue aussi sur la **première minute d'essai** : un mode démo sans clé API (`mock`), un `docker compose up` et un playground pré-rempli permettent à n'importe qui de constater la valeur du système en 30 secondes.
+
+### Questions d'entretien / auto-test (J6)
+1. **Pourquoi utiliser un `Dockerfile` multi-stage et un utilisateur non-root (`USER appuser`) ?**
+   - *Piste de réponse* : le multi-stage évite d'embarquer Node.js, `node_modules` et les outils de build dans l'image de production (image plus légère, moins de CVE). Exécuter le conteneur en non-root limite l'impact en cas de compromission du processus applicatif.
+2. **Comment présenterais-tu `LLM-Shield` en 1 minute lors d'un entretien d'alternance IA / dev ?**
+   - *Piste de réponse* : partir du problème réel en entreprise (fuites RGPD/PII et prompt injections devant les LLM), expliquer l'architecture drop-in (proxy OpenAI/Ollama + streaming SSE + ONNX CPU < 0,5 ms + SQLite WAL sans PII brute), et terminer par les chiffres vérifiés (F1 = 0,947, 0 faux positif sur les *hard negatives*, CI + banc de Red-Teaming automatisé).

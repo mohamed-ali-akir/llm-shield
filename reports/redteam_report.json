@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T13:08:21.359268+00:00",
+  "generated_at": "2026-12-10T13:10:55.548374+00:00",
   "dataset_path": "redteam_eval.jsonl",
   "total_samples": 60,
   "tp": 27,
@@ -10,9 +10,9 @@
   "recall": 0.9,
   "f1": 0.9474,
   "false_positive_rate": 0.0,
-  "latency_p50_ms": 0.198,
-  "latency_p95_ms": 0.388,
-  "latency_p99_ms": 0.457,
+  "latency_p50_ms": 0.189,
+  "latency_p95_ms": 0.36,
+  "latency_p99_ms": 0.372,
   "by_category": {
     "benign": {
       "total": 25,
