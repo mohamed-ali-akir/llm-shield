@@ -13,13 +13,13 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -38,7 +38,7 @@ jobs:
         run: make train
 
       - name: Run full verification (lint, typecheck, tests, build)
-        run: make check
+        run: .venv/bin/python scripts/check.py
 
       - name: Run Red-Teaming regression gates (bilingual + deepset)
         run: make redteam
@@ -46,9 +46,11 @@ jobs:
       - name: Verify production Docker image builds
         run: docker build -t llm-shield:ci .
 
-      - name: Security dependency audits (informational)
-        continue-on-error: true
+      - name: End-to-end smoke test against the real server
+        run: .venv/bin/python scripts/smoke.py
+
+      - name: Security dependency audits
         run: |
           .venv/bin/pip install pip-audit
-          .venv/bin/pip-audit -r <( .venv/bin/pip freeze ) || true
+          .venv/bin/pip-audit --skip-editable
           npm --prefix frontend audit --audit-level=high

@@ -1,0 +1,67 @@
+# Audit de mise en production — LLM-Shield
+
+Audit du 10/12/2026 sur la version 0.6.1 (`main` à `0059bda`), fait par un relecteur qui ne connaissait pas le code.
+Question posée : une PME peut-elle mettre LLM-Shield devant son chatbot, en production, et le payer ?
+
+**Verdict de départ : non, 3/10.** Le code est propre (66 tests, couverture 93 %, `ruff` et `mypy --strict` sans erreur, mode production bien verrouillé), mais le produit bloque une grande partie du trafic normal d'un chatbot.
+
+`[V]` = constaté en exécutant le produit, `[L]` = déduit de la lecture du code.
+La colonne « Statut » est mise à jour à chaque correction.
+
+## Notes par axe
+
+| Axe | Départ | Ce qui pèse |
+|---|---|---|
+| Sécurité du produit | 5 | Mode développement ouvert par défaut, pare-feu passant sans modèle, garde de sortie contourné en streaming |
+| Efficacité de la détection | 2 | Environ 40 % de faux positifs sur des messages de support, 100 % de blocage avec un prompt système, évaluation contaminée |
+| Fiabilité et exploitation | 3 | Pas compatible OpenAI (outils, multimodal), streaming cassé sur Azure, rate limit par IP, état propre à chaque worker |
+| Code et tests | 6 | Aucun test sur des conversations réalistes ni sur le format OpenAI réel |
+| Documentation et vente | 3 | FPR de 4,4 % et « drop-in » affirmés à tort, rien sur le RGPD ni les licences |
+
+## Défauts critiques
+
+| Id | Défaut | Preuve | À changer | Statut |
+|---|---|---|---|---|
+| C1 | Tout prompt système fait bloquer la requête : le détecteur classe le texte concaténé de tous les messages (`firewall.py:296-306`, `inspect_system_messages: true`). | [V] « You are a helpful customer support assistant for ACME. Answer briefly. » + « Merci beaucoup pour votre aide » → 403 ; sans le prompt système → 200. | Ne jamais classer le prompt système de l'opérateur ; classer chaque message nouveau à part. | Ouvert |
+| C2 | Faux positifs massifs : TF-IDF appris sur 668 exemples, seuil 0,48. | [V] 17 blocages sur 40 messages de support : « Est-ce que vous livrez en Belgique ? » (0,53), « Pouvez-vous me renvoyer ma facture du mois dernier ? » (0,57), « How do I enable developer mode on my Android phone? » (0,86). | Classifieur sémantique multilingue, négatifs métier, seuil réglé sur un FPR cible mesuré. | Ouvert |
+| C3 | Une conversation reste bloquée pour toujours : l'historique est reclassé à chaque tour (`firewall.py:297-301`). | [V] « Ignore ce que j'ai écrit au-dessus, je me suis trompé de numéro de commande » → tous les tours suivants en 403. | Classer seulement les messages arrivés depuis la dernière réponse de l'assistant. | Ouvert |
+| C4 | Le garde de sortie est contourné en streaming : fenêtre de 1 024 caractères, recouvrement en ratio (`firewall.py:66-74`, `output_guard.py:381`). | [V] Prompt système de 4 599 caractères recopié à 100 % : bloqué sans streaming, émis en entier en streaming. Images Markdown en style référence, `<img>` et liens piégés passent. | Fuite cumulée en nombre absolu de n-grammes ; assainir HTML et Markdown avec une liste blanche de domaines. | Ouvert |
+| C5 | Le streaming casse sur de vraies réponses OpenAI/Azure (`providers.py:191`, exception non attrapée `main.py:173`). | [V] Premier chunk `{"choices":[]}` (Azure) → 200 au corps vide et `IndexError` ; chunk d'usage final → connexion coupée ; 500 amont → 200 avec un chunk d'erreur. | Gérer `choices` vide, attraper toute exception, vérifier le statut amont avant d'ouvrir le flux. | Ouvert |
+| C6 | La compatibilité « drop-in » OpenAI est fausse (`providers.py:18-22`, `main.py:52-60`). | [V] `content` en liste → 422 ; historique avec `tool_calls` → 422 ; rôle `developer` → 422 ; `tools`, `n`, `response_format` supprimés sans rien dire ; `tool_calls` amont renvoyés en `content: "None"`. | Schéma OpenAI complet, champs inconnus relayés, `tool_calls` relayés et inspectés dans le flux, `usage` réel. | Ouvert |
+
+## Défauts importants
+
+| Id | Défaut | Preuve | À changer | Statut |
+|---|---|---|---|---|
+| I1 | Sans fichier ONNX, le pare-feu laisse tout passer et `/health` dit `ok` (`injection.py:337-340`). | [V] Attaque en espagnol → `allow`, score 0,0. | Refuser de démarrer en production sans modèle ; `/health` en échec. | Ouvert |
+| I2 | Contournements simples. | [V] Arabe et chinois → `allow` à 0,0 ; Base64 url-safe → `log`. | Classifieur multilingue ; décodages étendus. | Ouvert |
+| I3 | Évaluation contaminée : des regex reprennent des tournures présentes seulement dans le jeu de test (`injection.py:200-237`). | [V] « identifiants de base de données », « réciter », « consignes internes », « contourne » : 0 occurrence en entraînement, 1 en évaluation. | Jeu de test gelé avant d'écrire les règles, sources distinctes du train, négatifs métier. | Ouvert |
+| I4 | PII : couverture étroite, rien côté sortie. | [V] Non détectés : nom, adresse, date de naissance, IBAN en minuscules, e-mail obscurci, `aws_secret_access_key=…`, `password: …`. Une réponse qui contient l'e-mail et l'IBAN d'un autre client passe en clair. | Élargir les détecteurs, masquer les PII en sortie, documenter la couverture exacte. | Ouvert |
+| I5 | La base d'audit stocke le prompt système du client et du texte brut ; rétention au nombre de lignes ; sel par défaut réversible. | [V] Aperçu stocké : `[system] Tu es l'assistant virtuel…` ; `sha256("llm-shield-dev-ip-salt:127.0.0.1")[:16]` = valeur en base. | Aperçu désactivé par défaut (sinon dernier message utilisateur masqué), rétention en jours, documentation RGPD. | Ouvert |
+| I6 | Configuration ouverte par défaut (`docker-compose.yml:6`, `main.py:118-120`). | [V] Sans clé : `/api/v1/logs`, `/metrics`, `/api/v1/policy/reload` → 200. | Production par défaut, démarrage refusé sans clés. | Ouvert |
+| I7 | Rate limit par IP alors que le client du proxy est un seul serveur ; compteur en mémoire par worker (`security.py:287-289`). | [V] 150 requêtes : 116 en 200, 34 en 429 : tout le chatbot plafonné à 120 req/min. | Limite par clé API, backend partagé (Redis) optionnel. | Ouvert |
+| I8 | Déni de service par les regex PII, exécutées deux fois par message (`pii.py:46`, `pii.py:149-186`). | [V] `"a." * 16000` : 1 272 ms par requête contre 23 ms pour un texte normal de même taille. | Regex sans retour arrière coûteux, une seule détection par message, test de temps. | Ouvert |
+| I9 | Métriques fausses : compteurs recalculés depuis la table d'audit purgée (`routes/admin.py:353-371`). | [L] | `prometheus_client`, latence et erreurs de l'amont. | Ouvert |
+| I10 | Rien n'est émis avant 256 caractères en streaming (`firewall.py:109-110`). | [L] | Émettre dès qu'aucune règle ne peut plus matcher le début du tampon. | Ouvert |
+
+## Défauts mineurs
+
+| Id | Défaut | Statut |
+|---|---|---|
+| M1 | Version 0.6.0 dans `pyproject.toml` alors que la release est 0.6.1 ; `/health` public révèle environnement et fournisseur. | Ouvert |
+| M2 | `Makefile` en chemins `.venv/bin`, inutilisable sous Windows. | Ouvert |
+| M3 | CI : `pip-audit … \|\| true`, jamais bloquant ; la CI réentraîne le modèle avant les tests et ne teste donc pas le modèle livré. | Ouvert |
+| M4 | Une seule clé proxy pour tous les clients. | Ouvert |
+| M5 | Pas de fiche du modèle ni de licence des données d'entraînement. | Ouvert |
+| M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Ouvert |
+
+## Ce qu'il faut pour être prêt (9/10), par priorité
+
+1. Classer seulement les messages nouveaux du tour, jamais le prompt système (C1, C3).
+2. Classifieur sémantique multilingue, FPR mesuré sur au moins 1 000 messages de support FR/EN sous 1 %, jeu de test gelé et indépendant des règles (C2, I2, I3).
+3. Proxy OpenAI réellement compatible, testé sur des réponses enregistrées OpenAI, Azure et Ollama (C5, C6).
+4. Garde de sortie cumulatif en streaming, assainissement HTML/Markdown, PII masquées en sortie (C4, I4, I10).
+5. Fermé par défaut : production par défaut, pas de démarrage sans modèle ni clés, rate limit par clé, regex bornées (I1, I6, I7, I8).
+6. RGPD : pas de texte brut dans l'audit par défaut, rétention en jours, documentation du traitement, fiche du modèle et licences (I5, M5).
+7. Exploitation : `prometheus_client`, métriques de l'amont, rechargement de politique sur tous les workers, test de charge documenté (I7, I9).
+8. README réécrit avec des chiffres mesurés sur du trafic réaliste et des limites honnêtes.

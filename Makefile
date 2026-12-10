@@ -1,27 +1,20 @@
-.PHONY: check check-backend check-frontend format train redteam run
+.PHONY: check check-backend smoke format train redteam run
 
-PYTHON := .venv/bin/python
-RUFF := .venv/bin/ruff
-MYPY := .venv/bin/mypy
-PYTEST := .venv/bin/pytest
-UVICORN := .venv/bin/uvicorn
+# Windows venvs put the interpreter in Scripts/, POSIX ones in bin/.
+PYTHON := $(firstword $(wildcard .venv/bin/python .venv/Scripts/python.exe) python3)
 
-check: check-backend check-frontend
+check:
+	$(PYTHON) scripts/check.py
 
 check-backend:
-	$(RUFF) format --check backend scripts
-	$(RUFF) check backend scripts
-	$(MYPY) --config-file backend/pyproject.toml backend/llm_shield scripts
-	PYTHONPATH=backend $(PYTEST) backend/tests -q --cov=llm_shield --cov-fail-under=85
+	$(PYTHON) scripts/check.py --backend-only
 
-check-frontend:
-	npm --prefix frontend run typecheck
-	npm --prefix frontend run test
-	npm --prefix frontend run build
+smoke:
+	$(PYTHON) scripts/smoke.py
 
 format:
-	$(RUFF) format backend scripts
-	$(RUFF) check --fix backend scripts
+	$(PYTHON) -m ruff format backend scripts
+	$(PYTHON) -m ruff check --fix backend scripts
 
 train:
 	PYTHONPATH=backend $(PYTHON) scripts/train_classifier.py
@@ -30,4 +23,4 @@ redteam:
 	PYTHONPATH=backend $(PYTHON) -m llm_shield.redteam
 
 run:
-	PYTHONPATH=backend $(UVICORN) --factory llm_shield.main:create_app --host 0.0.0.0 --port 8000
+	PYTHONPATH=backend $(PYTHON) -m uvicorn --factory llm_shield.main:create_app --host 0.0.0.0 --port 8000
