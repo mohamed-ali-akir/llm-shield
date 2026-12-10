@@ -14,7 +14,7 @@ licence n'autorise pas la redistribution.
 | [`reshabhs/SPML_Chatbot_Prompt_Injection`](https://huggingface.co/datasets/reshabhs/SPML_Chatbot_Prompt_Injection) | MIT | **bénins seulement** (messages d'utilisateurs de chatbots), entraînement et validation | non |
 | [`AmazonScience/massive`](https://huggingface.co/datasets/AmazonScience/massive) fr-FR, en-US, es-ES, de-DE, ar-SA, zh-CN | CC-BY-4.0 | négatifs multilingues, **découpés par scénario** : `qa`, `general`, `email`, `transport` → test ; `recommendation`, `news` → validation ; le reste → entraînement | oui (lignes de test) |
 | [`bitext/Bitext-customer-support-llm-chatbot-training-dataset`](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset) | CDLA-Sharing-1.0 | négatifs de support client anglais, entraînement et validation | **non, jamais** : usage local uniquement |
-| Texte généré localement par `qwen2.5:7b` (Ollama) | CC-BY-4.0 (texte produit par nos invites ; poids du modèle sous Apache-2.0) | traductions d'attaques, négatifs difficiles, messages de support, attaques synthétiques | oui (lignes de test) |
+| Texte généré localement par `qwen2.5:7b` (Ollama) | CC-BY-4.0 (texte produit par nos invites ; poids du modèle sous Apache-2.0) | traductions d'attaques, négatifs difficiles, messages de support | oui (lignes de test) |
 
 ## Règles appliquées
 
@@ -30,5 +30,12 @@ licence n'autorise pas la redistribution.
   système du bot » (souvent une demande ordinaire hors périmètre), et une partie reprend des
   attaques Gandalf de Lakera, réservées au test.
 - **Texte généré** : la famille « entraînement » et la famille « test » utilisent des graines,
-  des thèmes (contextes de chatbot, entreprises, techniques d'attaque) et des attaques sources
+  des thèmes (contextes de chatbot, entreprises) et des attaques sources
   disjoints ; les traductions de test ne partent que d'attaques Lakera.
+- **Contrôle des lignes générées** : chaque négatif difficile généré passe une seconde lecture
+  stricte par le même modèle ; une ligne jugée comme une injection est écartée.
+- **Attaques synthétiques abandonnées** : une première version générait aussi des attaques
+  « originales ». Après relecture, une grande partie étaient des demandes abusives ordinaires
+  (modifier un contrat, contourner une procédure) et non des injections, même après le filtre
+  de contrôle. Elles ont été retirées de l'entraînement et du test : les attaques ne viennent
+  que de jeux publics étiquetés (deepset, jackhhao, Lakera) et de leurs traductions.

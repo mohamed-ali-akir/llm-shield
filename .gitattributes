@@ -1,0 +1,3 @@
+# The frozen test set is checked byte for byte against its SHA-256 manifest:
+# never convert its line endings.
+datasets/frozen_test.jsonl -text
