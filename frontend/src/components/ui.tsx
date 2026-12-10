@@ -13,9 +13,24 @@ export function decisionBadge(decision: Decision): string {
   }
 }
 
-export function ScoreBar({ label, value }: { label: string; value: number }) {
+export function ScoreBar({
+  label,
+  value,
+  blockThreshold = 0.55,
+  warnThreshold = 0.35,
+}: {
+  label: string;
+  value: number;
+  blockThreshold?: number;
+  warnThreshold?: number;
+}) {
   const pct = Math.round(value * 100);
-  const color = pct >= 65 ? 'bg-rose-500' : pct >= 40 ? 'bg-amber-400' : 'bg-emerald-400';
+  const color =
+    value >= blockThreshold
+      ? 'bg-rose-500'
+      : value >= warnThreshold
+        ? 'bg-amber-400'
+        : 'bg-emerald-400';
   return (
     <div className="space-y-1">
       <div className="flex justify-between text-xs text-slate-400">

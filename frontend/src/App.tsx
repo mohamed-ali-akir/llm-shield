@@ -157,6 +157,8 @@ export default function App() {
             streamedText={streamedText}
             result={result}
             error={error}
+            blockThreshold={policy?.injection.block_threshold ?? 0.55}
+            warnThreshold={policy?.injection.warn_threshold ?? 0.35}
             onInspect={() => void handleInspect()}
             onStreamTest={() => void handleStreamTest()}
           />

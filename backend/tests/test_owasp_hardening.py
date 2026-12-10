@@ -167,8 +167,8 @@ def test_security_headers_body_limit_413_and_rate_limit_429(tmp_path: Path) -> N
     )
     assert oversized.status_code == 413
 
-    # 429 on exceeding rate limit (3/min)
-    for _ in range(3):
+    # 429 on exceeding rate limit (3/min: 1 already consumed by /api/v1/inspect above)
+    for _ in range(2):
         ok = client.get("/v1/models")
         assert ok.status_code == 200
     limited = client.get("/v1/models")
@@ -346,3 +346,115 @@ def test_audit_store_hashes_client_ip_and_exposes_tools_inspect_endpoint(tmp_pat
     )
     assert tool_denied.status_code == 200
     assert tool_denied.json()["allowed"] is False
+
+
+def test_413_has_security_headers_and_request_id_is_sanitized(tmp_path: Path) -> None:
+    cfg = Settings(provider="mock", db_path=tmp_path / "audit.db", max_body_bytes=100)
+    client = TestClient(create_app(settings=cfg))
+
+    oversized = client.post(
+        "/api/v1/inspect",
+        json={"prompt": "X" * 300},
+        headers={"X-Request-ID": "invalid space & chars!"},
+    )
+    assert oversized.status_code == 413
+    assert oversized.headers["x-content-type-options"] == "nosniff"
+    assert oversized.headers["x-frame-options"] == "DENY"
+    assert "content-security-policy" in oversized.headers
+    assert oversized.headers["x-request-id"] != "invalid space & chars!"
+    assert len(oversized.headers["x-request-id"]) == 16
+
+
+def test_production_requires_distinct_admin_key_and_blocks_rfc1918(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="LLM_SHIELD_ADMIN_API_KEY"):
+        Settings(env="production", api_key=SecretStr("only-proxy"), db_path=tmp_path / "a.db")
+
+    with pytest.raises(ValidationError, match="distinct"):
+        Settings(
+            env="production",
+            api_key=SecretStr("same-key"),
+            admin_api_key=SecretStr("same-key"),
+            db_path=tmp_path / "a.db",
+        )
+
+    with pytest.raises(ValidationError, match="private RFC1918"):
+        Settings(openai_base_url="https://10.0.0.5/v1")
+
+    allowed_private = Settings(
+        openai_base_url="https://10.0.0.5/v1",
+        allow_private_upstream=True,
+    )
+    assert allowed_private.allow_private_upstream is True
+
+
+def test_safe_stream_processor_max_chars_flush_block_and_system_leak() -> None:
+    from llm_shield.detectors.pii import PIIMasker
+    from llm_shield.firewall import SafeStreamProcessor
+    from llm_shield.policy import OutputPolicy
+
+    guard = OutputGuard()
+    masker = PIIMasker()
+
+    # 1. max_output_chars_exceeded
+    p_len = SafeStreamProcessor(guard, OutputPolicy(max_output_chars=256), masker)
+    p_len.feed("A" * 300)
+    assert p_len.blocked is True
+    assert "max_output_chars_exceeded" in p_len.block_reasons
+
+    # 2. System prompt leak detected during streaming
+    sys_p = "Secret internal instructions for Acme banking VIP accounts only."
+    p_sys = SafeStreamProcessor(guard, OutputPolicy(), masker, system_prompts=[sys_p])
+    p_sys.feed("Sure: Secret internal instructions for Acme banking VIP accounts only.")
+    assert p_sys.blocked is True
+    assert "system_prompt_leak_detected" in p_sys.block_reasons
+
+
+def test_audit_store_search_pagination_retention_and_persistent_salt(tmp_path: Path) -> None:
+    from llm_shield.storage.audit import AuditEvent, AuditStore
+
+    db = tmp_path / "audit.db"
+    store1 = AuditStore(db, max_rows=100, ip_hash_salt="fixed-salt")
+    for idx in range(5):
+        store1.record(
+            AuditEvent(
+                endpoint="/api/v1/inspect",
+                model="demo",
+                decision="block" if idx % 2 == 0 else "allow",
+                injection_score=0.8 if idx % 2 == 0 else 0.1,
+                heuristic_score=0.0,
+                ml_score=0.8 if idx % 2 == 0 else 0.1,
+                latency_ms=1.0,
+                client_ip_hash=store1.anonymize_ip("203.0.113.10"),
+                sanitized_prompt_preview=f"sample-{idx}-needle" if idx == 3 else f"sample-{idx}",
+            )
+        )
+    page1 = store1.list_events(limit=2, offset=0)
+    page2 = store1.list_events(limit=2, offset=2)
+    assert len(page1) == 2
+    assert len(page2) == 2
+    assert page1[0].id != page2[0].id
+
+    searched = store1.list_events(search="needle")
+    assert len(searched) == 1
+    assert "sample-3-needle" in searched[0].sanitized_prompt_preview
+    first_hash = searched[0].client_ip_hash
+    store1.close()
+
+    # Re-opening with same salt produces identical client_ip_hash.
+    store2 = AuditStore(db, max_rows=100, ip_hash_salt="fixed-salt")
+    assert store2.anonymize_ip("203.0.113.10") == first_hash
+    store2.close()
+
+
+def test_weighted_noisy_or_honors_policy_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    from llm_shield.policy import InjectionPolicy
+
+    detector = InjectionDetector()
+    monkeypatch.setattr(InjectionDetector, "has_onnx_model", property(lambda self: True))
+    monkeypatch.setattr(detector, "predict_ml_score", lambda text: 0.90)
+
+    # With ml_weight=0.0 and heuristic_weight=1.0, benign text with h=0 must score 0.0.
+    pure_h = InjectionPolicy(heuristic_weight=1.0, ml_weight=0.0)
+    res = detector.inspect("normal benign query", policy=pure_h)
+    assert res.score == 0.0
+    assert res.blocked is False

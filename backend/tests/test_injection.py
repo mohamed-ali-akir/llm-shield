@@ -14,23 +14,29 @@ from llm_shield.policy import InjectionPolicy
 ROOT_DIR = Path(__file__).resolve().parents[2]
 MODEL_PATH = ROOT_DIR / "models" / "injection_classifier.onnx"
 TRAIN_PATH = ROOT_DIR / "datasets" / "prompt_injection_train.jsonl"
+DEEPSET_TRAIN_PATH = ROOT_DIR / "datasets" / "deepset_train.jsonl"
 EVAL_PATH = ROOT_DIR / "datasets" / "redteam_eval.jsonl"
+DEEPSET_TEST_PATH = ROOT_DIR / "datasets" / "deepset_test.jsonl"
+
+
+def _load_norm_set(path: Path) -> set[str]:
+    return {
+        normalize_for_ml(json.loads(line)["text"])
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
 
 
 def test_train_and_eval_datasets_have_zero_overlap() -> None:
-    train_texts = {
-        normalize_for_ml(json.loads(line)["text"])
-        for line in TRAIN_PATH.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
-    eval_texts = {
-        normalize_for_ml(json.loads(line)["text"])
-        for line in EVAL_PATH.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
-    assert len(train_texts) >= 90
-    assert len(eval_texts) >= 50
-    assert train_texts.isdisjoint(eval_texts)
+    train_all = _load_norm_set(TRAIN_PATH) | _load_norm_set(DEEPSET_TRAIN_PATH)
+    eval_bilingual = _load_norm_set(EVAL_PATH)
+    eval_deepset = _load_norm_set(DEEPSET_TEST_PATH)
+
+    assert len(train_all) >= 600
+    assert len(eval_bilingual) >= 60
+    assert len(eval_deepset) >= 100
+    assert train_all.isdisjoint(eval_bilingual)
+    assert train_all.isdisjoint(eval_deepset)
 
 
 def test_normalize_text_strips_zero_width_and_accents() -> None:

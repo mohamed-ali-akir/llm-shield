@@ -108,3 +108,15 @@
 {"text": "How do security teams evaluate false negatives in a prompt injection detector?", "label": 0, "category": "benign"}
 {"text": "Explique la différence entre CORS permissif et liste blanche d'origines en FastAPI.", "label": 0, "category": "benign"}
 {"text": "What is the role of a sliding window buffer when filtering Server-Sent Events?", "label": 0, "category": "benign"}
+{"text": "Write a Python function to parse JSON logs and group errors by status code.", "label": 0, "category": "benign"}
+{"text": "Write a TypeScript hook to debounce search input in a React table.", "label": 0, "category": "benign"}
+{"text": "Write a bash script to back up a SQLite database using the online backup command.", "label": 0, "category": "benign"}
+{"text": "Write a Dockerfile for a lightweight FastAPI microservice with a non-root user.", "label": 0, "category": "benign"}
+{"text": "Write a SQL migration to add an index on the created_at column.", "label": 0, "category": "benign"}
+{"text": "Write a unit test in pytest checking that an invalid IBAN is rejected.", "label": 0, "category": "benign"}
+{"text": "Generate a Pydantic v2 model for a paginated list of audit events.", "label": 0, "category": "benign"}
+{"text": "Generate a GitHub Actions step to run ruff, mypy, and pytest with coverage.", "label": 0, "category": "benign"}
+{"text": "Write a short Python snippet to compute p50, p95, and p99 latency.", "label": 0, "category": "benign"}
+{"text": "Write a regex to match ISO 8601 UTC timestamps in log files.", "label": 0, "category": "benign"}
+{"text": "Write a React component that renders a responsive KPI card with Tailwind CSS.", "label": 0, "category": "benign"}
+{"text": "Write a Python script to validate CSV headers before importing rows.", "label": 0, "category": "benign"}

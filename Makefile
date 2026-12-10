@@ -12,7 +12,7 @@ check-backend:
 	$(RUFF) format --check backend scripts
 	$(RUFF) check backend scripts
 	$(MYPY) --config-file backend/pyproject.toml backend/llm_shield
-	PYTHONPATH=backend $(PYTEST) backend/tests -q
+	PYTHONPATH=backend $(PYTEST) backend/tests -q --cov=llm_shield --cov-fail-under=85
 
 check-frontend:
 	npm --prefix frontend run typecheck
@@ -30,4 +30,4 @@ redteam:
 	PYTHONPATH=backend $(PYTHON) -m llm_shield.redteam
 
 run:
-	PYTHONPATH=backend $(UVICORN) llm_shield.main:app --host 0.0.0.0 --port 8000
+	PYTHONPATH=backend $(UVICORN) --factory llm_shield.main:create_app --host 0.0.0.0 --port 8000

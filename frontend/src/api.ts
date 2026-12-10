@@ -72,7 +72,7 @@ export interface AuditEvent {
   id: number;
   created_at: string;
   request_id?: string;
-  client_ip?: string;
+  client_ip_hash?: string;
   endpoint: string;
   model: string;
   decision: Decision;
@@ -141,6 +141,35 @@ export interface RedTeamCategoryMetrics {
   detection_rate: number;
 }
 
+export interface AblationRow {
+  strategy: string;
+  precision: number;
+  recall: number;
+  f1: number;
+  false_positive_rate: number;
+  roc_auc: number;
+  latency_p95_ms: number;
+}
+
+export interface SuiteBenchmark {
+  suite_name: string;
+  total_samples: number;
+  precision: number;
+  recall: number;
+  f1: number;
+  false_positive_rate: number;
+  roc_auc: number;
+}
+
+export interface ErrorExample {
+  kind: string;
+  category: string;
+  score: number;
+  heuristic_score: number;
+  ml_score: number;
+  text_preview: string;
+}
+
 export interface RedTeamLatest {
   available: boolean;
   generated_at?: string;
@@ -154,10 +183,14 @@ export interface RedTeamLatest {
   recall?: number;
   f1?: number;
   false_positive_rate?: number;
+  roc_auc?: number;
   latency_p50_ms?: number;
   latency_p95_ms?: number;
   latency_p99_ms?: number;
   by_category?: Record<string, RedTeamCategoryMetrics>;
+  ablation?: AblationRow[];
+  suites?: SuiteBenchmark[];
+  error_examples?: ErrorExample[];
   passed_gates?: boolean;
   gate_failures?: string[];
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -120,8 +121,11 @@ class MaxBodySizeMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
 class SecurityMiddleware(BaseHTTPMiddleware):
-    """Inject security headers, X-Request-ID, and enforce IP-based rate limiting (429)."""
+    """Inject security headers, sanitized X-Request-ID, and enforce IP rate limiting (429)."""
 
     def __init__(
         self,
@@ -136,7 +140,10 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next: RequestResponseEndpoint,
     ) -> Response:
-        req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16]
+        incoming_id = request.headers.get("X-Request-ID", "")
+        req_id = (
+            incoming_id if _SAFE_REQUEST_ID_RE.fullmatch(incoming_id) else uuid.uuid4().hex[:16]
+        )
         request.state.request_id = req_id
 
         path = request.url.path

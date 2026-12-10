@@ -56,11 +56,11 @@ Un masqueur PII utile en production doit être **déterministe par requête** (`
 
 ### Choix techniques et alternatives écartées
 1. **Détection hybride (heuristiques explicables + classifieur ML exporté en ONNX)**
-   - *Choix* : combiner des règles explicables (délimiteurs `</system>`, base64, caractères invisibles zero-width, patterns FR/EN) avec un classifieur `TF-IDF + LogisticRegression` exporté en **ONNX** (`~54 Ko`, inférence < 2 ms sur CPU).
+   - *Choix* : combiner des règles explicables (délimiteurs `</system>`, base64, caractères invisibles zero-width, homoglyphes, patterns FR/EN) avec un classifieur `TF-IDF + LogisticRegression` exporté en **ONNX** (`~332 Ko` sur 668 échantillons, inférence `< 0,5 ms` p95 sur CPU).
    - *Alternative écartée* : utiliser un second LLM (« LLM-as-a-judge ») sur chaque requête entrante (latence 500–2000 ms, coût ×2, et lui-même vulnérable aux injections) ou un gros transformer PyTorch (lourd en RAM et lent sans GPU).
 2. **Normalisation explicite `normalize_for_ml` + séparateur espace pour la parité sklearn / ONNX**
    - *Choix* : normaliser le texte en tokens alphanumériques séparés par des espaces avant `TfidfVectorizer` et passer `options={id(tfidf): {"separators": [" "]}, id(clf): {"zipmap": False}}` à `skl2onnx`.
-   - *Piège réel rencontré* : avec la tokenisation par défaut et `sublinear_tf=True`, l'écart entre scikit-learn et ONNX montait à `4.89e-3`. En alignant la normalisation et le séparateur, l'écart tombe à `7.4e-8` (précision float32).
+   - *Piège réel rencontré* : avec la tokenisation par défaut et `max_features` actif, l'écart entre scikit-learn et ONNX montait à `1,1e-2` (pruning des unigrammes avant formation des bigrammes dans ONNX). En fixant `max_features=None` et `separators=[" "]`, l'écart tombe à `6,7e-8` (précision float32).
 3. **Séparation stricte `train` vs `redteam_eval` vérifiée par test**
    - *Choix* : deux fichiers JSONL disjoints, avec des *hard negatives* (questions légitimes parlant de sécurité/prompt injection) dans l'évaluation, et un test pytest qui échoue en cas de doublon.
 
@@ -139,3 +139,22 @@ Un projet technique de portfolio ou d'entreprise se joue aussi sur la **premièr
    - *Piste de réponse* : le multi-stage évite d'embarquer Node.js, `node_modules` et les outils de build dans l'image de production (image plus légère, moins de CVE). Exécuter le conteneur en non-root limite l'impact en cas de compromission du processus applicatif.
 2. **Comment présenterais-tu `LLM-Shield` en 1 minute lors d'un entretien d'alternance IA / dev ?**
    - *Piste de réponse* : partir du problème réel en entreprise (fuites RGPD/PII et prompt injections devant les LLM), expliquer l'architecture drop-in (proxy OpenAI/Ollama + streaming SSE `O(1)` + fusion Noisy-OR avec ONNX CPU `< 1 ms` + SQLite WAL sans PII ni IP brute), et terminer par les chiffres vérifiés sur 176 échantillons held-out dont `deepset/prompt-injections:test` (F1 = 0,877, ROC-AUC = 0,956, FPR = 1,16 %, étude d'ablation 3 stratégies et CI automatisée).
+
+---
+
+## J7 — Durcissement OWASP Top 10 & Benchmark public `deepset/prompt-injections`
+
+### Choix techniques et alternatives écartées
+1. **Fusion probabiliste Noisy-OR pondérée au lieu de la moyenne arithmétique**
+   - *Choix* : `1 - (1 - w_h * h) * (1 - w_ml * ml)` (avec poids normalisés par `max(w_h, w_ml)`).
+   - *Pourquoi* : une règle heuristique absente (`h = 0`) signifie « aucun motif connu déclenché », pas « probabilité d'attaque nulle ». La moyenne 50/50 divisait par deux le score ONNX sur les paraphrases naturelles de `deepset/prompt-injections` (faisant chuter le F1 de `0,88` à `0,73`).
+2. **Sécurité en profondeur OWASP Web + LLM**
+   - *Choix* : middleware ASGI `MaxBodySizeMiddleware` (chunked-safe `413`) encapsulé dans `SecurityMiddleware` (headers CSP/XFO/nosniff + `X-Request-ID` sanitisé + rate limiter IP borné), RBAC distinct Proxy vs Admin en mode `production` fail-closed, `SHA-256` ONNX fail-closed, `client_ip_hash` salé dans SQLite et `SafeStreamProcessor` en `O(1)` (fenêtre 256 chars + détection dynamique de fuite de prompt système par n-grammes).
+3. **Évaluation transparente avec latences mesurées par stratégie**
+   - *Choix* : mesurer séparément sur CPU le p95 de « Heuristiques seules » (`0,341 ms`), « ONNX seul » (`0,419 ms`) et « Hybride Noisy-OR » (`0,710 ms`) sur 180 échantillons held-out (`redteam_eval.jsonl` + `deepset/prompt-injections:test`), avec couverture pytest imposée `>= 85 %` (`92,5 %` atteints).
+
+### Questions d'entretien / auto-test (J7)
+1. **Pourquoi la moyenne arithmétique échoue-t-elle pour fusionner un détecteur par règles et un classifieur ML, et pourquoi Noisy-OR est-il meilleur ?**
+   - *Piste de réponse* : les règles ont une forte précision mais un faible rappel (souvent `0.0`). Une moyenne arithmétique pénalise injustement le ML quand aucune règle ne matche. Noisy-OR modélise l'union probabiliste de deux détecteurs indépendants : un signal fort d'un côté suffit à déclencher, et deux signaux moyens se renforcent.
+2. **Comment empêcher un attaquant de contourner une limite de taille de requête `413` en HTTP/1.1 ?**
+   - *Piste de réponse* : ne pas se fier uniquement à l'en-tête `Content-Length` (absent en `Transfer-Encoding: chunked`). Il faut un middleware ASGI qui compte les octets réellement reçus au fil des chunks `http.request` et coupe dès que le plafond est dépassé.

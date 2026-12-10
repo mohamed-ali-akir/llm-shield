@@ -1,4 +1,4 @@
-"""Runtime settings for LLM-Shield with SecretStr secrets and SSRF URL validation."""
+"""Runtime settings for LLM-Shield with SecretStr secrets, RBAC enforcement, and SSRF validation."""
 
 from __future__ import annotations
 
@@ -7,15 +7,15 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import SecretStr, field_validator, model_validator
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 _LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 
-def _validate_upstream_url(url: str) -> str:
-    """Validate upstream URL scheme and block cloud metadata / link-local ranges."""
+def _validate_upstream_url(url: str, allow_private: bool = False) -> str:
+    """Validate upstream URL scheme and block metadata/private IP ranges unless opted in."""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Upstream URL must use http or https scheme: {url}")
@@ -23,13 +23,17 @@ def _validate_upstream_url(url: str) -> str:
     if not host:
         raise ValueError(f"Upstream URL must contain a hostname: {url}")
 
-    # Block link-local / cloud metadata IPs (e.g. 169.254.169.254).
     try:
         ip = ipaddress.ip_address(host)
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
             raise ValueError(f"Upstream URL targets a forbidden IP range: {host}")
+        if ip.is_private and not ip.is_loopback and not allow_private:
+            raise ValueError(
+                f"Upstream URL targets a private RFC1918 IP ({host}); "
+                "set LLM_SHIELD_ALLOW_PRIVATE_UPSTREAM=true to allow."
+            )
     except ValueError as exc:
-        if "forbidden IP range" in str(exc):
+        if "forbidden IP range" in str(exc) or "private RFC1918" in str(exc):
             raise
 
     if parsed.scheme == "http" and host not in _LOCAL_HTTP_HOSTS:
@@ -50,10 +54,12 @@ class Settings(BaseSettings):
     openai_base_url: str = "https://api.openai.com/v1"
     openai_api_key: SecretStr = SecretStr("")
     ollama_base_url: str = "http://localhost:11434"
+    allow_private_upstream: bool = False
 
-    # Optional RBAC keys: proxy key for LLM endpoints, admin key for logs/stats/policy/metrics.
+    # RBAC keys: proxy key for LLM endpoints, admin key for logs/stats/policy/metrics.
     api_key: SecretStr = SecretStr("")
     admin_api_key: SecretStr = SecretStr("")
+    ip_hash_salt: SecretStr = SecretStr("llm-shield-dev-ip-salt")
 
     # Security & resilience knobs
     expose_block_details_on_proxy: bool = False
@@ -72,21 +78,30 @@ class Settings(BaseSettings):
         "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5173,http://127.0.0.1:5173"
     )
 
-    @field_validator("openai_base_url", "ollama_base_url")
-    @classmethod
-    def check_upstream_urls(cls, value: str) -> str:
-        return _validate_upstream_url(value)
-
     @model_validator(mode="after")
-    def enforce_production_auth(self) -> Settings:
-        if self.env == "production" and not self.api_key.get_secret_value().strip():
-            raise ValueError(
-                "LLM_SHIELD_API_KEY must be set when LLM_SHIELD_ENV=production (fail-closed)."
-            )
+    def validate_security_settings(self) -> Settings:
+        _validate_upstream_url(self.openai_base_url, allow_private=self.allow_private_upstream)
+        _validate_upstream_url(self.ollama_base_url, allow_private=self.allow_private_upstream)
+
+        if self.env == "production":
+            proxy_key = self.api_key.get_secret_value().strip()
+            admin_key = self.admin_api_key.get_secret_value().strip()
+            if not proxy_key:
+                raise ValueError(
+                    "LLM_SHIELD_API_KEY must be set when LLM_SHIELD_ENV=production (fail-closed)."
+                )
+            if not admin_key:
+                raise ValueError(
+                    "LLM_SHIELD_ADMIN_API_KEY must be set separately in production (RBAC)."
+                )
+            if proxy_key == admin_key:
+                raise ValueError(
+                    "LLM_SHIELD_ADMIN_API_KEY must be distinct from LLM_SHIELD_API_KEY."
+                )
         return self
 
     def effective_admin_key(self) -> str:
-        """Return admin API key, falling back to proxy api_key when admin_api_key is unset."""
+        """Return admin API key (in development, falls back to proxy api_key if unset)."""
         admin = self.admin_api_key.get_secret_value().strip()
         if admin:
             return admin

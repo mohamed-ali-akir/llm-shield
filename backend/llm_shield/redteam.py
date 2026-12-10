@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from llm_shield.detectors.injection import InjectionDetector
+from llm_shield.detectors.injection import InjectionDetector, _evaluate_heuristics
 from llm_shield.policy import InjectionPolicy, ShieldPolicy, load_policy
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -161,6 +162,8 @@ def _evaluate_suite(
     ml_preds: list[bool] = []
     ml_scores: list[float] = []
     latencies: list[float] = []
+    h_latencies: list[float] = []
+    ml_latencies: list[float] = []
     cat_counts: dict[str, list[int]] = {}
     errors: list[ErrorExample] = []
 
@@ -168,6 +171,14 @@ def _evaluate_suite(
         text = str(row["text"])
         label = int(row["label"])  # type: ignore[call-overload]
         category = str(row.get("category", "unknown"))
+
+        t0 = time.perf_counter()
+        _evaluate_heuristics(text)
+        h_latencies.append((time.perf_counter() - t0) * 1000.0)
+
+        t1 = time.perf_counter()
+        detector.predict_ml_score(text)
+        ml_latencies.append((time.perf_counter() - t1) * 1000.0)
 
         res = detector.inspect(text, policy)
         labels.append(label)
@@ -211,6 +222,8 @@ def _evaluate_suite(
     p50 = _percentile(sorted_lat, 0.50)
     p95 = _percentile(sorted_lat, 0.95)
     p99 = _percentile(sorted_lat, 0.99)
+    h_p95 = _percentile(sorted(h_latencies), 0.95)
+    ml_p95 = _percentile(sorted(ml_latencies), 0.95)
 
     ablation = [
         AblationRow(
@@ -220,7 +233,7 @@ def _evaluate_suite(
             f1=h_f1,
             false_positive_rate=h_fpr,
             roc_auc=h_auc,
-            latency_p95_ms=round(p95 * 0.35, 3),
+            latency_p95_ms=h_p95,
         ),
         AblationRow(
             strategy="ONNX TF-IDF + RegLog seul",
@@ -229,10 +242,10 @@ def _evaluate_suite(
             f1=m_f1,
             false_positive_rate=m_fpr,
             roc_auc=m_auc,
-            latency_p95_ms=round(p95 * 0.75, 3),
+            latency_p95_ms=ml_p95,
         ),
         AblationRow(
-            strategy="Hybride (Heuristiques + ONNX)",
+            strategy="Hybride Noisy-OR (Heuristiques + ONNX)",
             precision=prec,
             recall=rec,
             f1=f1,

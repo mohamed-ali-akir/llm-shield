@@ -1,4 +1,4 @@
-"""Train the prompt-injection classifier on bilingual + public deepset data and export to ONNX."""
+"""Train the prompt-injection classifier, calibrate threshold on CV, and export to ONNX."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from skl2onnx import convert_sklearn
 from skl2onnx.common.data_types import StringTensorType
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_val_score
 from sklearn.pipeline import Pipeline
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -73,7 +73,7 @@ def train_and_export(
     model_path: Path = DEFAULT_MODEL_PATH,
     meta_path: Path = DEFAULT_META_PATH,
 ) -> dict[str, object]:
-    """Train TF-IDF + LogisticRegression, export to ONNX, and verify numerical parity."""
+    """Train TF-IDF + LogisticRegression, calibrate on CV, export to ONNX, and verify parity."""
     texts, labels, dataset_sha256 = load_jsonl_many(train_paths)
     if len(texts) < 10:
         raise ValueError(f"Training dataset too small: {len(texts)} samples")
@@ -97,6 +97,22 @@ def train_and_export(
     cv_f1 = cross_val_score(pipeline, texts, labels, cv=cv, scoring="f1")
     cv_roc = cross_val_score(pipeline, texts, labels, cv=cv, scoring="roc_auc")
 
+    oof_probs = cross_val_predict(
+        pipeline, texts, labels, cv=cv, method="predict_proba"
+    )[:, 1]
+    best_thr, best_f1 = 0.55, 0.0
+    y_arr = np.asarray(labels, dtype=int)
+    for thr in np.linspace(0.35, 0.75, 41):
+        preds = (oof_probs >= thr).astype(int)
+        tp = int(np.sum((preds == 1) & (y_arr == 1)))
+        fp = int(np.sum((preds == 1) & (y_arr == 0)))
+        fn = int(np.sum((preds == 0) & (y_arr == 1)))
+        denom = 2 * tp + fp + fn
+        f1_val = (2 * tp / denom) if denom > 0 else 0.0
+        if f1_val > best_f1:
+            best_f1 = f1_val
+            best_thr = float(round(thr, 3))
+
     pipeline.fit(texts, labels)
 
     initial_types = [("input", StringTensorType([None, 1]))]
@@ -114,12 +130,16 @@ def train_and_export(
     model_path.parent.mkdir(parents=True, exist_ok=True)
     model_path.write_bytes(model_bytes)
 
-    # Verify numerical parity between scikit-learn and ONNX Runtime on CPU.
+    # Verify numerical parity between scikit-learn and ONNX Runtime on train + unseen samples.
     session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
-    sample_texts = texts[:30]
-    sk_probs = pipeline.predict_proba(sample_texts)
-    ort_inputs = np.array([[t] for t in sample_texts], dtype=object)
+    parity_samples = list(texts[:30])
+    eval_path = ROOT_DIR / "datasets" / "redteam_eval.jsonl"
+    if eval_path.exists():
+        eval_texts, _, _ = load_jsonl_many((eval_path,))
+        parity_samples.extend(eval_texts[:30])
+    sk_probs = pipeline.predict_proba(parity_samples)
+    ort_inputs = np.array([[t] for t in parity_samples], dtype=object)
     ort_probs = np.asarray(
         session.run(None, {input_name: ort_inputs})[1], dtype=np.float64
     )
@@ -136,6 +156,8 @@ def train_and_export(
         "cv_5fold_f1_mean": round(float(np.mean(cv_f1)), 4),
         "cv_5fold_f1_std": round(float(np.std(cv_f1)), 4),
         "cv_5fold_roc_auc_mean": round(float(np.mean(cv_roc)), 4),
+        "cv_optimal_threshold": best_thr,
+        "cv_optimal_f1": round(best_f1, 4),
         "sklearn_onnx_max_diff": max_diff,
         "model_size_bytes": len(model_bytes),
         "model_sha256": _sha256_bytes(model_bytes),

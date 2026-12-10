@@ -74,7 +74,7 @@ export function AuditTab({
                 className="pl-8 pr-2.5 py-1 rounded-md bg-slate-950 border border-slate-700 text-xs text-slate-200 w-40"
               />
             </div>
-            {(['all', 'block', 'mask', 'allow'] as const).map((f) => (
+            {(['all', 'block', 'mask', 'log', 'allow'] as const).map((f) => (
               <button
                 key={f}
                 type="button"
@@ -127,13 +127,20 @@ export function AuditTab({
                 {logs.map((ev) => (
                   <tr key={ev.id} className="hover:bg-slate-800/30">
                     <td className="py-2.5 pr-3">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[11px] font-semibold uppercase border ${decisionBadge(
-                          ev.decision,
-                        )}`}
-                      >
-                        {ev.decision}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold uppercase border ${decisionBadge(
+                            ev.decision,
+                          )}`}
+                        >
+                          {ev.decision}
+                        </span>
+                        {ev.output_blocked && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                            OUT-BLOCK
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 pr-3 font-mono text-slate-300">{ev.endpoint}</td>
                     <td className="py-2.5 pr-3 font-mono text-slate-200">

@@ -286,13 +286,13 @@ class PIIMasker:
         )
 
     def unmask(self, text: str) -> str:
-        """Restore masked placeholders in a model response."""
+        """Restore masked placeholders in a single regex pass (collision-free)."""
         if not text or not self._placeholder_to_value:
             return text
-        restored = text
-        for placeholder, raw_value in self._placeholder_to_value.items():
-            restored = restored.replace(placeholder, raw_value)
-        return restored
+        pattern = re.compile(
+            "|".join(re.escape(ph) for ph in self._placeholder_to_value),
+        )
+        return pattern.sub(lambda match: self._placeholder_to_value[match.group(0)], text)
 
     def vault_summary(self) -> dict[str, int]:
         """Return count of masked unique values per entity type (never raw values)."""

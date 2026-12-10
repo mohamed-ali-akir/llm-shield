@@ -366,9 +366,15 @@ class InjectionDetector:
         h_score, matched_rules, categories = _evaluate_heuristics(text)
         ml_score = self.predict_ml_score(text)
 
-        # Noisy-OR probabilistic fusion: sparse high-precision heuristics boost
-        # risk when triggered without diluting ONNX probabilities when absent.
-        score = 1.0 - (1.0 - h_score) * (1.0 - ml_score) if self.has_onnx_model else h_score
+        # Weighted Noisy-OR probabilistic fusion: sparse high-precision heuristics
+        # boost risk without diluting ONNX probabilities when heuristics are 0.
+        if self.has_onnx_model:
+            scale = max(active_policy.heuristic_weight, active_policy.ml_weight)
+            h_eff = (active_policy.heuristic_weight / scale) * h_score
+            ml_eff = (active_policy.ml_weight / scale) * ml_score
+            score = 1.0 - (1.0 - h_eff) * (1.0 - ml_eff)
+        else:
+            score = h_score
 
         score = round(min(1.0, max(0.0, score)), 4)
         flagged = score >= active_policy.warn_threshold

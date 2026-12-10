@@ -50,6 +50,8 @@ interface PlaygroundTabProps {
   streamedText: string | null;
   result: InspectResponse | null;
   error: string | null;
+  blockThreshold?: number;
+  warnThreshold?: number;
   onInspect: () => void;
   onStreamTest: () => void;
 }
@@ -64,6 +66,8 @@ export function PlaygroundTab({
   streamedText,
   result,
   error,
+  blockThreshold = 0.55,
+  warnThreshold = 0.35,
   onInspect,
   onStreamTest,
 }: PlaygroundTabProps) {
@@ -192,15 +196,21 @@ export function PlaygroundTab({
               <ScoreBar
                 label="Score hybride d'injection"
                 value={result.inspection.injection.score}
+                blockThreshold={blockThreshold}
+                warnThreshold={warnThreshold}
               />
               <div className="grid grid-cols-2 gap-3">
                 <ScoreBar
                   label="Heuristiques"
                   value={result.inspection.injection.heuristic_score}
+                  blockThreshold={blockThreshold}
+                  warnThreshold={warnThreshold}
                 />
                 <ScoreBar
                   label="Classifieur ONNX CPU"
                   value={result.inspection.injection.ml_score}
+                  blockThreshold={blockThreshold}
+                  warnThreshold={warnThreshold}
                 />
               </div>
             </div>

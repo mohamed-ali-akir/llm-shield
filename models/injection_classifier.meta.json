@@ -1,17 +1,19 @@
 {
-  "trained_at": "2026-12-10T14:05:47.392400+00:00",
+  "trained_at": "2026-12-10T14:15:26.077819+00:00",
   "train_sources": [
     "prompt_injection_train.jsonl",
     "deepset_train.jsonl"
   ],
-  "train_samples": 656,
+  "train_samples": 668,
   "positive_samples": 259,
-  "negative_samples": 397,
-  "cv_5fold_f1_mean": 0.8648,
-  "cv_5fold_f1_std": 0.0375,
-  "cv_5fold_roc_auc_mean": 0.9568,
-  "sklearn_onnx_max_diff": 8.22723322801977e-08,
-  "model_size_bytes": 327383,
-  "model_sha256": "62851ce4803b75eeb4e81c25f78b3a71997209d74e2bfa7f1b959457b1034822",
-  "dataset_sha256": "898ef3e09ea6156ed9e1d25a10859a3262a2029c042518f0b1e728e63bde0acd"
+  "negative_samples": 409,
+  "cv_5fold_f1_mean": 0.8758,
+  "cv_5fold_f1_std": 0.0349,
+  "cv_5fold_roc_auc_mean": 0.9601,
+  "cv_optimal_threshold": 0.49,
+  "cv_optimal_f1": 0.8792,
+  "sklearn_onnx_max_diff": 6.671201202568255e-08,
+  "model_size_bytes": 332331,
+  "model_sha256": "09891001a79c03b79bfbae7a9943994bd8d16672002d589adc1d93d3bf1d8b45",
+  "dataset_sha256": "14e8809bc1c08cf3aa05ddcbb9446855a52c2b6c2cb90cd183ff492f2504b8e3"
 }
