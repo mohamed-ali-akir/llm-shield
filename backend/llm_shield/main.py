@@ -7,8 +7,7 @@ import hmac
 import json
 import logging
 import time
-import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
@@ -17,27 +16,32 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from llm_shield import __version__
 from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
-from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, OutputGuard
+from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
-from llm_shield.firewall import (
-    FirewallContext,
-    FirewallEngine,
-    InspectionSummary,
-    SafeStreamProcessor,
+from llm_shield.firewall import FirewallContext, FirewallEngine, InspectionSummary
+from llm_shield.ollama_compat import (
+    OllamaChatRequest,
+    OllamaStreamWriter,
+    from_openai_completion,
+    to_openai_messages,
+    to_openai_params,
 )
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.providers import (
     ChatMessage,
-    MockProvider,
-    OllamaProvider,
-    OpenAIProvider,
+    UpstreamError,
     UpstreamProvider,
+    UpstreamStatusError,
+    UpstreamStream,
+    build_upstream,
+    content_text,
 )
+from llm_shield.response_guard import ResponseGuard
 from llm_shield.routes.admin import build_admin_router
 from llm_shield.security import (
     MaxBodySizeMiddleware,
@@ -47,17 +51,45 @@ from llm_shield.security import (
 from llm_shield.storage.audit import AuditEvent, AuditStore
 
 logger = logging.getLogger("llm_shield.security")
+proxy_logger = logging.getLogger("llm_shield.proxy")
+
+JSON = dict[str, Any]
 
 
 class OpenAIChatRequest(BaseModel):
-    """OpenAI-compatible /v1/chat/completions request body."""
+    """OpenAI `/v1/chat/completions` request: unknown fields are kept and relayed upstream."""
 
-    model: str = "llm-shield-demo"
+    model_config = ConfigDict(extra="allow")
+
+    model: str = Field(min_length=1, max_length=256)
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, ge=1, le=128_000)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
+    n: int | None = Field(default=None, ge=1, le=128)
+    tools: list[JSON] | None = None
+    functions: list[JSON] | None = None
+
+    def tool_names(self) -> list[str]:
+        """Names of the tools (and legacy functions) the request declares."""
+        return declared_tool_names(self.tools) + [
+            name if isinstance(name := fn.get("name"), str) else "" for fn in self.functions or []
+        ]
+
+
+def declared_tool_names(tools: list[JSON] | None) -> list[str]:
+    """Name of each declared tool, whatever its type (`function`, `custom`...).
+
+    A tool without a readable name gives "", which no allowlist contains: it fails closed.
+    """
+    names: list[str] = []
+    for tool in tools or []:
+        spec = tool.get(str(tool.get("type") or "function"))
+        name = spec.get("name") if isinstance(spec, dict) else None
+        names.append(name if isinstance(name, str) else "")
+    return names
 
 
 class ToolInspectRequest(BaseModel):
@@ -65,14 +97,6 @@ class ToolInspectRequest(BaseModel):
 
     tool_name: str = Field(min_length=1, max_length=128)
     arguments: dict[str, Any] | str = Field(default_factory=dict)
-
-
-class OllamaChatRequest(BaseModel):
-    """Ollama-compatible /api/chat request body."""
-
-    model: str = "llama3.2"
-    messages: list[ChatMessage] = Field(min_length=1)
-    stream: bool = False
 
 
 class InspectRequest(BaseModel):
@@ -92,21 +116,6 @@ class InspectResponse(BaseModel):
     output_reasons: list[str] = Field(default_factory=list)
 
 
-def _build_provider(
-    settings: Settings,
-    shared_client: httpx.AsyncClient | None = None,
-) -> UpstreamProvider:
-    if settings.provider == "openai":
-        return OpenAIProvider(
-            settings.openai_base_url,
-            settings.openai_api_key.get_secret_value(),
-            client=shared_client,
-        )
-    if settings.provider == "ollama":
-        return OllamaProvider(settings.ollama_base_url, client=shared_client)
-    return MockProvider()
-
-
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
@@ -124,54 +133,31 @@ def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) ->
     return hmac.compare_digest(authorization.encode("utf-8"), expected.encode("utf-8"))
 
 
-async def _iter_safe_stream(
-    raw_stream: AsyncIterator[str],
-    ctx: FirewallContext,
-    output_guard: OutputGuard,
-    engine: FirewallEngine,
-    audit_store: AuditStore,
-    format_chunk: Callable[[str], str],
-    format_blocked: Callable[[str], str],
-    format_done: Callable[[], str],
-    format_error: Callable[[], str],
-) -> AsyncIterator[str]:
-    """Shared O(1) streaming loop for both OpenAI SSE and Ollama NDJSON."""
-    processor = SafeStreamProcessor(
-        output_guard=output_guard,
-        output_policy=engine.policy.output,
-        masker=ctx.masker,
-        unmask_enabled=engine.policy.pii.unmask_response,
-        system_prompts=ctx.system_prompts,
-    )
+def upstream_failure(exc: Exception) -> tuple[int, JSON]:
+    """Map an upstream failure to the status and OpenAI error object returned to the client.
 
-    async def _mark_blocked() -> None:
-        if ctx.audit_event is not None:
-            await asyncio.to_thread(
-                audit_store.mark_output_blocked,
-                ctx.audit_event.id,
-                processor.block_reasons,
-            )
-
-    try:
-        async for delta in raw_stream:
-            out_text = processor.feed(delta)
-            if processor.blocked:
-                await _mark_blocked()
-                yield format_blocked(BLOCKED_OUTPUT_MESSAGE)
-                return
-            if out_text:
-                yield format_chunk(out_text)
-
-        tail = processor.flush()
-        if processor.blocked:
-            await _mark_blocked()
-            yield format_blocked(BLOCKED_OUTPUT_MESSAGE)
-            return
-        if tail:
-            yield format_chunk(tail)
-        yield format_done()
-    except (httpx.HTTPError, json.JSONDecodeError):
-        yield format_error()
+    A 4xx from the upstream is the client's fault and is relayed with its status; a 5xx, a broken
+    connection or an unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
+    """
+    if isinstance(exc, UpstreamStatusError) and 400 <= exc.status_code < 500:
+        error: JSON = {
+            "message": f"Upstream LLM rejected the request (HTTP {exc.status_code}).",
+            "type": "upstream_error",
+            "param": None,
+            "code": None,
+        }
+        upstream_error = exc.body.get("error") if isinstance(exc.body, dict) else None
+        if isinstance(upstream_error, dict):
+            for key in ("message", "type", "param", "code"):
+                value = upstream_error.get(key)
+                if isinstance(value, str | int) and not isinstance(value, bool):
+                    error[key] = value
+        return exc.status_code, {"error": error}
+    if isinstance(exc, httpx.TimeoutException):
+        return 504, {
+            "error": {"message": "Upstream LLM request timed out", "type": "upstream_timeout"}
+        }
+    return 502, {"error": {"message": "Upstream LLM error", "type": "bad_gateway"}}
 
 
 def create_app(
@@ -201,8 +187,7 @@ def create_app(
         ip_hash_salt=cfg.ip_hash_salt.get_secret_value(),
         retention_days=cfg.audit_retention_days,
     )
-    shared_http = httpx.AsyncClient(timeout=60.0, follow_redirects=False)
-    upstream = provider or _build_provider(cfg, shared_client=shared_http)
+    upstream: UpstreamProvider = provider or build_upstream(cfg)
     engine = FirewallEngine(
         policy=active_policy,
         injection_detector=detector,
@@ -217,7 +202,8 @@ def create_app(
         try:
             yield
         finally:
-            await shared_http.aclose()
+            if provider is None:
+                await upstream.aclose()
             audit_store.close()
 
     is_prod = cfg.env == "production"
@@ -273,7 +259,7 @@ def create_app(
             _log_auth_failure("admin", request)
             raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
 
-    def _effective_max_tokens(requested: int | None) -> int:
+    def _cap(requested: int | None) -> int:
         cap = engine.policy.limits.max_output_tokens
         return cap if requested is None else min(requested, cap)
 
@@ -303,25 +289,70 @@ def create_app(
             payload["injection_score"] = summary.injection.score
         return payload
 
-    async def _call_upstream_complete(
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> str:
-        try:
-            return await upstream.complete(
-                model,
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
+    def _failure_response(exc: Exception, openai_format: bool = True) -> JSONResponse:
+        status, body = upstream_failure(exc)
+        # An upstream error message is model-side text too: it goes through the output guard.
+        message = body["error"]["message"]
+        if engine.output_guard.inspect(message, engine.policy.output).blocked:
+            body["error"]["message"] = f"Upstream LLM rejected the request (HTTP {status})."
+        proxy_logger.warning(
+            json.dumps({"event": "upstream_failure", "status": status, "error": type(exc).__name__})
+        )
+        if not openai_format:
+            body = {"error": body["error"]["message"]}
+        return JSONResponse(status_code=status, content=body)
+
+    async def _mark_output_blocked(ctx: FirewallContext, guard: ResponseGuard) -> None:
+        if guard.blocked and ctx.audit_event is not None:
+            await asyncio.to_thread(
+                audit_store.mark_output_blocked, ctx.audit_event.id, guard.reasons
             )
-        except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=504, detail="Upstream LLM request timed out") from exc
-        except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError) as exc:
-            raise HTTPException(status_code=502, detail="Upstream LLM error") from exc
+
+    def _shield_info(ctx: FirewallContext, guard: ResponseGuard) -> JSON:
+        return {
+            "decision": ctx.summary.decision,
+            "injection_score": ctx.summary.injection.score,
+            "pii_counts": ctx.summary.pii_counts,
+            "output_blocked": guard.blocked,
+            "latency_ms": ctx.summary.latency_ms,
+        }
+
+    async def _inspect_request(
+        request: Request,
+        messages: list[ChatMessage],
+        endpoint: str,
+        model: str,
+        tool_names: list[str],
+    ) -> FirewallContext:
+        return await asyncio.to_thread(
+            engine.inspect_messages,
+            messages,
+            endpoint,
+            model,
+            True,
+            _req_id(request),
+            _client_ip(request),
+            tool_names,
+        )
+
+    async def _guarded_completion(
+        ctx: FirewallContext, payload: JSON
+    ) -> tuple[JSON, ResponseGuard]:
+        """Call the upstream (non-streamed) and inspect its answer; raises upstream errors."""
+        data = await upstream.complete(payload)
+        guard = ResponseGuard(engine, ctx)
+        safe = await asyncio.to_thread(guard.inspect_completion, data)
+        await _mark_output_blocked(ctx, guard)
+        return safe, guard
+
+    async def _guarded_chunks(
+        stream: UpstreamStream, guard: ResponseGuard, expected_choices: int
+    ) -> AsyncIterator[JSON]:
+        try:
+            async for chunk in guard.guard_stream(stream.events(), expected_choices):
+                yield chunk
+        finally:
+            await stream.aclose()
 
     @application.get("/health")
     async def health() -> JSONResponse:
@@ -336,22 +367,27 @@ def create_app(
             status_code=200 if loaded else 503,
         )
 
-    @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)])
-    async def list_models() -> dict[str, Any]:
-        now = int(time.time())
-        models = engine.policy.limits.allowed_models or ["llm-shield-demo"]
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": model_id,
-                    "object": "model",
-                    "created": now,
-                    "owned_by": f"llm-shield ({cfg.provider})",
-                }
-                for model_id in models
-            ],
-        }
+    @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)], response_model=None)
+    async def list_models() -> JSONResponse | JSON:
+        allowed = engine.policy.limits.allowed_models
+        if allowed:
+            now = int(time.time())
+            return {
+                "object": "list",
+                "data": [
+                    {
+                        "id": model_id,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": f"llm-shield ({cfg.provider})",
+                    }
+                    for model_id in allowed
+                ],
+            }
+        try:
+            return await upstream.list_models()
+        except (UpstreamError, httpx.HTTPError) as exc:
+            return _failure_response(exc)
 
     @application.post(
         "/v1/chat/completions",
@@ -363,14 +399,8 @@ def create_app(
         req: OpenAIChatRequest,
     ) -> JSONResponse | StreamingResponse:
         rid = _req_id(request)
-        ctx = await asyncio.to_thread(
-            engine.inspect_messages,
-            req.messages,
-            "/v1/chat/completions",
-            req.model,
-            True,
-            rid,
-            _client_ip(request),
+        ctx = await _inspect_request(
+            request, req.messages, "/v1/chat/completions", req.model, req.tool_names()
         )
         if ctx.summary.blocked:
             return JSONResponse(
@@ -378,114 +408,49 @@ def create_app(
                 content=_proxy_block_payload(ctx.summary, rid, openai_format=True),
             )
 
-        completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        created = int(time.time())
-        max_tokens = _effective_max_tokens(req.max_tokens)
+        payload: JSON = req.model_dump(exclude_unset=True)
+        payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]
+        payload["stream"] = req.stream
+        if req.max_completion_tokens is not None:
+            payload["max_completion_tokens"] = _cap(req.max_completion_tokens)
+            if req.max_tokens is not None:
+                payload["max_tokens"] = _cap(req.max_tokens)
+        else:
+            payload["max_tokens"] = _cap(req.max_tokens)
 
-        if req.stream:
-
-            def _sse_chunk(content: str, finish_reason: str | None = None) -> str:
-                payload = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req.model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": content} if content else {},
-                            "finish_reason": finish_reason,
-                        }
-                    ],
-                }
-                return f"data: {json.dumps(payload)}\n\n"
-
-            raw_stream = upstream.stream(
-                req.model,
-                ctx.sanitized_messages,
-                max_tokens=max_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-            )
-            return StreamingResponse(
-                _iter_safe_stream(
-                    raw_stream=raw_stream,
-                    ctx=ctx,
-                    output_guard=output_guard,
-                    engine=engine,
-                    audit_store=audit_store,
-                    format_chunk=lambda txt: _sse_chunk(txt, None),
-                    format_blocked=lambda msg: (
-                        _sse_chunk(msg, "content_filter") + "data: [DONE]\n\n"
-                    ),
-                    format_done=lambda: _sse_chunk("", "stop") + "data: [DONE]\n\n",
-                    format_error=lambda: (
-                        "data: "
-                        + json.dumps(
-                            {
-                                "error": {
-                                    "message": "Upstream LLM stream interrupted",
-                                    "type": "bad_gateway",
-                                }
-                            }
-                        )
-                        + "\n\ndata: [DONE]\n\n"
-                    ),
-                ),
-                media_type="text/event-stream",
+        if not req.stream:
+            try:
+                data, guard = await _guarded_completion(ctx, payload)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                return _failure_response(exc)
+            return JSONResponse(
+                status_code=200, content={**data, "llm_shield": _shield_info(ctx, guard)}
             )
 
-        raw_reply = await _call_upstream_complete(
-            req.model,
-            ctx.sanitized_messages,
-            max_tokens,
-            temperature=req.temperature,
-            top_p=req.top_p,
-        )
-        out_res = await asyncio.to_thread(
-            engine.inspect_output,
-            raw_reply,
-            ctx.masker,
-            ctx.system_prompts,
-        )
-        if out_res.blocked and ctx.audit_event is not None:
-            await asyncio.to_thread(
-                audit_store.mark_output_blocked,
-                ctx.audit_event.id,
-                out_res.reasons,
-            )
+        # The upstream status is checked before the response to the client is opened.
+        try:
+            stream = await upstream.open_stream(payload)
+        except (UpstreamError, httpx.HTTPError) as exc:
+            return _failure_response(exc)
+        guard = ResponseGuard(engine, ctx)
 
-        prompt_tokens = max(1, sum(len(m.content) for m in req.messages) // 4)
-        completion_tokens = max(1, len(out_res.safe_text) // 4)
-
-        return JSONResponse(
-            status_code=200,
-            content={
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": req.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": out_res.safe_text},
-                        "finish_reason": "content_filter" if out_res.blocked else "stop",
+        async def sse() -> AsyncIterator[str]:
+            try:
+                async for chunk in _guarded_chunks(stream, guard, req.n or 1):
+                    yield f"data: {json.dumps(chunk)}\n\n"
+            except Exception:
+                proxy_logger.exception("upstream stream failed (request_id=%s)", rid)
+                error = {
+                    "error": {
+                        "message": "Upstream LLM stream interrupted",
+                        "type": "upstream_stream_error",
                     }
-                ],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                },
-                "llm_shield": {
-                    "decision": ctx.summary.decision,
-                    "injection_score": ctx.summary.injection.score,
-                    "pii_counts": ctx.summary.pii_counts,
-                    "output_blocked": out_res.blocked,
-                    "latency_ms": ctx.summary.latency_ms,
-                },
-            },
-        )
+                }
+                yield f"data: {json.dumps(error)}\n\n"
+            await _mark_output_blocked(ctx, guard)
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(sse(), media_type="text/event-stream")
 
     @application.post(
         "/api/chat",
@@ -497,14 +462,9 @@ def create_app(
         req: OllamaChatRequest,
     ) -> JSONResponse | StreamingResponse:
         rid = _req_id(request)
-        ctx = await asyncio.to_thread(
-            engine.inspect_messages,
-            req.messages,
-            "/api/chat",
-            req.model,
-            True,
-            rid,
-            _client_ip(request),
+        messages = to_openai_messages(req.messages)
+        ctx = await _inspect_request(
+            request, messages, "/api/chat", req.model, declared_tool_names(req.tools)
         )
         if ctx.summary.blocked:
             return JSONResponse(
@@ -512,106 +472,70 @@ def create_app(
                 content=_proxy_block_payload(ctx.summary, rid, openai_format=False),
             )
 
-        max_tokens = _effective_max_tokens(None)
+        payload = to_openai_params(req, engine.policy.limits.max_output_tokens)
+        payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]
 
-        if req.stream:
+        if not req.stream:
+            try:
+                data, guard = await _guarded_completion(ctx, payload)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                return _failure_response(exc, openai_format=False)
+            answer = from_openai_completion(req.model, data)
+            answer["llm_shield"] = _shield_info(ctx, guard)
+            return JSONResponse(status_code=200, content=answer)
 
-            def _ndjson(content: str, done: bool) -> str:
-                return (
-                    json.dumps(
-                        {
-                            "model": req.model,
-                            "message": {"role": "assistant", "content": content},
-                            "done": done,
-                        }
-                    )
-                    + "\n"
-                )
+        try:
+            stream = await upstream.open_stream(payload)
+        except (UpstreamError, httpx.HTTPError) as exc:
+            return _failure_response(exc, openai_format=False)
+        guard = ResponseGuard(engine, ctx)
+        writer = OllamaStreamWriter(req.model)
 
-            raw_stream = upstream.stream(req.model, ctx.sanitized_messages, max_tokens=max_tokens)
-            return StreamingResponse(
-                _iter_safe_stream(
-                    raw_stream=raw_stream,
-                    ctx=ctx,
-                    output_guard=output_guard,
-                    engine=engine,
-                    audit_store=audit_store,
-                    format_chunk=lambda txt: _ndjson(txt, False),
-                    format_blocked=lambda msg: _ndjson(msg, True),
-                    format_done=lambda: _ndjson("", True),
-                    format_error=lambda: (
-                        json.dumps({"error": "Upstream LLM stream interrupted", "done": True})
-                        + "\n"
-                    ),
-                ),
-                media_type="application/x-ndjson",
-            )
+        async def ndjson() -> AsyncIterator[str]:
+            try:
+                async for chunk in _guarded_chunks(stream, guard, 1):
+                    for line in writer.lines(chunk):
+                        yield line
+            except Exception:
+                proxy_logger.exception("upstream stream failed (request_id=%s)", rid)
+                await _mark_output_blocked(ctx, guard)
+                yield writer.error("Upstream LLM stream interrupted")
+                return
+            await _mark_output_blocked(ctx, guard)
+            yield writer.final()
 
-        raw_reply = await _call_upstream_complete(req.model, ctx.sanitized_messages, max_tokens)
-        out_res = await asyncio.to_thread(
-            engine.inspect_output,
-            raw_reply,
-            ctx.masker,
-            ctx.system_prompts,
-        )
-        if out_res.blocked and ctx.audit_event is not None:
-            await asyncio.to_thread(
-                audit_store.mark_output_blocked,
-                ctx.audit_event.id,
-                out_res.reasons,
-            )
-
-        return JSONResponse(
-            status_code=200,
-            content={
-                "model": req.model,
-                "message": {"role": "assistant", "content": out_res.safe_text},
-                "done": True,
-                "llm_shield": {
-                    "decision": ctx.summary.decision,
-                    "pii_counts": ctx.summary.pii_counts,
-                    "output_blocked": out_res.blocked,
-                    "latency_ms": ctx.summary.latency_ms,
-                },
-            },
-        )
+        return StreamingResponse(ndjson(), media_type="application/x-ndjson")
 
     @application.post("/api/v1/inspect", dependencies=[Depends(verify_proxy_key)])
     async def inspect_prompt(request: Request, req: InspectRequest) -> InspectResponse:
-        ctx = await asyncio.to_thread(
-            engine.inspect_messages,
+        ctx = await _inspect_request(
+            request,
             [ChatMessage(role="user", content=req.prompt)],
             "/api/v1/inspect",
             req.model,
-            True,
-            _req_id(request),
-            _client_ip(request),
+            [],
         )
         if ctx.summary.blocked or not req.run_completion:
             return InspectResponse(inspection=ctx.summary)
 
-        raw_reply = await _call_upstream_complete(
-            req.model,
-            ctx.sanitized_messages,
-            _effective_max_tokens(None),
-        )
-        out_res = await asyncio.to_thread(
-            engine.inspect_output,
-            raw_reply,
-            ctx.masker,
-            ctx.system_prompts,
-        )
-        if out_res.blocked and ctx.audit_event is not None:
-            await asyncio.to_thread(
-                audit_store.mark_output_blocked,
-                ctx.audit_event.id,
-                out_res.reasons,
-            )
+        payload: JSON = {
+            "model": req.model,
+            "messages": [m.to_wire() for m in ctx.sanitized_messages],
+            "max_tokens": _cap(None),
+        }
+        try:
+            data, guard = await _guarded_completion(ctx, payload)
+        except (UpstreamError, httpx.HTTPError) as exc:
+            status, body = upstream_failure(exc)
+            raise HTTPException(status_code=status, detail=body["error"]["message"]) from exc
+        choices = data.get("choices") or [{}]
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        text = content_text(message.get("content")) if isinstance(message, dict) else ""
         return InspectResponse(
             inspection=ctx.summary,
-            response_text=out_res.safe_text,
-            output_blocked=out_res.blocked,
-            output_reasons=out_res.reasons,
+            response_text=text,
+            output_blocked=guard.blocked,
+            output_reasons=guard.reasons,
         )
 
     @application.post("/api/v1/tools/inspect", dependencies=[Depends(verify_proxy_key)])

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
+from upstream_fakes import FakeUpstream
 
 from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
@@ -17,32 +17,6 @@ from llm_shield.detectors.pii import detect_pii
 from llm_shield.detectors.tool_guard import ToolCallGuard
 from llm_shield.main import create_app
 from llm_shield.policy import LimitsPolicy, ShieldPolicy
-from llm_shield.providers import ChatMessage
-
-
-class _TimeoutProvider:
-    async def complete(
-        self,
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> str:
-        _ = (model, messages, max_tokens, temperature, top_p)
-        raise httpx.ReadTimeout("simulated upstream timeout")
-
-    async def stream(
-        self,
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> AsyncIterator[str]:
-        _ = (model, messages, max_tokens, temperature, top_p)
-        raise httpx.ReadTimeout("simulated upstream stream timeout")
-        yield ""  # pragma: no cover
 
 
 def test_role_system_injection_is_blocked_and_invalid_role_rejected(tmp_path: Path) -> None:
@@ -228,7 +202,11 @@ def test_onnx_sha256_integrity_check_rejects_tampered_model(tmp_path: Path) -> N
 
 def test_upstream_timeout_returns_504_and_ssrf_urls_rejected(tmp_path: Path) -> None:
     cfg = Settings(provider="mock", db_path=tmp_path / "audit.db")
-    client = TestClient(create_app(settings=cfg, provider=_TimeoutProvider()))
+    client = TestClient(
+        create_app(
+            settings=cfg, provider=FakeUpstream(exception=httpx.ReadTimeout("simulated")).provider()
+        )
+    )
 
     resp = client.post(
         "/v1/chat/completions",

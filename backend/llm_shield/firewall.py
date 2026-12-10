@@ -6,15 +6,17 @@ import hashlib
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel
 
 from llm_shield.detectors.injection import InjectionDetector, InjectionResult
 from llm_shield.detectors.output_guard import OutputGuard, OutputInspectionResult
-from llm_shield.detectors.pii import PIIMasker, PIIMatch
+from llm_shield.detectors.pii import MaskResult, PIIMasker, PIIMatch
 from llm_shield.policy import OutputPolicy, PIIEntityType, ShieldPolicy
-from llm_shield.providers import ChatMessage
+from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
 
 _MAX_PLACEHOLDER_LEN = 32
@@ -127,6 +129,52 @@ class SafeStreamProcessor:
         return emitted + self._unmasker.flush()
 
 
+def _mask_message(
+    msg: ChatMessage, masker: PIIMasker, mask_types: set[PIIEntityType]
+) -> tuple[ChatMessage, list[MaskResult]]:
+    """Mask every text part of a message and the arguments of its tool calls.
+
+    Image, audio and file parts and every other field are kept as they are.
+    """
+    results: list[MaskResult] = []
+
+    def mask(text: str) -> str:
+        res = masker.mask(text, mask_types=mask_types)
+        results.append(res)
+        return res.masked_text
+
+    data = msg.to_wire()
+    content = msg.content
+    if isinstance(content, str):
+        data["content"] = mask(content)
+    elif isinstance(content, list):
+        data["content"] = [
+            {**part, "text": mask(part["text"])}
+            if part.get("type") == "text" and isinstance(part.get("text"), str)
+            else part
+            for part in content
+        ]
+    if msg.tool_calls:
+        data["tool_calls"] = [_mask_call(call, mask) for call in msg.tool_calls]
+    legacy_call = data.get("function_call")
+    if isinstance(legacy_call, dict):
+        data["function_call"] = _mask_function(legacy_call, mask)
+    return ChatMessage.model_validate(data), results
+
+
+def _mask_function(function: dict[str, Any], mask: Callable[[str], str]) -> dict[str, Any]:
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        return {**function, "arguments": mask(arguments)}
+    return function
+
+
+def _mask_call(call: Any, mask: Callable[[str], str]) -> Any:
+    if isinstance(call, dict) and isinstance(call.get("function"), dict):
+        return {**call, "function": _mask_function(call["function"], mask)}
+    return call
+
+
 class InspectionSummary(BaseModel):
     """Public inspection result returned by /api/v1/inspect and proxy error payloads."""
 
@@ -185,7 +233,7 @@ class FirewallEngine:
         """
         limits = self.policy.limits
         leading_system = 0
-        while leading_system < len(messages) and messages[leading_system].role == "system":
+        while leading_system < len(messages) and messages[leading_system].role in SYSTEM_ROLES:
             leading_system += 1
         start = 0
         if limits.inspection_scope == "turn":
@@ -195,10 +243,10 @@ class FirewallEngine:
                     break
         selected: list[ChatMessage] = []
         for index, msg in enumerate(messages):
-            if msg.role == "system":
+            if msg.role in SYSTEM_ROLES:
                 if index >= leading_system or limits.inspect_system_messages:
                     selected.append(msg)
-            elif index >= start and msg.role in ("user", "tool"):
+            elif index >= start and msg.role in ("user", "tool", "function"):
                 selected.append(msg)
         if messages and messages[-1].role == "assistant":
             selected.append(messages[-1])
@@ -206,13 +254,14 @@ class FirewallEngine:
 
     def _classify(self, msg: ChatMessage, policy_key: str) -> InjectionResult:
         """Classify one message, reusing the verdict of an identical message seen recently."""
-        key = hashlib.sha256(f"{policy_key}\x00{msg.role}\x00{msg.content}".encode()).hexdigest()
+        text = message_text(msg)
+        key = hashlib.sha256(f"{policy_key}\x00{msg.role}\x00{text}".encode()).hexdigest()
         with self._verdict_lock:
             cached = self._verdicts.get(key)
             if cached is not None:
                 self._verdicts.move_to_end(key)
                 return cached
-        result = self.injection_detector.inspect(msg.content, self.policy.injection)
+        result = self.injection_detector.inspect(text, self.policy.injection)
         with self._verdict_lock:
             self._verdicts[key] = result
             if len(self._verdicts) > _VERDICT_CACHE_SIZE:
@@ -255,7 +304,7 @@ class FirewallEngine:
         last_user = next((m for m in reversed(messages) if m.role == "user"), None)
         if last_user is None:
             return ""
-        return PIIMasker().mask(last_user.content, mask_types=None).masked_text
+        return PIIMasker().mask(message_text(last_user), mask_types=None).masked_text
 
     def inspect_messages(
         self,
@@ -265,6 +314,7 @@ class FirewallEngine:
         record_audit: bool = True,
         request_id: str = "",
         client_ip: str = "",
+        tool_names: list[str] | None = None,
     ) -> FirewallContext:
         """Inspect incoming chat messages with immediate short-circuit on structural violations."""
         start = time.perf_counter()
@@ -273,7 +323,7 @@ class FirewallEngine:
         blocked = False
 
         # 1. Structural limits, allowed_models, and client system-role policy (short-circuit!)
-        total_chars = sum(len(m.content) for m in messages)
+        total_chars = sum(len(message_text(m)) for m in messages)
         if len(messages) > self.policy.limits.max_messages:
             reasons.append("max_messages_exceeded")
         if total_chars > self.policy.limits.max_prompt_chars:
@@ -281,9 +331,14 @@ class FirewallEngine:
         if self.policy.limits.allowed_models and model not in self.policy.limits.allowed_models:
             reasons.append(f"model_not_allowed:{model}")
         if not self.policy.limits.allow_client_system_role and any(
-            m.role == "system" for m in messages
+            m.role in SYSTEM_ROLES for m in messages
         ):
             reasons.append("client_system_role_forbidden")
+        allowed_tools = self.policy.limits.allowed_tools
+        if allowed_tools:
+            for name in tool_names or []:
+                if name not in allowed_tools and f"tool_not_allowed:{name}" not in reasons:
+                    reasons.append(f"tool_not_allowed:{name}")
 
         if reasons and self.policy.mode == "enforce":
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
@@ -357,17 +412,19 @@ class FirewallEngine:
         any_logged = False
 
         for msg in messages:
-            if msg.role == "system":
-                system_prompts.append(msg.content)
+            if msg.role in SYSTEM_ROLES:
+                system_prompts.append(message_text(msg))
 
             if self.policy.pii.enabled:
-                mask_res = masker.mask(msg.content, mask_types=mask_types)
-                sanitized_messages.append(ChatMessage(role=msg.role, content=mask_res.masked_text))
-                all_pii_matches.extend(mask_res.matches)
-                for entity_name, count in mask_res.entity_counts.items():
-                    pii_counts[entity_name] = pii_counts.get(entity_name, 0) + count
+                masked_msg, mask_results = _mask_message(msg, masker, mask_types)
+                sanitized_messages.append(masked_msg)
+                matches = [m for res in mask_results for m in res.matches]
+                all_pii_matches.extend(matches)
+                for res in mask_results:
+                    for entity_name, count in res.entity_counts.items():
+                        pii_counts[entity_name] = pii_counts.get(entity_name, 0) + count
 
-                for match in mask_res.matches:
+                for match in matches:
                     action = self.policy.pii.action_for(match.entity_type)
                     if match.entity_type in block_types:
                         reason = f"pii_blocked:{match.entity_type}"
@@ -405,8 +462,8 @@ class FirewallEngine:
 
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
         sanitized_prompt = "\n".join(
-            m.content for m in sanitized_messages if m.role == "user"
-        ) or "\n".join(m.content for m in sanitized_messages)
+            message_text(m) for m in sanitized_messages if m.role == "user"
+        ) or "\n".join(message_text(m) for m in sanitized_messages)
         audit_preview = self._audit_preview(messages)
 
         summary = InspectionSummary(
