@@ -282,6 +282,94 @@ class Smoke:
             f"{resp.status_code} tool_calls={bool(calls)} tools relayés={sent.get('tools') == tools}",
         )
 
+    def tools_stream(self) -> tuple[bool, str]:
+        status, _, chunks = self.stream_text(
+            {
+                "model": "tools",
+                "messages": [{"role": "user", "content": "Ma commande A42 ?"}],
+            }
+        )
+        calls = [
+            call
+            for chunk in chunks
+            for choice in chunk.get("choices") or []
+            for call in (choice.get("delta") or {}).get("tool_calls") or []
+        ]
+        finishes = [
+            choice["finish_reason"]
+            for chunk in chunks
+            for choice in chunk.get("choices") or []
+            if choice.get("finish_reason")
+        ]
+        arguments = calls[0]["function"]["arguments"] if len(calls) == 1 else ""
+        ok = (
+            status == 200
+            and arguments == '{"order_id": "A42"}'
+            and finishes == ["tool_calls"]
+        )
+        return (
+            ok,
+            f"{status} deltas={len(calls)} arguments={arguments!r} fin={finishes}",
+        )
+
+    def n_choices_stream(self) -> tuple[bool, str]:
+        status, _, chunks = self.stream_text(
+            {
+                "model": "echo",
+                "n": 2,
+                "messages": [{"role": "user", "content": "Bonjour"}],
+            }
+        )
+        texts: dict[int, str] = {0: "", 1: ""}
+        finishes: dict[int, str] = {}
+        for chunk in chunks:
+            for choice in chunk.get("choices") or []:
+                index = choice.get("index", 0)
+                texts[index] += (choice.get("delta") or {}).get("content") or ""
+                if choice.get("finish_reason"):
+                    finishes[index] = choice["finish_reason"]
+        leaked = "sk-a1b2" in json.dumps(chunks)
+        ok = (
+            status == 200
+            and "Bonjour" in texts[0]
+            and finishes == {0: "stop", 1: "content_filter"}
+            and not leaked
+        )
+        return ok, f"{status} fins={finishes} fuite={leaked}"
+
+    def ollama_native_chat(self) -> tuple[bool, str]:
+        resp = self.client.post(
+            f"{self.shield}/api/chat",
+            json={
+                "model": "echo",
+                "messages": [{"role": "user", "content": "Bonjour Ollama"}],
+                "options": {"num_predict": 50, "temperature": 0.1},
+                "format": "json",
+            },
+        )
+        sent = httpx.get(f"{self.upstream}/last-request").json()
+        body = resp.json() if resp.status_code == 200 else {}
+        ok = (
+            resp.status_code == 200
+            and "Bonjour Ollama" in body.get("message", {}).get("content", "")
+            and body.get("eval_count") == 7
+            and sent.get("max_tokens") == 50
+            and sent.get("response_format") == {"type": "json_object"}
+        )
+        return (
+            ok,
+            f"{resp.status_code} done_reason={body.get('done_reason')} relayé={sent.get('max_tokens')}",
+        )
+
+    def models_relayed(self) -> tuple[bool, str]:
+        resp = self.client.get(f"{self.shield}/v1/models")
+        ids = (
+            [m.get("id") for m in resp.json().get("data", [])]
+            if resp.status_code == 200
+            else []
+        )
+        return resp.status_code == 200 and ids == ["echo"], f"{resp.status_code} {ids}"
+
     def tool_history_accepted(self) -> tuple[bool, str]:
         messages = [
             {"role": "user", "content": "Où en est ma commande A42 ?"},
@@ -450,6 +538,10 @@ def main() -> int:
                 "upstream_error_status",
                 "multimodal_content",
                 "tools_roundtrip",
+                "tools_stream",
+                "n_choices_stream",
+                "ollama_native_chat",
+                "models_relayed",
                 "tool_history_accepted",
                 "indirect_injection_in_tool",
                 "leak_streaming_blocked",

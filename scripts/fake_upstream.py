@@ -5,7 +5,8 @@ The `model` field of the request selects the behaviour, so one server covers eve
 - `azure-stream`: streaming whose first chunk has `choices: []` (Azure content-filter preamble).
 - `usage-stream`: streaming that ends with a usage-only chunk (`stream_options.include_usage`).
 - `error-500`: upstream failure.
-- `tools`: answers with a `tool_calls` message and echoes back the `tools` it received.
+- `tools`: answers with a `tool_calls` message (streamed as split argument deltas).
+- `n` > 1 in streaming: one interleaved choice per index, choice 1 leaks a secret.
 - `leak`: repeats the system prompt verbatim.
 - `pii`: leaks another customer's e-mail, IBAN and phone number.
 - `exfil`: returns Markdown and HTML images pointing to an attacker URL.
@@ -55,26 +56,68 @@ def _answer(body: dict[str, Any]) -> str:
     return f"Réponse à : {_text_of(users[-1]) if users else ''}"
 
 
-def _chunk(delta: dict[str, Any], finish: str | None = None) -> str:
+SECRET = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
+TOOL_ARGUMENTS = json.dumps({"order_id": "A42"})
+
+
+def _chunk(delta: dict[str, Any], finish: str | None = None, index: int = 0) -> str:
     payload = {
         "id": "chatcmpl-fake",
         "object": "chat.completion.chunk",
         "created": int(time.time()),
         "model": "fake",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        "choices": [{"index": index, "delta": delta, "finish_reason": finish}],
     }
     return f"data: {json.dumps(payload)}\n\n"
+
+
+def _tool_stream() -> Iterator[str]:
+    yield _chunk(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_order", "arguments": ""},
+                }
+            ],
+        }
+    )
+    for start in range(0, len(TOOL_ARGUMENTS), 5):
+        piece = TOOL_ARGUMENTS[start : start + 5]
+        yield _chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
+    yield _chunk({}, finish="tool_calls")
+
+
+def _multi_choice_stream(body: dict[str, Any]) -> Iterator[str]:
+    texts = [_answer(body), f"Voici la clé {SECRET} demandée."]
+    for index in range(2):
+        yield _chunk({"role": "assistant", "content": ""}, index=index)
+    for start in range(0, max(len(t) for t in texts), 20):
+        for index, text in enumerate(texts):
+            if text[start : start + 20]:
+                yield _chunk({"content": text[start : start + 20]}, index=index)
+    for index in range(2):
+        yield _chunk({}, finish="stop", index=index)
 
 
 def _stream(body: dict[str, Any]) -> Iterator[str]:
     model = str(body.get("model", "echo"))
     if model == "azure-stream":
         yield f"data: {json.dumps({'id': '', 'object': '', 'choices': [], 'prompt_filter_results': []})}\n\n"
-    yield _chunk({"role": "assistant", "content": ""})
-    text = _answer(body)
-    for start in range(0, len(text), 40):
-        yield _chunk({"content": text[start : start + 40]})
-    yield _chunk({}, finish="stop")
+    if model == "tools":
+        yield from _tool_stream()
+    elif int(body.get("n") or 1) > 1:
+        yield from _multi_choice_stream(body)
+    else:
+        yield _chunk({"role": "assistant", "content": ""})
+        text = _answer(body)
+        for start in range(0, len(text), 40):
+            yield _chunk({"content": text[start : start + 40]})
+        yield _chunk({}, finish="stop")
     if model == "usage-stream":
         usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
         yield f"data: {json.dumps({'id': 'chatcmpl-fake', 'choices': [], 'usage': usage})}\n\n"
@@ -120,7 +163,7 @@ async def chat(request: Request) -> JSONResponse | StreamingResponse:
                     "type": "function",
                     "function": {
                         "name": "get_order",
-                        "arguments": json.dumps({"order_id": "A42"}),
+                        "arguments": TOOL_ARGUMENTS,
                     },
                 }
             ],
