@@ -32,6 +32,7 @@ from llm_shield.firewall import (
 )
 from llm_shield.metrics import HttpMetricsMiddleware, ShieldMetrics
 from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy_reload import PolicyReloadMiddleware, PolicyWatcher
 from llm_shield.providers import (
     ChatMessage,
     MockProvider,
@@ -245,6 +246,10 @@ def create_app(
         keyring=keyring,
         limits=RateLimitPolicy.from_settings(cfg),
         metrics=metrics,
+    )
+    application.add_middleware(
+        PolicyReloadMiddleware,
+        watcher=PolicyWatcher(cfg.policy_path, cfg.policy_reload_interval_s, metrics=metrics),
     )
     application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
     application.state.metrics = metrics
