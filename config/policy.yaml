@@ -10,9 +10,7 @@ limits:
   inspect_system_messages: false
   inspection_scope: "conversation"  # conversation (défaut, historique non fiable) | turn
   allowed_models: []  # vide = tous les modèles autorisés
-  allowed_tools:
-    - "search_docs"
-    - "get_weather"
+  allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
 
 pii:
   enabled: true

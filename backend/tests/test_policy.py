@@ -17,7 +17,7 @@ def test_load_default_project_policy() -> None:
     assert policy.pii.action_for("iban") == "mask"
     assert policy.pii.action_for("ipv4") == "log"
     assert policy.injection.block_threshold == 0.48
-    assert "search_docs" in policy.limits.allowed_tools
+    assert policy.limits.allowed_tools == []
 
 
 def test_load_missing_policy_raises(tmp_path: Path) -> None:
