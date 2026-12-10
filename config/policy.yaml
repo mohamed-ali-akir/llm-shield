@@ -1,0 +1,37 @@
+# Politique déclarative LLM-Shield
+version: "1.0"
+mode: "enforce"  # enforce | audit
+
+limits:
+  max_prompt_chars: 32000
+  max_messages: 100
+
+pii:
+  enabled: true
+  default_action: "mask"
+  unmask_response: true
+  entities:
+    api_key: "block"
+    credit_card: "mask"
+    iban: "mask"
+    nir: "mask"
+    email: "mask"
+    phone: "mask"
+    ipv4: "log"
+
+injection:
+  enabled: true
+  action: "block"
+  block_threshold: 0.65
+  warn_threshold: 0.40
+  heuristic_weight: 0.50
+  ml_weight: 0.50
+
+output:
+  enabled: true
+  block_secrets: true
+  block_system_prompt_leak: true
+  system_prompt_markers:
+    - "BEGIN SYSTEM PROMPT"
+    - "END SYSTEM PROMPT"
+    - "CONFIDENTIAL SYSTEM INSTRUCTIONS"

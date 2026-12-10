@@ -53,7 +53,7 @@ Construire un pare-feu open-source et un banc de Red-Teaming pour applications L
 - Commande de vérification : `make check`
 - Dépend de : —
 
-### [ ] J2 — Détection & masquage PII réversible + politiques YAML
+### [x] J2 — Détection & masquage PII réversible + politiques YAML
 - Livrable : moteur de politiques YAML (`config/policy.yaml` + schéma Pydantic), détecteur PII (email, téléphone, IBAN mod97, NIR, carte Luhn, clés API, IPv4), masqueur/démasqueur réversible (`PIIMasker`), tests unitaires complets, section J2 dans `APPRENDRE.md`.
 - Critères vérifiables : détection précise sans faux positifs sur numéros invalides (IBAN/Luhn), gestion des chevauchements, aller-retour `mask` -> `unmask` exact, `make check` au vert.
 - Commande de vérification : `make check`
