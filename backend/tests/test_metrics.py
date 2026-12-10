@@ -5,45 +5,26 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from upstream_fakes import FakeUpstream
 
 from llm_shield.config import Settings
 from llm_shield.main import create_app
 from llm_shield.metrics import ShieldMetrics
-from llm_shield.providers import ChatMessage
+from llm_shield.providers import OpenAICompatibleUpstream
 
 ADMIN = {"Authorization": "Bearer adm"}
 PROXY = {"Authorization": "Bearer k1"}
 CHAT = "/v1/chat/completions"
 
 
-class _TimeoutProvider:
-    async def complete(
-        self,
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> str:
-        raise httpx.ReadTimeout("simulated upstream timeout")
-
-    async def stream(
-        self,
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> AsyncIterator[str]:
-        raise httpx.ReadTimeout("simulated upstream timeout")
-        yield ""  # pragma: no cover
+def _timeout_upstream() -> OpenAICompatibleUpstream:
+    return FakeUpstream(exception=httpx.ReadTimeout("simulated upstream timeout")).provider()
 
 
 def _app(tmp_path: Path, **overrides: object) -> FastAPI:
@@ -142,7 +123,7 @@ def test_rate_limited_and_upstream_errors_are_counted(tmp_path: Path) -> None:
         admin_api_key=SecretStr("adm"),
         rate_limit_per_minute=2,
     )
-    app = create_app(settings=cfg, provider=_TimeoutProvider())
+    app = create_app(settings=cfg, provider=_timeout_upstream())
     client = TestClient(app)
     assert client.post(CHAT, headers=PROXY, json=_chat("Bonjour")).status_code == 504
     client.get("/v1/models", headers=PROXY)
@@ -232,3 +213,20 @@ def test_multiprocess_mode_aggregates_worker_files(tmp_path: Path) -> None:
     assert list(tmp_path.glob("*.db")), "multiprocess mode must write per-process files"
     assert 'llm_shield_upstream_requests_total{provider="ollama",status="200"} 1.0' in out
     assert "llm_shield_output_blocked_total 1.0" in out
+
+
+def test_proxy_reports_upstream_status_and_latency(tmp_path: Path) -> None:
+    cfg = Settings(
+        provider="mock",
+        db_path=tmp_path / "audit.db",
+        proxy_keys=SecretStr("bot:k1"),
+        admin_api_key=SecretStr("adm"),
+    )
+    app = create_app(settings=cfg, provider=_timeout_upstream())
+    client = TestClient(app)
+    assert client.post(CHAT, headers=PROXY, json=_chat("Bonjour")).status_code == 504
+    ok_app = create_app(settings=cfg, provider=FakeUpstream().provider())
+    ok_client = TestClient(ok_app)
+    assert ok_client.post(CHAT, headers=PROXY, json=_chat("Bonjour")).status_code == 200
+    assert _value(app, "llm_shield_upstream_requests_total", provider="mock", status="timeout") == 1
+    assert _value(ok_app, "llm_shield_upstream_requests_total", provider="mock", status="200") == 1

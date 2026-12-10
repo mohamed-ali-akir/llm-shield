@@ -8,14 +8,19 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
+import httpx
 from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest, multiprocess
 from prometheus_client.exposition import CONTENT_TYPE_LATEST
 from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from llm_shield.providers import JSON, UpstreamProvider, UpstreamStatusError, UpstreamStream
 from llm_shield.storage.audit import AuditEvent
+
+_T = TypeVar("_T")
 
 UNMATCHED_ROUTE = "<unmatched>"
 _KNOWN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
@@ -163,3 +168,43 @@ class HttpMetricsMiddleware:
                 status,
                 time.perf_counter() - start,
             )
+
+
+class InstrumentedUpstream:
+    """Wrap an upstream to record the status and latency of every call in `ShieldMetrics`.
+
+    For a stream, the latency is the time to open it (status checked), not the whole stream.
+    """
+
+    def __init__(self, inner: UpstreamProvider, metrics: ShieldMetrics, provider: str) -> None:
+        self._inner = inner
+        self._metrics = metrics
+        self._provider = provider
+
+    async def _observed(self, call: Awaitable[_T]) -> _T:
+        start = time.perf_counter()
+        status: int | str = "error"
+        try:
+            result = await call
+            status = 200
+            return result
+        except UpstreamStatusError as exc:
+            status = exc.status_code
+            raise
+        except httpx.TimeoutException:
+            status = "timeout"
+            raise
+        finally:
+            self._metrics.observe_upstream(self._provider, status, time.perf_counter() - start)
+
+    async def complete(self, payload: JSON) -> JSON:
+        return await self._observed(self._inner.complete(payload))
+
+    async def open_stream(self, payload: JSON) -> UpstreamStream:
+        return await self._observed(self._inner.open_stream(payload))
+
+    async def list_models(self) -> JSON:
+        return await self._observed(self._inner.list_models())
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()

@@ -24,6 +24,7 @@ from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
 from llm_shield.firewall import FirewallContext, FirewallEngine, InspectionSummary
+from llm_shield.metrics import HttpMetricsMiddleware, InstrumentedUpstream, ShieldMetrics
 from llm_shield.ollama_compat import (
     OllamaChatRequest,
     OllamaStreamWriter,
@@ -31,7 +32,6 @@ from llm_shield.ollama_compat import (
     to_openai_messages,
     to_openai_params,
 )
-from llm_shield.metrics import HttpMetricsMiddleware, ShieldMetrics
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.policy_reload import PolicyReloadMiddleware, PolicyWatcher
 from llm_shield.providers import (
@@ -203,6 +203,7 @@ def create_app(
     keyring = ProxyKeyRing.from_settings(cfg)
     metrics = ShieldMetrics()
     audit_store.set_observer(metrics)
+    upstream = InstrumentedUpstream(upstream, metrics, cfg.provider)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
