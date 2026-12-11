@@ -72,4 +72,5 @@ jobs:
         run: |
           .venv/bin/pip install pip-audit
           .venv/bin/pip-audit --skip-editable
+          .venv/bin/pip-audit --require-hashes -r backend/requirements.lock
           npm --prefix frontend audit --audit-level=high

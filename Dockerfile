@@ -14,9 +14,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/backend
 
-COPY backend/pyproject.toml ./backend/
+COPY backend/pyproject.toml backend/requirements.lock ./backend/
+# Pinned, hash-checked dependencies (regenerate: see docs/EXPLOITATION.md), then the package itself.
+RUN pip install --no-cache-dir --require-hashes -r ./backend/requirements.lock
 COPY backend/llm_shield ./backend/llm_shield
-RUN pip install --no-cache-dir "./backend[redis]"
+RUN pip install --no-cache-dir --no-deps ./backend
 
 COPY config ./config
 COPY reports ./reports
