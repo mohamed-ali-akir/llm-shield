@@ -13,6 +13,7 @@ Mode = Literal["enforce", "audit"]
 InspectionScope = Literal["turn", "conversation"]
 BlockedHistoryAction = Literal["drop", "block"]
 UnpinnedSystemAction = Literal["inspect", "block"]
+LongTextAction = Literal["block", "flag"]
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 PIIEntityType = Literal[
     "api_key",
@@ -60,6 +61,11 @@ class LimitsPolicy(BaseModel):
     # ("inspect") or refuses the request ("block").
     pinned_system_prompts: list[str] = Field(default_factory=list, max_length=1000)
     unpinned_system_action: UnpinnedSystemAction = "inspect"
+    # A text longer than the classifier reads (LLM_SHIELD_MAX_WINDOWS_PER_TEXT token windows,
+    # about 16 000 characters of French or English): "block" refuses the message
+    # (text_too_long_to_inspect), "flag" lets it through with a sample of its middle read
+    # (text_partially_inspected).
+    long_text_action: LongTextAction = "block"
 
     @field_validator("pinned_system_prompts")
     @classmethod

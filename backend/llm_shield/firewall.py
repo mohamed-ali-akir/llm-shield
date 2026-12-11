@@ -597,7 +597,8 @@ class FirewallEngine:
 
         - user and system text: whole, by token windows;
         - tool results and tool-call arguments: the language values of structured data (see
-          `tool_text`), or the whole text when it is free text;
+          `tool_text`), or the whole text when it is free text; every value is read (no
+          character budget: `limits.max_prompt_chars` bounds the whole request);
         - assistant text: whole, unless the firewall released it from the upstream itself (a
           trailing prefill is always classified: the model reads it as its own instructions);
         - any other text field of the message (`reasoning_content`, `refusal`...): its language
@@ -606,7 +607,7 @@ class FirewallEngine:
         text = message_text(msg)
         units: list[tuple[str, str]] = []
         if msg.role in ("tool", "function"):
-            units += [(msg.role, piece) for piece in classifiable_texts(text)]
+            units += [(msg.role, piece) for piece in classifiable_texts(text, None)]
         elif msg.role == "assistant":
             if text.strip() and (trailing or not self._from_upstream(text)):
                 units.append(("assistant", text))
@@ -614,11 +615,11 @@ class FirewallEngine:
             units.append((msg.role, text))
         for arguments in _call_arguments(msg):
             if trailing or not self._from_upstream(arguments):
-                units += [("arguments", piece) for piece in classifiable_texts(arguments)]
+                units += [("arguments", piece) for piece in classifiable_texts(arguments, None)]
         fields = _other_fields(msg)
         if fields:
             extra_text = json.dumps(fields, ensure_ascii=False)
-            units += [("extra", piece) for piece in classifiable_texts(extra_text)]
+            units += [("extra", piece) for piece in classifiable_texts(extra_text, None)]
         return units
 
     def _classify(self, kind: str, text: str, policy_key: str) -> tuple[InjectionResult, int]:
@@ -662,14 +663,18 @@ class FirewallEngine:
             msg = messages[index]
             worst: InjectionResult | None = None
             latency_ms = 0.0
+            truncated = False
             for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
                 result, chars = self._classify(kind, text, policy_key)
                 classified_chars += chars
                 latency_ms += result.latency_ms
+                truncated = truncated or result.truncated
                 if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
                     worst = result
             if worst is not None:
-                verdicts[index] = worst.model_copy(update={"latency_ms": latency_ms})
+                verdicts[index] = worst.model_copy(
+                    update={"latency_ms": latency_ms, "truncated": truncated}
+                )
         return verdicts, classified_chars
 
     def _droppable(self, messages: list[ChatMessage], index: int) -> bool:
@@ -839,9 +844,16 @@ class FirewallEngine:
 
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
         verdicts, inspected_chars = self._inspect_injection(messages)
+        partially_inspected = False
         for index, verdict in verdicts.items():
             if verdict.blocked:
                 refusals.setdefault(index, []).append("prompt_injection_detected")
+            if verdict.truncated:
+                # The classifier did not read every window of a text of this message.
+                if self.policy.limits.long_text_action == "block":
+                    refusals.setdefault(index, []).append("text_too_long_to_inspect")
+                else:
+                    partially_inspected = True
         if self.policy.limits.unpinned_system_action == "block":
             for index in self._unpinned_leading(messages):
                 refusals.setdefault(index, []).append("system_prompt_not_pinned")
@@ -867,6 +879,9 @@ class FirewallEngine:
         injection_res = _worst(kept)
         if injection_res.flagged and not injection_res.blocked:
             reasons.append("prompt_injection_flagged")
+            any_logged = True
+        if partially_inspected:
+            reasons.append("text_partially_inspected")
             any_logged = True
 
         # 5. Final decision

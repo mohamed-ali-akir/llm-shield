@@ -25,6 +25,10 @@ limits:
   # refuse la requête (block, raison system_prompt_not_pinned).
   pinned_system_prompts: []
   unpinned_system_action: "inspect"  # inspect | block
+  # Texte plus long que ce que lit le classifieur (32 fenêtres de tokens, ~16 000 caractères de
+  # français) : block (refusé, text_too_long_to_inspect) | flag (passe, milieu lu par échantillon,
+  # text_partially_inspected).
+  long_text_action: "block"
 
 pii:
   enabled: true

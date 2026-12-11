@@ -105,6 +105,9 @@ class Settings(BaseSettings):
     # Characters sent to the injection classifier per minute and per key (same bucket and backend
     # as the rate limit; 0 = unlimited). Past it, 429 until the minute ends.
     inspect_chars_per_minute: int = Field(default=300_000, ge=0, le=100_000_000)
+    # Token windows (256 tokens) the classifier reads per text; a longer text is handled by the
+    # policy's limits.long_text_action. Cost grows linearly (about 13 ms per window per core).
+    max_windows_per_text: int = Field(default=32, ge=4, le=512)
     # Memory of the assistant replies released from the upstream, shared by the workers (SQLite
     # table of the audit database, or Redis when redis_url is set): a reply re-sent in the history
     # is not classified again for this long, whichever worker receives the next turn.

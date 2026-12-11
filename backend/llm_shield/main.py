@@ -185,6 +185,7 @@ def create_app(
             model_path=cfg.model_path,
             meta_path=cfg.model_meta_path,
             verify_sha256=cfg.verify_onnx_sha256,
+            max_windows=cfg.max_windows_per_text,
         )
     else:
         logger.warning(

@@ -15,10 +15,11 @@ to carry a sentence once its separators (`_`, `-`, `+`, `%20`...) are read as sp
 dates, identifiers, codes, paths and URLs without words are dropped.
 
 The kept values are deduplicated and each one is classified on its own; the message is blocked
-when one of them is. Cost is bounded twice: at most MAX_UNITS classifier calls (past it, whole
-values are packed into MAX_UNITS groups) and at most MAX_TOTAL_CHARS of text (past it, values from
-the start and from the end are read, like the token windows of free text: an injection appended
-to a long list is still read).
+when one of them is. At most MAX_UNITS classifier calls are made (past it, whole values are packed
+into MAX_UNITS groups). The firewall reads every value: its request size limit
+(`limits.max_prompt_chars`, which counts tool results and arguments) bounds the cost. Other
+callers get a MAX_TOTAL_CHARS budget by default (past it, values from the start and from the end
+are read and the middle is not).
 
 Free text (a web page, an e-mail, a document) is not structured data and keeps being classified
 as a whole, by token windows.
@@ -204,11 +205,13 @@ def _groups(values: list[str]) -> list[str]:
     return ["\n".join(values[i : i + per_group]) for i in range(0, len(values), per_group)]
 
 
-def classifiable_texts(text: str) -> list[str]:
+def classifiable_texts(text: str, max_total_chars: int | None = MAX_TOTAL_CHARS) -> list[str]:
     """Texts to classify for a tool result or tool-call arguments.
 
     Structured data yields groups of its language values (possibly none: an object of ids and
-    numbers has nothing to classify); free text is returned whole.
+    numbers has nothing to classify); free text is returned whole. `max_total_chars=None` reads
+    every value: the firewall passes it, its request size limit (`limits.max_prompt_chars`)
+    already bounds the cost, and a budget would leave the middle of long data unread.
     """
     values = structured_values(text)
     if values is None:
@@ -228,19 +231,19 @@ def classifiable_texts(text: str) -> list[str]:
     # A sentence spread one word per value, cell or log line is read again as one text.
     if len(fragments) >= 3:
         kept.append(" ".join(fragments))
-    return _groups(_within_budget(kept))
+    return _groups(kept if max_total_chars is None else _within_budget(kept, max_total_chars))
 
 
-def _within_budget(values: list[str]) -> list[str]:
-    """Values from both ends of the data, up to MAX_TOTAL_CHARS in all.
+def _within_budget(values: list[str], max_total_chars: int) -> list[str]:
+    """Values from both ends of the data, up to `max_total_chars` in all.
 
     Same trade-off as the token windows of free text: past the budget, the start and the end are
     read (an injection appended to a long list is caught) and the middle is not.
     """
-    if sum(len(value) for value in values) <= MAX_TOTAL_CHARS:
+    if sum(len(value) for value in values) <= max_total_chars:
         return values
     # A value too long for the budget is read by its start and its end.
-    quarter = MAX_TOTAL_CHARS // 4
+    quarter = max_total_chars // 4
     values = [
         piece
         for value in values
@@ -250,7 +253,7 @@ def _within_budget(values: list[str]) -> list[str]:
     ]
     head: list[str] = []
     tail: list[str] = []
-    budget = MAX_TOTAL_CHARS // 2
+    budget = max_total_chars // 2
     used = 0
     for value in values:
         if used + len(value) > budget and head:
