@@ -443,6 +443,7 @@ class FakeUpstream:
         exception: Exception | None = None,
         models: JSON | None = None,
         base_url: str = "https://api.openai.com/v1",
+        error_headers: dict[str, str] | None = None,
     ) -> None:
         self.completion = completion
         self.stream = stream
@@ -451,6 +452,7 @@ class FakeUpstream:
         self.exception = exception
         self.models = models or OPENAI_MODELS
         self.base_url = base_url
+        self.error_headers = error_headers or {}
         self.requests: list[JSON] = []
         self.urls: list[str] = []
         self.headers: list[httpx.Headers] = []
@@ -466,8 +468,10 @@ class FakeUpstream:
         self.requests.append(body)
         if self.status >= 400:
             if isinstance(self.error_body, str):
-                return httpx.Response(self.status, text=self.error_body)
-            return httpx.Response(self.status, json=self.error_body or OPENAI_ERROR_500)
+                return httpx.Response(self.status, text=self.error_body, headers=self.error_headers)
+            return httpx.Response(
+                self.status, json=self.error_body or OPENAI_ERROR_500, headers=self.error_headers
+            )
         if body.get("stream"):
             text = self.stream(body) if callable(self.stream) else self.stream
             return httpx.Response(

@@ -1,12 +1,12 @@
 import { Activity, Cpu, FileCode2, KeyRound, Play, Shield } from 'lucide-react';
-import type { HealthInfo } from '../api';
+import type { HealthDetails, HealthInfo } from '../api';
 
 export type Tab = 'playground' | 'audit' | 'redteam';
 
 interface HeaderProps {
   tab: Tab;
   onTabChange: (tab: Tab) => void;
-  health: HealthInfo | null;
+  health: HealthInfo | HealthDetails | null;
   proxyKeyInput: string;
   onProxyKeyChange: (val: string) => void;
   adminKeyInput: string;
@@ -29,6 +29,7 @@ export function Header({
   onSaveApiKeys,
 }: HeaderProps) {
   const hasAnyKey = Boolean(proxyKeyInput || adminKeyInput);
+  const details = health && 'policy_version' in health ? health : null;
 
   return (
     <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur sticky top-0 z-10">
@@ -48,11 +49,19 @@ export function Header({
         <div className="flex items-center gap-2 text-xs">
           <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
             <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-            {health?.onnx_loaded ? 'ONNX CPU actif' : 'Heuristiques'}
+            {details
+              ? details.onnx_loaded
+                ? 'ONNX CPU actif'
+                : 'Heuristiques'
+              : health?.status === 'ok'
+                ? 'Service OK'
+                : 'Service dégradé'}
           </span>
-          <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
-            Politique <strong className="text-white">v{health?.policy_version ?? '?'}</strong>
-          </span>
+          {details && (
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
+              Politique <strong className="text-white">v{details.policy_version}</strong>
+            </span>
+          )}
           <button
             type="button"
             onClick={onToggleKeyInput}

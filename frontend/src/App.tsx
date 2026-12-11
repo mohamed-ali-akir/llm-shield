@@ -8,6 +8,7 @@ import {
   type AuditEvent,
   type AuditStats,
   type LogFilter,
+  type HealthDetails,
   type HealthInfo,
   type InspectResponse,
   type RedTeamLatest,
@@ -23,7 +24,7 @@ const PAGE_SIZE = 25;
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('playground');
-  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [health, setHealth] = useState<HealthInfo | HealthDetails | null>(null);
   const [proxyKeyInput, setProxyKeyInput] = useState(() => getStoredProxyKey());
   const [adminKeyInput, setAdminKeyInput] = useState(() => getStoredAdminKey());
   const [authVersion, setAuthVersion] = useState(0);
@@ -59,7 +60,11 @@ export default function App() {
 
   // Load static metadata (health, policy, redteam) only on mount or API key change.
   useEffect(() => {
-    api.health().then(setHealth).catch(() => null);
+    // Public /health only gives the state; versions and model state need the admin key.
+    const healthRequest: Promise<HealthInfo | HealthDetails> = getStoredAdminKey()
+      ? api.healthDetails().catch(() => api.health())
+      : api.health();
+    healthRequest.then(setHealth).catch(() => null);
     setRedteamError(null);
     Promise.all([api.policy(), api.redteamLatest()])
       .then(([pol, rt]) => {
