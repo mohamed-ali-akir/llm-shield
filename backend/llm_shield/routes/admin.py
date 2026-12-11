@@ -10,10 +10,12 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from llm_shield.config import Settings
+from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.firewall import FirewallEngine
 from llm_shield.metrics import ShieldMetrics
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.storage.audit import AuditEvent, AuditStats, AuditStore, Decision
+from llm_shield.workers import WorkerCheck
 
 
 def build_admin_router(
@@ -21,6 +23,7 @@ def build_admin_router(
     engine: FirewallEngine,
     audit_store: AuditStore,
     verify_admin_key: Callable[..., None],
+    detector: InjectionDetector | None = None,
 ) -> APIRouter:
     """Create an APIRouter grouping all admin and observability endpoints."""
     router = APIRouter(dependencies=[Depends(verify_admin_key)])
@@ -66,11 +69,28 @@ def build_admin_router(
         data: dict[str, Any] = json.loads(cfg.redteam_report_path.read_text(encoding="utf-8"))
         return {"available": True, **data}
 
+    @router.get("/api/v1/health")
+    async def admin_health(request: Request) -> dict[str, Any]:
+        # Details the public /health does not give: model, policy and metrics completeness.
+        worker_check: WorkerCheck = request.app.state.worker_check
+        status = await asyncio.to_thread(worker_check.status)
+        loaded = detector.has_onnx_model if detector is not None else None
+        return {
+            "status": "ok" if loaded is not False and not status.partial else "degraded",
+            "onnx_loaded": loaded,
+            "policy_version": engine.policy.version,
+            "metrics": status.model_dump(),
+        }
+
     @router.get("/metrics")
     async def prometheus_metrics(request: Request) -> Response:
         # Counters are kept by ShieldMetrics (see llm_shield.metrics), not rebuilt from the
         # audit table: the table is purged, the counters must never decrease.
         metrics: ShieldMetrics = request.app.state.metrics
+        worker_check: WorkerCheck = request.app.state.worker_check
+        status = await asyncio.to_thread(worker_check.status)
+        metrics.metrics_partial.set(1 if status.partial else 0)
+        metrics.workers_seen.set(status.workers_seen)
         body, content_type = await asyncio.to_thread(metrics.render)
         return Response(content=body, media_type=content_type)
 

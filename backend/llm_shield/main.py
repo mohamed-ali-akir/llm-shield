@@ -56,6 +56,7 @@ from llm_shield.security import (
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
 from llm_shield.storage.provenance import build_provenance_store
+from llm_shield.workers import WorkerCheck
 
 logger = logging.getLogger("llm_shield.security")
 proxy_logger = logging.getLogger("llm_shield.proxy")
@@ -232,6 +233,10 @@ def create_app(
     metrics = ShieldMetrics()
     audit_store.set_observer(metrics)
     upstream = InstrumentedUpstream(upstream, metrics, cfg.provider)
+    # Several workers without PROMETHEUS_MULTIPROC_DIR: logged now if declared, and checked
+    # again on every /metrics and /api/v1/health call (see llm_shield.workers).
+    worker_check = WorkerCheck(cfg.db_path)
+    worker_check.status()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -241,6 +246,7 @@ def create_app(
             if provider is None:
                 await upstream.aclose()
             provenance.close()
+            worker_check.close()
             audit_store.close()
 
     is_prod = cfg.env == "production"
@@ -269,6 +275,7 @@ def create_app(
     )
     application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
     application.state.metrics = metrics
+    application.state.worker_check = worker_check
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_cors_origins(),
@@ -769,7 +776,9 @@ def create_app(
 
     application.state.engine = engine
     application.state.inspection_gate = inspection_gate
-    application.include_router(build_admin_router(cfg, engine, audit_store, verify_admin_key))
+    application.include_router(
+        build_admin_router(cfg, engine, audit_store, verify_admin_key, detector)
+    )
 
     dist_dir = cfg.frontend_dist_dir
     if dist_dir.exists() and (dist_dir / "index.html").exists():

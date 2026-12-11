@@ -12,7 +12,14 @@ from collections.abc import Awaitable
 from typing import Any, TypeVar
 
 import httpx
-from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest, multiprocess
+from prometheus_client import (
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
 from prometheus_client.exposition import CONTENT_TYPE_LATEST
 from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -114,6 +121,20 @@ class ShieldMetrics:
             "Policy reloads by result (success or error)",
             ["result"],
             registry=reg,
+        )
+        # Set on each scrape from `WorkerCheck` (llm_shield.workers).
+        self.metrics_partial = Gauge(
+            "llm_shield_metrics_partial",
+            "1 when several workers run without PROMETHEUS_MULTIPROC_DIR: this scrape shows "
+            "only the worker that answered it",
+            registry=reg,
+            multiprocess_mode="max",
+        )
+        self.workers_seen = Gauge(
+            "llm_shield_workers_seen",
+            "Live LLM-Shield workers of this machine, as seen in the shared audit database",
+            registry=reg,
+            multiprocess_mode="max",
         )
 
     def observe_http(self, route: str, method: str, status: int, seconds: float) -> None:
