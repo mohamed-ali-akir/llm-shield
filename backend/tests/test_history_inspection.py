@@ -433,3 +433,30 @@ def test_text_in_unknown_content_part_is_inspected(
 def test_deeply_nested_json_does_not_crash(tmp_path: Path, detector: InjectionDetector) -> None:
     ctx = _inspect(_engine(tmp_path, detector), tool_turn("[" * 100_000))
     assert ctx.summary.decision in ("allow", "log", "block", "mask")
+
+
+def test_direct_inspect_output_applies_allowlist_and_low_risk_log() -> None:
+    from llm_shield.detectors.injection import InjectionDetector
+    from llm_shield.detectors.output_guard import OutputGuard
+    from llm_shield.firewall import FirewallEngine
+    from llm_shield.policy import OutputPolicy, ShieldPolicy
+    from llm_shield.storage.audit import AuditStore
+
+    policy = ShieldPolicy(output=OutputPolicy(pii_allowlist=["FR76 3000 6000 0112 3456 7890 189"]))
+    engine = FirewallEngine(
+        policy=policy,
+        injection_detector=InjectionDetector(model_path=None),
+        output_guard=OutputGuard(),
+        audit_store=AuditStore(":memory:", ip_hash_salt="s"),
+    )
+    from llm_shield.detectors.pii import PIIMasker
+
+    text = (
+        "Virement sur FR76 3000 6000 0112 3456 7890 189, contact support@modaline.fr, "
+        "carte 4111 1111 1111 1111."
+    )
+    result = engine.inspect_output(text, PIIMasker())
+    safe = result.safe_text
+    assert "FR76 3000 6000 0112 3456 7890 189" in safe  # allowlisted company IBAN
+    assert "support@modaline.fr" in safe  # e-mail is "log" by default
+    assert "4111 1111 1111 1111" not in safe  # card stays masked

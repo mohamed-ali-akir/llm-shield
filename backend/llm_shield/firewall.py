@@ -64,6 +64,9 @@ def _foreign_pii(
 
     Returns the text, the reasons and whether the response must be blocked.
     """
+    if pii.enabled and not masker.is_output_view:
+        # Same per-type actions and allowlist as the proxy's ResponseGuard, for direct callers.
+        masker = masker.for_output(output.output_pii_actions(), output.pii_allowlist)
     found = masker.mask_foreign(text, output_pii_types(output, pii))
     if not found.entity_counts:
         return text, [], False

@@ -271,17 +271,23 @@ def _assert_only_own_pii(text: str) -> None:
     assert "[EMAIL]" in text and "[IBAN]" in text and "[PHONE]" in text
 
 
+def _masking_policy() -> ShieldPolicy:
+    """A deployment whose model sees customer data: e-mails and phones of others are masked too."""
+    return ShieldPolicy(output=OutputPolicy(pii_actions={"email": "mask", "phone": "mask"}))
+
+
 def test_pii_of_someone_else_is_masked_in_complete_response(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, _masking_policy())
     ctx = _context(engine, USER_TEXT)
-    res = engine.inspect_output(_reply(ctx), ctx.masker, ctx.system_prompts)
-    assert not res.blocked
-    _assert_only_own_pii(res.safe_text)
-    assert "output_pii:email" in res.reasons
+    guard = ResponseGuard(engine, ctx)
+    text, blocked = guard._inspect_text(_reply(ctx))
+    assert not blocked
+    _assert_only_own_pii(text)
+    assert "output_pii:email" in guard.notes
 
 
 def test_pii_of_someone_else_is_masked_in_stream_cut_anywhere(tmp_path: Path) -> None:
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, _masking_policy())
     ctx = _context(engine, USER_TEXT)
     reply = _reply(ctx)
     for size in (1, 3, 7, 40):
@@ -299,15 +305,15 @@ def test_value_sent_unmasked_by_the_user_is_not_masked_back(tmp_path: Path) -> N
 
 def test_output_pii_block_and_log_actions(tmp_path: Path) -> None:
     for action, blocked in (("block", True), ("log", False)):
-        policy = ShieldPolicy()
-        policy.output.pii_action = action  # type: ignore[assignment]
+        policy = ShieldPolicy(output=OutputPolicy(pii_actions={"iban": action, "email": action}))
         engine = _engine(tmp_path, policy)
         ctx = _context(engine, USER_TEXT)
-        res = engine.inspect_output(_reply(ctx), ctx.masker, ctx.system_prompts)
-        assert res.blocked is blocked
-        assert "output_pii:iban" in res.reasons
+        guard = ResponseGuard(engine, ctx)
+        text, was_blocked = guard._inspect_text(_reply(ctx))
+        assert was_blocked is blocked
+        assert "output_pii:iban" in (guard.reasons if blocked else guard.notes)
         if not blocked:
-            assert "marie.martin@exemple.fr" in res.safe_text
+            assert "marie.martin@exemple.fr" in text
 
 
 def test_tool_arguments_keep_values_produced_by_the_model(tmp_path: Path) -> None:
