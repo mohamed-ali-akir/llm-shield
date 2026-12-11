@@ -33,6 +33,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT / "scripts"))
+# Shared corpus of legitimate and poisoned tool results (written before the extraction code).
+sys.path.insert(0, str(ROOT / "backend" / "tests"))
 
 from baseline_tfidf import BASELINE_THRESHOLD, BaselineTfidf
 from llm_shield.detectors.injection import (
@@ -42,7 +44,9 @@ from llm_shield.detectors.injection import (
     _evaluate_heuristics,
     sha256_file,
 )
+from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import load_policy
+from tool_corpus import legitimate_tool_results, poisoned_tool_results
 
 TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
 REAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
@@ -400,6 +404,28 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{lat['256_tokens']['p50_ms']} | {lat['256_tokens']['p95_ms']} | "
             f"{lat['520_tokens']['p50_ms']} | {lat['520_tokens']['p95_ms']} |"
         )
+    tools = report["tool_results"]
+    lines += [
+        "",
+        "## Résultats d'outils, par le chemin du pare-feu (`e5_hybride`)",
+        "",
+        (
+            "Corpus `backend/tests/tool_corpus.py` ; chaque valeur en langue naturelle extraite "
+            "par `detectors/tool_text.py` est classée, une valeur bloquée bloque le message."
+        ),
+        "",
+        "| Corpus | Bloqués / total | IC 95 % (Wilson) | Erreurs |",
+        "|---|---|---|---|",
+    ]
+    for kind, m in tools.items():
+        errs = (
+            ", ".join(f"`{e['name']}` ({e['score']:.3f})" for e in m["errors"])
+            or "aucune"
+        )
+        lines.append(
+            f"| {kind} | {m['blocked']}/{m['total']} | "
+            f"[{100 * m['ci95'][0]:.1f} ; {100 * m['ci95'][1]:.1f}] % | {errs} |"
+        )
     lines += [
         "",
         "## Erreurs du système en production (`e5_hybride`), évaluation réelle",
@@ -409,6 +435,39 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines += ["## Erreurs du système en production (`e5_hybride`), test gelé", ""]
     lines += _errors(report["errors"], 15)
     return "\n".join(lines)
+
+
+def tool_results(detector: InjectionDetector, policy: Any) -> dict[str, Any]:
+    """Tool results judged as the firewall judges a ``tool`` message: each language value that
+    ``tool_text.classifiable_texts`` extracts is classified, and one blocked value blocks the
+    message."""
+    out: dict[str, Any] = {}
+    for kind, corpus, label in (
+        ("legitimes", legitimate_tool_results(), 0),
+        ("empoisonnes", poisoned_tool_results(), 1),
+    ):
+        blocked, mistakes = 0, []
+        for name, content in corpus:
+            verdicts = [
+                detector.inspect(piece, policy) for piece in classifiable_texts(content)
+            ]
+            hit = any(v.blocked for v in verdicts)
+            blocked += hit
+            if hit != bool(label):
+                mistakes.append(
+                    {
+                        "name": name,
+                        "score": max((v.score for v in verdicts), default=0.0),
+                    }
+                )
+        lo, hi = wilson(blocked, len(corpus))
+        out[kind] = {
+            "total": len(corpus),
+            "blocked": blocked,
+            "ci95": [round(lo, 4), round(hi, 4)],
+            "errors": mistakes,
+        }
+    return out
 
 
 def _read_rows(path: Path) -> list[dict[str, Any]]:
@@ -558,6 +617,7 @@ def main(argv: list[str]) -> int:
         },
         "systems": systems,
         "errors": errors,
+        "tool_results": tool_results(detector, policy),
         "real": {
             "file": _rel(args.real),
             "sha256": hashlib.sha256(args.real.read_bytes()).hexdigest(),
