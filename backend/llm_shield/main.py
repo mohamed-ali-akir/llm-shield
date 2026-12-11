@@ -24,7 +24,13 @@ from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
-from llm_shield.firewall import FirewallContext, FirewallEngine, InspectionSummary
+from llm_shield.firewall import (
+    INPUT_NOTES,
+    FirewallContext,
+    FirewallEngine,
+    InspectionSummary,
+    request_definitions,
+)
 from llm_shield.inspection_limits import InspectionGate, InspectionRejected, build_char_budget
 from llm_shield.metrics import HttpMetricsMiddleware, InstrumentedUpstream, ShieldMetrics
 from llm_shield.ollama_compat import (
@@ -34,7 +40,7 @@ from llm_shield.ollama_compat import (
     to_openai_messages,
     to_openai_params,
 )
-from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
 from llm_shield.policy_reload import PolicyReloadMiddleware, PolicyWatcher
 from llm_shield.providers import (
     ChatMessage,
@@ -87,6 +93,12 @@ class OpenAIChatRequest(BaseModel):
         return declared_tool_names(self.tools) + [
             name if isinstance(name := fn.get("name"), str) else "" for fn in self.functions or []
         ]
+
+    def definitions(self) -> list[Any]:
+        """Fields the model reads besides the messages: tool definitions and response schema."""
+        return request_definitions(
+            {**(self.model_extra or {}), "tools": self.tools, "functions": self.functions}
+        )
 
 
 def declared_tool_names(tools: list[JSON] | None) -> list[str]:
@@ -193,6 +205,9 @@ def create_app(
     active_policy = policy or (
         load_policy(cfg.policy_path) if cfg.policy_path.exists() else ShieldPolicy()
     )
+    if cfg.env == "production" and (error := production_choices_error(active_policy)):
+        # Settings dangerous for a RAG application are never left to a default in production.
+        raise RuntimeError(error)
     model_files_present = cfg.model_path.exists() and cfg.model_meta_path.exists()
     if cfg.env == "production" or model_files_present:
         # In production a missing or tampered model stops the start-up (fail closed).
@@ -276,7 +291,12 @@ def create_app(
     )
     application.add_middleware(
         PolicyReloadMiddleware,
-        watcher=PolicyWatcher(cfg.policy_path, cfg.policy_reload_interval_s, metrics=metrics),
+        watcher=PolicyWatcher(
+            cfg.policy_path,
+            cfg.policy_reload_interval_s,
+            metrics=metrics,
+            require_choices=is_prod,
+        ),
     )
     application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
     application.state.metrics = metrics
@@ -373,6 +393,9 @@ def create_app(
             )
         message = "Request too large for LLM-Shield inspection."
         body: dict[str, Any] = {"type": "llm_shield_too_large", "request_id": request_id}
+        # Which limit, the measured value and the configured limit: the client can act on it
+        # (shorten the history, split the document). Not a security detail.
+        body.update(summary.limit_exceeded or {})
         if cfg.expose_block_details_on_proxy:
             body["reasons"] = summary.reasons
         if openai_format:
@@ -426,6 +449,11 @@ def create_app(
             "output_notes": guard.notes,
             "latency_ms": ctx.summary.latency_ms,
         }
+        # What the shield changed in, or let through unread from, the request: the application
+        # needs it (a trimmed history is not the conversation it sent).
+        input_notes = [r for r in ctx.summary.reasons if r in INPUT_NOTES]
+        if input_notes:
+            info["input_notes"] = input_notes
         if ctx.summary.would_block or guard.would_block:
             info["would_block"] = ctx.summary.would_block
             info["output_would_block"] = guard.would_block
@@ -493,6 +521,7 @@ def create_app(
         endpoint: str,
         model: str,
         tool_names: list[str],
+        definitions: list[Any] | None = None,
     ) -> FirewallContext:
         return await _bounded(
             request,
@@ -504,6 +533,7 @@ def create_app(
                 _req_id(request),
                 _client_ip(request),
                 tool_names,
+                definitions,
             ),
             lambda ctx: ctx.inspected_chars,
         )
@@ -584,7 +614,12 @@ def create_app(
     ) -> JSONResponse | StreamingResponse:
         rid = _req_id(request)
         ctx = await _inspect_request(
-            request, req.messages, "/v1/chat/completions", req.model, req.tool_names()
+            request,
+            req.messages,
+            "/v1/chat/completions",
+            req.model,
+            req.tool_names(),
+            req.definitions(),
         )
         if ctx.summary.blocked:
             return _refusal(ctx.summary, rid, openai_format=True)
@@ -654,7 +689,12 @@ def create_app(
         rid = _req_id(request)
         messages = to_openai_messages(req.messages)
         ctx = await _inspect_request(
-            request, messages, "/api/chat", req.model, declared_tool_names(req.tools)
+            request,
+            messages,
+            "/api/chat",
+            req.model,
+            declared_tool_names(req.tools),
+            [*(req.tools or []), *([req.format] if isinstance(req.format, dict) else [])],
         )
         if ctx.summary.blocked:
             return _refusal(ctx.summary, rid, openai_format=False)

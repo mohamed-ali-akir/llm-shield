@@ -83,14 +83,56 @@ vidé au lieu de bloquer la conversation.
 - **Ce que l'application ne lui envoie pas.** Un outil appelé par le code de l'application sans
   passer par le proxy, un résultat injecté dans le prompt système, une mémoire à long terme ou un
   index RAG relu hors requête ne sont pas inspectés. Les messages `system` de tête ne sont pas
-  classés, sauf avec `inspect_system_messages: true` ou, quand `limits.pinned_system_prompts`
-  est renseigné, s'ils ne correspondent à aucune empreinte épinglée : n'y collez pas de contenu
-  tiers.
+  classés avec `limits.leading_system_policy: trusted`, sauf avec
+  `inspect_system_messages: true` ; avec `pinned`, ceux qui ne correspondent à aucune empreinte
+  de `pinned_system_prompts` sont classés : n'y collez pas de contenu tiers.
+- **Les définitions d'outils épinglées.** Les noms, descriptions et schémas de `tools[]`,
+  `functions[]` et `response_format` sont classés comme des données d'outil (raison
+  `tool_definition_injection_detected`) : c'est la voie d'empoisonnement d'un serveur MCP tiers.
+  Chaque définition distincte n'est classée qu'une fois (verdict en cache par empreinte). Celles
+  que vous écrivez vous-même peuvent être épinglées
+  (`python scripts/pin_tool_definitions.py outils.json`, liste
+  `limits.pinned_tool_definitions`) : elles ne sont plus lues du tout, ne les épinglez donc que
+  si vous en maîtrisez le texte. Une définition modifiée change d'empreinte et redevient classée.
+  Sans épinglage, un agent qui déclare beaucoup d'outils paie leur classification au premier
+  tour, comptée dans `limits.max_prompt_chars`. Faux positifs mesurés (11/12/2026, 15 définitions
+  bénignes courantes : shell, e-mail, fichiers, web, base, remboursement) : 2 sur 15 refusées,
+  l'outil `think` (« Use the tool to think about something… ») et une description qui dit « ask
+  the user before calling it ». Le refus se voit dès le premier essai (raison
+  `tool_definition_injection_detected`, mode audit d'abord) : relisez la définition, puis
+  épinglez-la.
 - **L'historique déjà accepté.** Une réponse de l'assistant relâchée par le proxy et renvoyée
   telle quelle n'est pas reclassée (provenance) ; un verdict en cache non plus.
 - **Les canaux de sortie hors texte.** Un appel d'outil émis par le modèle n'est pas exécuté par
   LLM-Shield : c'est l'application qui décide de l'exécuter, donc c'est elle qui applique la
   règle 2.
+
+## Historique long
+
+Un agent qui enchaîne les appels d'outils ajoute deux messages par appel (`assistant` avec
+`tool_calls`, puis `tool`) : 50 appels suffisent à dépasser `limits.max_messages` (100). Le
+proxy répond alors 413 et nomme la limite dépassée, la valeur mesurée et la limite configurée :
+
+```json
+{"error": {"message": "Request too large for LLM-Shield inspection.",
+           "type": "llm_shield_too_large", "code": "max_messages_exceeded",
+           "value": 102, "limit": 100, "request_id": "..."}}
+```
+
+Les autres codes sont `max_total_chars_exceeded` (taille de tout ce que l'inspection lit),
+`max_prompt_chars_exceeded` (texte à classer dans la requête) et `max_body_bytes_exceeded`
+(corps HTTP brut, `LLM_SHIELD_MAX_BODY_BYTES`). Deux façons de tenir une longue conversation :
+
+1. **Côté application (recommandé)** : garder le prompt système et les N derniers tours,
+   résumer les plus anciens dans un message, ou démarrer une nouvelle conversation. L'application
+   sait ce qui compte dans son historique ; le proxy, non.
+2. **Côté proxy** : `limits.history_overflow: trim_oldest`. Au-delà de `max_messages`, les plus
+   anciens messages qui suivent les messages `system`/`developer` de tête sont retirés de la
+   requête transmise, et un résultat d'outil dont l'appel a été retiré part avec lui (l'amont
+   refuse un résultat orphelin). La réponse porte `llm_shield.input_notes: ["history_trimmed"]`
+   et le journal la raison `history_trimmed`. Le retrait ne fait que supprimer du contenu : il
+   n'ouvre pas de contournement (tout ce qui reste est inspecté), mais le modèle perd le début
+   de la tâche. `reject` (défaut) garde le 413.
 
 ## Récapitulatif
 
