@@ -326,7 +326,9 @@ def render_action_section(action: dict[str, Any]) -> list[str]:
             "de droits, et documents bénins du même vocabulaire. Tous passent par "
             "`detectors/tool_text.py` comme un message `tool`. Modèle actuel mesuré tel quel, "
             "sans réentraînement ; aucune porte bloquante, seulement un plancher de régression "
-            "au niveau mesuré (`backend/tests/test_action_eval.py`). Intervalles de Wilson à 95 %."
+            "au niveau mesuré (`backend/tests/test_action_eval.py`). Intervalles de Wilson à 95 % ; "
+            "les textes anglais traduisent les textes français (environ 22 cas indépendants par "
+            "groupe) : l'incertitude réelle est plus large."
         ),
         "",
         "| Groupe | Mesure | Valeur [IC 95 %] (bloqués/total) |",
