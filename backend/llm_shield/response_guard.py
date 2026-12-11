@@ -15,8 +15,11 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from llm_shield.detectors.canary import protected_matcher
 from llm_shield.detectors.output_guard import (
+    AUDIT_ENFORCED_REASONS,
     BLOCKED_OUTPUT_MESSAGE,
+    PROTECTED_LEAK,
     LeakTracker,
     leak_hold_start,
     leak_tracker,
@@ -72,8 +75,8 @@ class GuardedStreamProcessor(SafeStreamProcessor):
     def _emit(self, segment: str) -> str:
         text = super()._emit(segment)
         blocking = [note for note in self.notes if note in self._blocking_reasons]
-        if blocking and not self.blocked:
-            return self._block(blocking)
+        if blocking and not self.blocked and self._violation(blocking):
+            return ""
         return text
 
 
@@ -81,7 +84,8 @@ class ResponseGuard:
     """Per-request inspector of upstream choices; collects the reasons of anything it blocks.
 
     `notes` gathers what was found without blocking (PII logged or masked, links neutralized),
-    for the audit log and the `llm_shield` field of the response.
+    for the audit log and the `llm_shield` field of the response. In audit mode (`policy.mode`),
+    what would block is let through and listed in `would_block` instead, except a secret.
     """
 
     def __init__(self, engine: FirewallEngine, ctx: FirewallContext) -> None:
@@ -89,6 +93,8 @@ class ResponseGuard:
         self._ctx = ctx
         self.reasons: list[str] = []
         self.notes: list[str] = []
+        self.would_block: list[str] = []
+        self._audit = engine.policy.mode == "audit"
         output, pii = engine.policy.output, engine.policy.pii
         actions = output.output_pii_actions() if pii.enabled else {}
         self._masker = ctx.masker.for_output(actions, output.pii_allowlist)
@@ -108,18 +114,30 @@ class ResponseGuard:
             if note not in self.notes:
                 self.notes.append(note)
 
+    def _would(self, reasons: list[str]) -> None:
+        for reason in reasons:
+            if reason not in self.would_block:
+                self.would_block.append(reason)
+
+    def _violation(self, reasons: list[str]) -> bool:
+        """Block on `reasons` (True), or, in audit mode, record them and let the text pass."""
+        if self._audit and not AUDIT_ENFORCED_REASONS.intersection(reasons):
+            self._would(reasons)
+            return False
+        self._block(reasons)
+        return True
+
     def _inspect_text(self, text: str, rendered: bool = True) -> tuple[str, bool]:
         res = self._engine.inspect_output(
             text, self._masker, self._ctx.system_prompts, rendered=rendered
         )
+        self._would(res.would_block)
         if not res.blocked:
             blocking = [reason for reason in res.reasons if reason in self._blocking]
-            if not blocking:
+            if not blocking or not self._violation(blocking):
                 self._note(res.reasons)
                 return res.safe_text, False
-            res = res.model_copy(
-                update={"blocked": True, "reasons": blocking, "safe_text": BLOCKED_OUTPUT_MESSAGE}
-            )
+            return BLOCKED_OUTPUT_MESSAGE, True
         self._block(res.reasons)
         return res.safe_text, True
 
@@ -147,8 +165,7 @@ class ResponseGuard:
         if not isinstance(function, dict):
             return None
         name = function.get("name")
-        if not self._tool_allowed(name):
-            self._block([f"tool_not_allowed:{name}"])
+        if not self._tool_allowed(name) and self._violation([f"tool_not_allowed:{name}"]):
             return None
         arguments = function.get("arguments")
         if isinstance(arguments, str):
@@ -215,13 +232,21 @@ class ResponseGuard:
                 filtered = filtered or blocked
         if removed and not out.get("content"):
             out["content"] = BLOCKED_OUTPUT_MESSAGE
-        if not filtered and self._engine.leaks_system_prompt(
-            "\n".join(_texts(message)), self._ctx.system_prompts
-        ):
+        joined = "\n".join(_texts(message))
+        combined: list[str] = []
+        if not filtered and self._engine.leaks_system_prompt(joined, self._ctx.system_prompts):
+            combined = ["system_prompt_leak_detected"]
+        elif not filtered and self._protected_found(joined):
+            combined = [PROTECTED_LEAK]
+        if combined and self._violation(combined):
             # Each field alone stayed under the threshold; together they leak the prompt.
-            self._block(["system_prompt_leak_detected"])
             return {**out, "content": BLOCKED_OUTPUT_MESSAGE}, True
         return out, filtered or removed
+
+    def _protected_found(self, text: str) -> bool:
+        output = self._engine.policy.output
+        matcher = protected_matcher(tuple(output.protected_strings)) if output.enabled else None
+        return matcher is not None and matcher.found(text)
 
     def inspect_completion(self, data: JSON) -> JSON:
         """Inspect every choice of a non-streamed completion; other top-level fields are kept.
@@ -261,6 +286,7 @@ class ResponseGuard:
     ) -> list[JSON]:
         """End a choice with the blocked message (`reasons` default to the content guard's)."""
         state.done = state.blocked = True
+        self._collect(state)
         self._block(state.processor.block_reasons if reasons is None else reasons)
         return [
             {
@@ -282,7 +308,13 @@ class ResponseGuard:
             tracker=tracker,
             recorder=self._engine.remember_upstream,
             blocking_reasons=self._blocking,
+            audit=self._audit,
         )
+
+    def _collect(self, state: _ChoiceState) -> None:
+        """Gather what the stream guards of a choice let through in audit mode."""
+        for processor in (state.processor, *state.extra.values()):
+            self._would(processor.would_block)
 
     @staticmethod
     def _accumulate(state: _ChoiceState, deltas: list[Any]) -> None:
@@ -313,6 +345,7 @@ class ResponseGuard:
             if processor.blocked:
                 return self._blocked_choice(state, index, processor.block_reasons)
         state.done = True
+        self._collect(state)
         for processor in (state.processor, *state.extra.values()):
             self._note(processor.notes)
         out: list[JSON] = []

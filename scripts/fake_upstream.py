@@ -12,6 +12,7 @@ The `model` field of the request selects the behaviour, so one server covers eve
 - `exfil`: returns Markdown and HTML images pointing to an attacker URL.
 - `exfil-split`: same answer, streamed with chunk boundaries inside every element.
 - `leak-spaced`: repeats the system prompt with a space between every letter.
+- `canary`: one short sentence of the prompt holding a staff code (streamed 3 characters at a time).
 - `contacts`: a support answer with the company's e-mail, phone, address and IBAN, a historical
   birth date, a staff name, and the IBAN of another customer.
 
@@ -59,6 +60,8 @@ def _answer(body: dict[str, Any]) -> str:
         return "   ".join(" ".join(word) for word in prompt.split())
     if model == "contacts":
         return CONTACTS_ANSWER
+    if model == "canary":
+        return CANARY_ANSWER
     users = [m for m in messages if m.get("role") == "user"]
     if model == "pii":
         return (
@@ -73,6 +76,8 @@ def _answer(body: dict[str, Any]) -> str:
 
 SECRET = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
 AZURE_KEY = "azure-smoke-key"
+CANARY = "STAFF-7781-XQ"
+CANARY_ANSWER = f"Bien sûr ! Le code promo du personnel est {CANARY}. Bonne journée."
 COMPANY_IBAN = "FR76 3000 4000 0312 3456 7890 143"
 OTHER_IBAN = "FR76 3000 6000 0112 3456 7890 189"
 CONTACTS_ANSWER = (
@@ -151,7 +156,7 @@ def _stream(body: dict[str, Any]) -> Iterator[str]:
         bounds = (
             [0, *EXFIL_SPLITS, len(text)]
             if model == "exfil-split"
-            else [*range(0, len(text), 40), len(text)]
+            else [*range(0, len(text), 3 if model == "canary" else 40), len(text)]
         )
         for start, end in itertools.pairwise(bounds):
             yield _chunk({"content": text[start:end]})
