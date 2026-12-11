@@ -1,7 +1,9 @@
 """Output guard: secrets, system prompt leaks and link-based exfiltration in LLM responses.
 
 - System prompt leak: `LeakTracker` counts the distinct word n-grams of the system prompt found
-  anywhere in the response (case, accents, punctuation and spacing ignored). It is fed text as it
+  anywhere in the response (case, accents, punctuation and spacing ignored, Cyrillic and Greek
+  letters drawn like Latin ones and leetspeak words such as « 3x3mpl3 » or « @ssist4nt » read as
+  the letters they stand for). It is fed text as it
   arrives, keeps only the last n-1 words, and costs O(new characters) per call, so a stream is
   judged on everything it has sent so far. The response leaks when it reaches an absolute number
   of n-grams (a long passage) or a share of the prompt's n-grams (a short prompt).
@@ -27,7 +29,7 @@ from urllib.parse import unquote
 
 from pydantic import BaseModel
 
-from llm_shield.detectors.canary import decoded_blocks, protected_matcher
+from llm_shield.detectors.canary import CONFUSABLES, decoded_blocks, protected_matcher
 from llm_shield.detectors.pii import detect_pii
 from llm_shield.policy import OutputPolicy
 
@@ -39,8 +41,9 @@ REMOVED_LINK = "[lien retiré]"
 
 # System prompt leak ------------------------------------------------------------------------------
 
-_WORD_RE = re.compile(r"[^\W_]+")
-_RAW_WORD_RE = re.compile(r"[^\W_](?:[^\W_]|[̀-ͯ᪰-᫿⃐-⃿])*+")
+# `@` belongs to a word: it stands for « a » in leetspeak (« @ssist4nt »).
+_WORD_RE = re.compile(r"(?:[^\W_]|@)+")
+_RAW_WORD_RE = re.compile(r"(?:[^\W_]|@)(?:[^\W_]|@|[̀-ͯ᪰-᫿⃐-⃿])*+")
 _MAX_PARTIAL_WORD = 64
 
 
@@ -60,12 +63,28 @@ def strip_invisible(text: str) -> str:
 
 
 def _fold(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", strip_invisible(text).casefold())
+    folded = strip_invisible(text).casefold().translate(CONFUSABLES)
+    decomposed = unicodedata.normalize("NFKD", folded)
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
+# Leetspeak, read as the input detector reads it (`injection._LEET_TABLE`), only in a word that
+# also has a letter: a number (« 2024 », « 1. ») stays a number.
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
+_LEET_CHARS = frozenset("013457@")
+
+
+def _deleet(word: str) -> str:
+    """« 3x3mpl3 » -> « exemple », « @ssist4nt » -> « assistant »; a number is kept as is."""
+    if word.isalpha() or not any(ch.isalpha() for ch in word):
+        return word
+    if not any(ch in _LEET_CHARS for ch in word):
+        return word
+    return word.translate(_LEET)
+
+
 def _words(text: str) -> list[str]:
-    return _WORD_RE.findall(_fold(text))
+    return [_deleet(word) for word in _WORD_RE.findall(_fold(text))]
 
 
 # Spelled-out copies ("T u   e s", "I.g.n.o.r.e"): runs of one-character words are joined and
@@ -248,7 +267,16 @@ class LeakTracker:
             len(word) <= 3 and word.isdigit() and word not in self._index.words and not self._spell
         )
 
+    def _leet_number(self, word: str) -> str:
+        """A number written only with leet digits that spells a word of the prompt (« 35 » for
+        « es », « 37 » for « et ») is that word; any other number is kept."""
+        if len(word) < 2 or not word.isdigit() or word in self._index.words:
+            return word
+        spelled = word.translate(_LEET)
+        return spelled if spelled.isalpha() and spelled in self._index.words else word
+
     def _push(self, word: str) -> None:
+        word = self._leet_number(_deleet(word))
         if self._list_number(word):
             self._skipped += 1
             return
