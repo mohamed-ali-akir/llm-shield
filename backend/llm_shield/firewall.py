@@ -63,6 +63,12 @@ def _verdict_key(policy_key: str, kind: str, text: str) -> str:
     return hashlib.sha256(f"{policy_key}\x00{kind}\x00{text}".encode()).hexdigest()
 
 
+# One piece to classify: (kind, text, verdict cache key, cached verdict or None).
+_Unit = tuple[str, str, str, InjectionResult | None]
+# Pieces of each selected message, by message index.
+_Plan = list[tuple[int, list[_Unit]]]
+
+
 def output_pii_types(output: OutputPolicy, pii: PIIPolicy) -> set[PIIEntityType]:
     """Entity types masked in responses when they do not come from the request."""
     if not pii.enabled or output.pii_action == "allow":
@@ -696,77 +702,80 @@ class FirewallEngine:
             units += [("extra", piece) for piece in classifiable_texts(extra_text, None)]
         return units
 
-    def _classify(self, kind: str, text: str, policy_key: str) -> tuple[InjectionResult, int]:
-        """Classify one text, reusing the verdict of an identical text seen recently.
+    def _cached_verdict(self, key: str) -> InjectionResult | None:
+        """Verdict of an identical text seen recently, if the cache still holds it.
 
         The cache is the memory of what the firewall already accepted or refused: a history
-        message classified on an earlier turn is not classified again. Also returns the number of
-        characters sent to the detector (0 for a cached verdict).
+        message classified on an earlier turn is not classified again.
         """
-        key = _verdict_key(policy_key, kind, text)
         with self._verdict_lock:
             cached = self._verdicts.get(key)
             if cached is not None:
                 self._verdicts.move_to_end(key)
-                return cached, 0
+            return cached
+
+    def _classify(self, text: str, key: str) -> InjectionResult:
+        """Send one text to the detector and remember its verdict."""
         result = self.injection_detector.inspect(text, self.policy.injection)
         with self._verdict_lock:
             self._verdicts[key] = result
             if len(self._verdicts) > _VERDICT_CACHE_SIZE:
                 self._verdicts.popitem(last=False)
-        return result, len(text)
+        return result
 
     def clear_verdict_cache(self) -> None:
         """Forget cached verdicts (call after a policy or model change)."""
         with self._verdict_lock:
             self._verdicts.clear()
 
-    def _plan_injection(
-        self, messages: list[ChatMessage]
-    ) -> tuple[list[tuple[int, list[tuple[str, str]]]], int]:
+    def _plan_injection(self, messages: list[ChatMessage]) -> tuple[_Plan, int]:
         """Pieces to classify per selected message, and the characters still to classify.
 
         What `_message_units` skips (operator prompt, assistant replies released from the
         upstream) and pieces with a cached verdict cost nothing: the second value is what
-        `limits.max_prompt_chars` bounds, before anything is sent to the detector.
+        `limits.max_prompt_chars` bounds, before anything is sent to the detector. The cached
+        verdicts are kept in the plan, so a verdict evicted in the meantime is not classified
+        beyond that bound.
         """
+        # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
         policy_key = self.policy.injection.model_dump_json()
         last = len(messages) - 1
-        plan: list[tuple[int, list[tuple[str, str]]]] = []
+        plan: _Plan = []
         pending: set[str] = set()
         pending_chars = 0
         for index in self._selected_indices(messages):
             msg = messages[index]
-            units = self._message_units(msg, msg.role == "assistant" and index == last)
-            plan.append((index, units))
-            for kind, text in units:
+            units: list[_Unit] = []
+            for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
                 key = _verdict_key(policy_key, kind, text)
-                if key in pending:
-                    continue
-                with self._verdict_lock:
-                    cached = key in self._verdicts
-                if not cached:
+                cached = self._cached_verdict(key)
+                units.append((kind, text, key, cached))
+                if cached is None and key not in pending:
                     pending.add(key)
                     pending_chars += len(text)
+            plan.append((index, units))
         return plan, pending_chars
 
-    def _inspect_injection(
-        self, plan: list[tuple[int, list[tuple[str, str]]]]
-    ) -> tuple[dict[int, InjectionResult], int]:
+    def _inspect_injection(self, plan: _Plan) -> tuple[dict[int, InjectionResult], int]:
         """Classify each piece of each planned message; worst result per message index.
 
-        Also returns the number of characters sent to the detector (cached verdicts excluded).
+        Only the pieces the plan counted are sent to the detector, each distinct text once. Also
+        returns the number of characters sent to the detector (cached verdicts excluded).
         """
         verdicts: dict[int, InjectionResult] = {}
         classified_chars = 0
-        # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
-        policy_key = self.policy.injection.model_dump_json()
+        fresh: dict[str, InjectionResult] = {}
         for index, units in plan:
             worst: InjectionResult | None = None
             latency_ms = 0.0
             truncated = False
-            for kind, text in units:
-                result, chars = self._classify(kind, text, policy_key)
+            for _kind, text, key, cached in units:
+                chars = 0
+                result = cached if cached is not None else fresh.get(key)
+                if result is None:
+                    result = self._classify(text, key)
+                    fresh[key] = result
+                    chars = len(text)
                 classified_chars += chars
                 latency_ms += result.latency_ms
                 truncated = truncated or result.truncated
@@ -829,17 +838,15 @@ class FirewallEngine:
 
         # 1. Structural limits, allowed_models, and client system-role policy (short-circuit!)
         # Two size limits: the whole request (structural, cheap to count), then the text the
-        # detector would actually classify (cost), computed only for a request of sane size.
+        # detector would actually classify (cost), planned only for a request that nothing else
+        # refuses. Size limits bound resources: they apply in audit mode too.
         limits = self.policy.limits
-        plan: list[tuple[int, list[tuple[str, str]]]] | None = None
+        audit = self.policy.mode == "audit"
+        plan: _Plan | None = None
         if len(messages) > limits.max_messages:
             reasons.append("max_messages_exceeded")
         if sum(_inspectable_chars(m) for m in messages) > limits.max_total_chars:
             reasons.append("max_total_chars_exceeded")
-        else:
-            plan, pending_chars = self._plan_injection(messages)
-            if pending_chars > limits.max_prompt_chars:
-                reasons.append("max_prompt_chars_exceeded")
         if self.policy.limits.allowed_models and model not in self.policy.limits.allowed_models:
             reasons.append(f"model_not_allowed:{model}")
         if not self.policy.limits.allow_client_system_role and any(
@@ -851,9 +858,15 @@ class FirewallEngine:
             for name in tool_names or []:
                 if name not in allowed_tools and f"tool_not_allowed:{name}" not in reasons:
                     reasons.append(f"tool_not_allowed:{name}")
+        size_refused = any(reason in SIZE_REASONS for reason in reasons)
+        if not size_refused and (audit or not reasons):
+            plan, pending_chars = self._plan_injection(messages)
+            if pending_chars > limits.max_prompt_chars:
+                reasons.append("max_prompt_chars_exceeded")
+                size_refused = True
 
         structural = list(reasons)
-        if reasons and self.policy.mode == "enforce":
+        if reasons and (not audit or size_refused):
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
             empty_inj = InjectionResult(
                 score=0.0,
@@ -874,7 +887,9 @@ class FirewallEngine:
                 pii_counts={},
                 sanitized_prompt="[BLOCKED: structural limit]",
                 latency_ms=elapsed_ms,
-                too_large=all(reason in SIZE_REASONS for reason in reasons),
+                # In audit mode only the size limits refuse: the other reasons are not enforced.
+                too_large=size_refused
+                and (audit or all(reason in SIZE_REASONS for reason in reasons)),
             )
             audit_event = (
                 self.audit_store.record(
@@ -953,7 +968,7 @@ class FirewallEngine:
                 sanitized_messages.append(msg)
 
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
-        if plan is None:  # audit mode past the structural size limit
+        if plan is None:  # planned in step 1 whenever the request gets this far
             plan, _ = self._plan_injection(messages)
         verdicts, inspected_chars = self._inspect_injection(plan)
         partially_inspected = False

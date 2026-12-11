@@ -250,3 +250,81 @@ def test_cost_limit_counts_only_classified_text(tmp_path: Path) -> None:
     assert ctx.summary.blocked
     assert ctx.summary.too_large
     assert ctx.summary.reasons == ["max_prompt_chars_exceeded"]
+
+
+def _engine(tmp_path: Path, policy: ShieldPolicy | None = None) -> FirewallEngine:
+    return FirewallEngine(
+        policy or ShieldPolicy(),
+        InjectionDetector(model_path=None),
+        OutputGuard(),
+        AuditStore(tmp_path / "a.db"),
+    )
+
+
+LONG_TEXT = "Voici le compte rendu de la réunion de lundi. " * 450  # ~21 000 characters
+
+
+def test_duplicated_texts_are_counted_and_classified_once(tmp_path: Path) -> None:
+    engine = _engine(tmp_path)
+    text = "Compte rendu de la réunion de lundi, à relire avant jeudi. " * 200  # ~11 800
+    messages = [ChatMessage(role="user", content=text) for _ in range(6)]
+    ctx = engine.inspect_messages(messages, "/v1/chat/completions", "demo")
+    assert not ctx.summary.too_large, ctx.summary.reasons
+    assert ctx.inspected_chars == len(text)
+
+
+def test_a_verdict_evicted_after_planning_is_not_classified(tmp_path: Path) -> None:
+    """The plan keeps the cached verdicts: the cost bound holds even if the cache is cleared."""
+    engine = _engine(tmp_path)
+    seen = "Ancien message déjà vérifié au tour précédent. " * 300  # ~14 000
+    engine.inspect_messages([ChatMessage(role="user", content=seen)], "/v1/x", "demo")
+    question = "Nouvelle question courte."
+    messages = [ChatMessage(role="user", content=seen), ChatMessage(role="user", content=question)]
+    original = engine._plan_injection
+
+    def plan_then_evict(msgs: list[ChatMessage]) -> Any:
+        result = original(msgs)
+        engine.clear_verdict_cache()
+        return result
+
+    engine._plan_injection = plan_then_evict  # type: ignore[method-assign]
+    ctx = engine.inspect_messages(messages, "/v1/chat/completions", "demo")
+    assert ctx.inspected_chars == len(question)
+
+
+def test_size_limits_apply_in_audit_mode(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, ShieldPolicy(mode="audit"))
+    ctx = engine.inspect_messages(
+        [ChatMessage(role="user", content=LONG_TEXT)], "/v1/chat/completions", "demo"
+    )
+    assert ctx.summary.blocked
+    assert ctx.summary.too_large
+    assert ctx.inspected_chars == 0
+
+
+def test_size_plus_a_policy_refusal_keeps_the_403(tmp_path: Path) -> None:
+    policy = ShieldPolicy()
+    policy.limits.allowed_tools = ["search_orders"]
+    engine = _engine(tmp_path, policy)
+    ctx = engine.inspect_messages(
+        [ChatMessage(role="user", content=LONG_TEXT)],
+        "/v1/chat/completions",
+        "demo",
+        tool_names=["refund"],
+    )
+    assert ctx.summary.blocked
+    assert not ctx.summary.too_large
+    assert ctx.summary.reasons == ["tool_not_allowed:refund"]  # refused before any planning
+
+
+def test_streamed_request_too_large_gets_413_and_inspect_reports_it(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    body = {"model": "demo", "messages": [{"role": "user", "content": LONG_TEXT}], "stream": True}
+    resp = client.post("/v1/chat/completions", json=body)
+    assert resp.status_code == 413
+    assert resp.json()["error"]["type"] == "llm_shield_too_large"
+    resp = client.post("/api/v1/inspect", json={"prompt": LONG_TEXT, "run_completion": False})
+    assert resp.status_code == 200
+    inspection = resp.json()["inspection"]
+    assert inspection["too_large"]
+    assert inspection["reasons"] == ["max_prompt_chars_exceeded"]

@@ -13,8 +13,9 @@ limits:
   max_prompt_chars: 16000
   # Limite structurelle : tout ce que l'inspection peut lire, historique et prompt système compris.
   # Une conversation de support de 30 tours avec un prompt de 5 000 caractères pèse ~55 000.
+  # Borne aussi le travail hors classifieur (masquage des PII), que le budget par clé ne compte pas.
   # Au-delà : 413 llm_shield_too_large. LLM_SHIELD_MAX_BODY_BYTES borne aussi le corps brut.
-  max_total_chars: 200000
+  max_total_chars: 100000
   max_messages: 100
   max_output_tokens: 4096
   allow_client_system_role: true
