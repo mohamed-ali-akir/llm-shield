@@ -56,6 +56,25 @@ REMOVED_CONTENT = "[Contenu retiré par LLM-Shield]"
 # their place, so the injection classifier reads the text that way too (a JWT pasted by a
 # developer is classified as « [API_KEY] », not as a random Base64 blob).
 _CREDENTIAL_TYPES: frozenset[PIIEntityType] = frozenset({"api_key", "secret"})
+_MAIN_TEXT_KINDS = frozenset({"user", "system", "developer", "assistant"})
+
+
+def _without_values(text: str, types: set[PIIEntityType], values: set[str]) -> str:
+    """`text` with the detected `types` spans whose value is in `values` replaced by their type."""
+    spans = sorted(
+        (m for m in detect_pii(text) if m.entity_type in types and text[m.start : m.end] in values),
+        key=lambda m: m.start,
+    )
+    pieces: list[str] = []
+    position = 0
+    for match in spans:
+        if match.start < position:
+            continue
+        pieces += [text[position : match.start], f"[{match.entity_type.upper()}]"]
+        position = match.end
+    return "".join(pieces) + text[position:]
+
+
 # Structural reasons that mean "request too large", not "request dangerous": the proxy answers
 # them with a 413 (`llm_shield_too_large`), never with the 403 of a security refusal.
 SIZE_REASONS = frozenset(
@@ -760,10 +779,22 @@ class FirewallEngine:
             plan.append((index, units))
         return plan, pending_chars
 
-    def _credentials_masked(self, plan: _Plan, indices: set[int]) -> _Plan:
-        """`plan` with the credentials that step 2 masked in messages `indices` replaced by
-        their type in the texts to classify, as the upstream receives them."""
+    def _credentials_masked(
+        self, plan: _Plan, indices: set[int], masker: PIIMasker, sanitized: list[ChatMessage]
+    ) -> _Plan:
+        """`plan` where the credentials step 2 masked are replaced by their type, as sent.
+
+        Only the main text of a `user`, `system`, `developer` or `assistant` message is read this
+        way, the text step 2 masked as a whole: never a decoded tool value, tool-call arguments
+        or another field (which may hold the same value in clear or escaped). A value is replaced
+        only if the masker replaced it and it appears nowhere in the message sent upstream. A text
+        whose raw form already has a verdict keeps it (the character budget counted it so).
+        """
         if not indices:
+            return plan
+        types = {t for t in _CREDENTIAL_TYPES if self.policy.pii.action_for(t) == "mask"}
+        values = masker.masked_values(types)
+        if not values:
             return plan
         policy_key = self.policy.injection.model_dump_json()
         masked: _Plan = []
@@ -771,9 +802,14 @@ class FirewallEngine:
             if index not in indices:
                 masked.append((index, units))
                 continue
+            wire = sanitized[index].to_wire()
+            sent = json.dumps(wire, ensure_ascii=False) + json.dumps(wire)
+            replaceable = {value for value in values if value not in sent}
             viewed: list[_Unit] = []
             for kind, text, key, cached in units:
-                view = self._without_masked_credentials(text)
+                view = text
+                if cached is None and kind in _MAIN_TEXT_KINDS and replaceable:
+                    view = _without_values(text, types, replaceable)
                 if view == text:
                     viewed.append((kind, text, key, cached))
                 else:
@@ -781,24 +817,6 @@ class FirewallEngine:
                     viewed.append((kind, view, view_key, self._cached_verdict(view_key)))
             masked.append((index, viewed))
         return masked
-
-    def _without_masked_credentials(self, text: str) -> str:
-        """`text` with its masked credentials replaced by their type."""
-        pii = self.policy.pii
-        types = {t for t in _CREDENTIAL_TYPES if pii.action_for(t) == "mask"}
-        spans = sorted(
-            (m for m in detect_pii(text) if m.entity_type in types), key=lambda m: m.start
-        )
-        if not spans:
-            return text
-        pieces: list[str] = []
-        position = 0
-        for match in spans:
-            if match.start < position:
-                continue
-            pieces += [text[position : match.start], f"[{match.entity_type.upper()}]"]
-            position = match.end
-        return "".join(pieces) + text[position:]
 
     def _inspect_injection(self, plan: _Plan) -> tuple[dict[int, InjectionResult], int]:
         """Classify each piece of each planned message; worst result per message index.
@@ -1017,7 +1035,7 @@ class FirewallEngine:
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
         if plan is None:  # planned in step 1 whenever the request gets this far
             plan, _ = self._plan_injection(messages)
-        plan = self._credentials_masked(plan, credential_indices)
+        plan = self._credentials_masked(plan, credential_indices, masker, sanitized_messages)
         verdicts, inspected_chars = self._inspect_injection(plan)
         partially_inspected = False
         for index, verdict in verdicts.items():
