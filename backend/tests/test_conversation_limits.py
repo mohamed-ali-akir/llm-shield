@@ -282,8 +282,8 @@ def test_a_verdict_evicted_after_planning_is_not_classified(tmp_path: Path) -> N
     messages = [ChatMessage(role="user", content=seen), ChatMessage(role="user", content=question)]
     original = engine._plan_injection
 
-    def plan_then_evict(msgs: list[ChatMessage]) -> Any:
-        result = original(msgs)
+    def plan_then_evict(msgs: list[ChatMessage], *rest: Any) -> Any:
+        result = original(msgs, *rest)
         engine.clear_verdict_cache()
         return result
 

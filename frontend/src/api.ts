@@ -29,10 +29,19 @@ export const setStoredProxyKey = (key: string): void => writeSession(PROXY_KEY_S
 export const getStoredAdminKey = (): string => readSession(ADMIN_KEY_STORAGE);
 export const setStoredAdminKey = (key: string): void => writeSession(ADMIN_KEY_STORAGE, key);
 
+/** Public `/health`: only the service state. */
 export interface HealthInfo {
   status: string;
-  onnx_loaded: boolean;
+}
+
+/** Admin `/api/v1/health/details`: version, environment, provider, policy and model state. */
+export interface HealthDetails extends HealthInfo {
+  version: string;
+  env: string;
+  provider: string;
   policy_version: string;
+  policy_mode: string;
+  onnx_loaded: boolean;
 }
 
 export interface PIIMatch {
@@ -238,6 +247,7 @@ async function fetchJson<T>(url: string, scope: AuthScope, init?: RequestInit): 
 
 export const api = {
   health: () => fetchJson<HealthInfo>('/health', 'proxy'),
+  healthDetails: () => fetchJson<HealthDetails>('/api/v1/health/details', 'admin'),
   inspect: (prompt: string, runCompletion: boolean) =>
     fetchJson<InspectResponse>('/api/v1/inspect', 'proxy', {
       method: 'POST',

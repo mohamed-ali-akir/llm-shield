@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, TypeVar
 
 import httpx
@@ -23,7 +25,13 @@ from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
-from llm_shield.firewall import FirewallContext, FirewallEngine, InspectionSummary
+from llm_shield.firewall import (
+    INPUT_NOTES,
+    FirewallContext,
+    FirewallEngine,
+    InspectionSummary,
+    request_definitions,
+)
 from llm_shield.inspection_limits import InspectionGate, InspectionRejected, build_char_budget
 from llm_shield.metrics import HttpMetricsMiddleware, InstrumentedUpstream, ShieldMetrics
 from llm_shield.ollama_compat import (
@@ -33,7 +41,7 @@ from llm_shield.ollama_compat import (
     to_openai_messages,
     to_openai_params,
 )
-from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
 from llm_shield.policy_reload import PolicyReloadMiddleware, PolicyWatcher
 from llm_shield.providers import (
     ChatMessage,
@@ -56,6 +64,7 @@ from llm_shield.security import (
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
 from llm_shield.storage.provenance import build_provenance_store
+from llm_shield.workers import WorkerCheck
 
 logger = logging.getLogger("llm_shield.security")
 proxy_logger = logging.getLogger("llm_shield.proxy")
@@ -85,6 +94,12 @@ class OpenAIChatRequest(BaseModel):
         return declared_tool_names(self.tools) + [
             name if isinstance(name := fn.get("name"), str) else "" for fn in self.functions or []
         ]
+
+    def definitions(self) -> list[Any]:
+        """Fields the model reads besides the messages: tool definitions and response schema."""
+        return request_definitions(
+            {**(self.model_extra or {}), "tools": self.tools, "functions": self.functions}
+        )
 
 
 def declared_tool_names(tools: list[JSON] | None) -> list[str]:
@@ -144,9 +159,17 @@ def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) ->
 def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     """Map an upstream failure to the status and OpenAI error object returned to the client.
 
-    A 4xx from the upstream is the client's fault and is relayed with its status; a 5xx, a broken
-    connection or an unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
+    An error status from the upstream is relayed as is: a 4xx with the upstream's OpenAI error
+    fields, a 5xx with a generic message (its body may be an HTML page). A broken connection or an
+    unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
     """
+    if isinstance(exc, UpstreamStatusError) and 500 <= exc.status_code < 600:
+        return exc.status_code, {
+            "error": {
+                "message": f"Upstream LLM error (HTTP {exc.status_code}).",
+                "type": "upstream_error",
+            }
+        }
     if isinstance(exc, UpstreamStatusError) and 400 <= exc.status_code < 500:
         error: JSON = {
             "message": f"Upstream LLM rejected the request (HTTP {exc.status_code}).",
@@ -168,6 +191,54 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     return 502, {"error": {"message": "Upstream LLM error", "type": "bad_gateway"}}
 
 
+UPSTREAM_STATUS_HEADER = "X-LLM-Shield-Upstream-Status"
+_RETRY_AFTER_STATUSES = frozenset({429, 503})
+# Longest wait relayed to a client (one day): a larger `Retry-After` is dropped.
+MAX_RETRY_AFTER_S = 86_400
+
+
+def _valid_retry_after(value: str | None, now: float | None = None) -> str | None:
+    """The upstream `Retry-After` value if it is a delay in seconds or an HTTP date, at most
+    `MAX_RETRY_AFTER_S` ahead (a date already past is relayed: it means "now")."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit() and len(value) <= 9:
+        return value if int(value) <= MAX_RETRY_AFTER_S else None
+    if len(value) <= 64 and value.isascii() and value.isprintable():
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if when.tzinfo is None:
+            return None
+        if when.timestamp() - (time.time() if now is None else now) > MAX_RETRY_AFTER_S:
+            return None
+        return value
+    return None
+
+
+def upstream_failure_headers(exc: Exception) -> dict[str, str]:
+    """Headers of an error response caused by the upstream.
+
+    `X-LLM-Shield-Upstream-Status` tells an upstream failure from a refusal of the shield itself:
+    the upstream HTTP status, `timeout`, or `error` (unreachable, broken or invalid answer). The
+    upstream `Retry-After` (checked and bounded) and `x-ratelimit-*` counters are relayed on 429
+    and 503.
+    """
+    if isinstance(exc, UpstreamStatusError):
+        headers = {UPSTREAM_STATUS_HEADER: str(exc.status_code)}
+        if exc.status_code in _RETRY_AFTER_STATUSES:
+            headers.update(exc.rate_limit_headers)
+            retry_after = _valid_retry_after(exc.retry_after)
+            if retry_after:
+                headers["Retry-After"] = retry_after
+        return headers
+    if isinstance(exc, httpx.TimeoutException):
+        return {UPSTREAM_STATUS_HEADER: "timeout"}
+    return {UPSTREAM_STATUS_HEADER: "error"}
+
+
 def create_app(
     settings: Settings | None = None,
     provider: UpstreamProvider | None = None,
@@ -178,6 +249,9 @@ def create_app(
     active_policy = policy or (
         load_policy(cfg.policy_path) if cfg.policy_path.exists() else ShieldPolicy()
     )
+    if cfg.env == "production" and (error := production_choices_error(active_policy)):
+        # Settings dangerous for a RAG application are never left to a default in production.
+        raise RuntimeError(error)
     model_files_present = cfg.model_path.exists() and cfg.model_meta_path.exists()
     if cfg.env == "production" or model_files_present:
         # In production a missing or tampered model stops the start-up (fail closed).
@@ -219,15 +293,24 @@ def create_app(
     metrics = ShieldMetrics()
     audit_store.set_observer(metrics)
     upstream = InstrumentedUpstream(upstream, metrics, cfg.provider)
+    # Several workers without PROMETHEUS_MULTIPROC_DIR: logged now if declared, and checked
+    # again on every /metrics and /api/v1/health call (see llm_shield.workers).
+    worker_check = WorkerCheck(cfg.db_path)
+    worker_check.status()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        heartbeat = asyncio.create_task(worker_check.run_heartbeat())
         try:
             yield
         finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
             if provider is None:
                 await upstream.aclose()
             provenance.close()
+            worker_check.close()
             audit_store.close()
 
     is_prod = cfg.env == "production"
@@ -252,10 +335,16 @@ def create_app(
     )
     application.add_middleware(
         PolicyReloadMiddleware,
-        watcher=PolicyWatcher(cfg.policy_path, cfg.policy_reload_interval_s, metrics=metrics),
+        watcher=PolicyWatcher(
+            cfg.policy_path,
+            cfg.policy_reload_interval_s,
+            metrics=metrics,
+            require_choices=is_prod,
+        ),
     )
     application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
     application.state.metrics = metrics
+    application.state.worker_check = worker_check
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_cors_origins(),
@@ -348,6 +437,9 @@ def create_app(
             )
         message = "Request too large for LLM-Shield inspection."
         body: dict[str, Any] = {"type": "llm_shield_too_large", "request_id": request_id}
+        # Which limit, the measured value and the configured limit: the client can act on it
+        # (shorten the history, split the document). Not a security detail.
+        body.update(summary.limit_exceeded or {})
         if cfg.expose_block_details_on_proxy:
             body["reasons"] = summary.reasons
         if openai_format:
@@ -365,7 +457,7 @@ def create_app(
         )
         if not openai_format:
             body = {"error": body["error"]["message"]}
-        return JSONResponse(status_code=status, content=body)
+        return JSONResponse(status_code=status, content=body, headers=upstream_failure_headers(exc))
 
     async def _mark_output_blocked(ctx: FirewallContext, guard: ResponseGuard) -> None:
         """Record a blocked output in the audit log; log the findings that did not block."""
@@ -401,6 +493,11 @@ def create_app(
             "output_notes": guard.notes,
             "latency_ms": ctx.summary.latency_ms,
         }
+        # What the shield changed in, or let through unread from, the request: the application
+        # needs it (a trimmed history is not the conversation it sent).
+        input_notes = [r for r in ctx.summary.reasons if r in INPUT_NOTES]
+        if input_notes:
+            info["input_notes"] = input_notes
         if ctx.summary.would_block or guard.would_block:
             info["would_block"] = ctx.summary.would_block
             info["output_would_block"] = guard.would_block
@@ -468,6 +565,7 @@ def create_app(
         endpoint: str,
         model: str,
         tool_names: list[str],
+        definitions: list[Any] | None = None,
     ) -> FirewallContext:
         return await _bounded(
             request,
@@ -479,6 +577,7 @@ def create_app(
                 _req_id(request),
                 _client_ip(request),
                 tool_names,
+                definitions,
             ),
             lambda ctx: ctx.inspected_chars,
         )
@@ -513,18 +612,27 @@ def create_app(
         finally:
             await stream.aclose()
 
+    def _status() -> str:
+        return "ok" if detector.has_onnx_model else "degraded"
+
     @application.get("/health")
     async def health() -> JSONResponse:
-        # Public endpoint: no environment, provider or version details.
-        loaded = detector.has_onnx_model
-        return JSONResponse(
-            {
-                "status": "ok" if loaded else "degraded",
-                "onnx_loaded": loaded,
-                "policy_version": engine.policy.version,
-            },
-            status_code=200 if loaded else 503,
-        )
+        # Public endpoint: the service state only (503 without the injection model).
+        status = _status()
+        return JSONResponse({"status": status}, status_code=200 if status == "ok" else 503)
+
+    @application.get("/api/v1/health/details", dependencies=[Depends(verify_admin_key)])
+    async def health_details() -> JSON:
+        # Deployment details stay behind the admin key (GRILLE.md, C1).
+        return {
+            "status": _status(),
+            "version": __version__,
+            "env": cfg.env,
+            "provider": cfg.provider,
+            "policy_version": engine.policy.version,
+            "policy_mode": engine.policy.mode,
+            "onnx_loaded": detector.has_onnx_model,
+        }
 
     @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)], response_model=None)
     async def list_models() -> JSONResponse | JSON:
@@ -559,7 +667,12 @@ def create_app(
     ) -> JSONResponse | StreamingResponse:
         rid = _req_id(request)
         ctx = await _inspect_request(
-            request, req.messages, "/v1/chat/completions", req.model, req.tool_names()
+            request,
+            req.messages,
+            "/v1/chat/completions",
+            req.model,
+            req.tool_names(),
+            req.definitions(),
         )
         if ctx.summary.blocked:
             return _refusal(ctx.summary, rid, openai_format=True)
@@ -629,7 +742,12 @@ def create_app(
         rid = _req_id(request)
         messages = to_openai_messages(req.messages)
         ctx = await _inspect_request(
-            request, messages, "/api/chat", req.model, declared_tool_names(req.tools)
+            request,
+            messages,
+            "/api/chat",
+            req.model,
+            declared_tool_names(req.tools),
+            [*(req.tools or []), *([req.format] if isinstance(req.format, dict) else [])],
         )
         if ctx.summary.blocked:
             return _refusal(ctx.summary, rid, openai_format=False)
@@ -694,7 +812,11 @@ def create_app(
             data, guard = await _guarded_completion(ctx, payload)
         except (UpstreamError, httpx.HTTPError) as exc:
             status, body = upstream_failure(exc)
-            raise HTTPException(status_code=status, detail=body["error"]["message"]) from exc
+            raise HTTPException(
+                status_code=status,
+                detail=body["error"]["message"],
+                headers=upstream_failure_headers(exc),
+            ) from exc
         choices = data.get("choices") or [{}]
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         text = content_text(message.get("content")) if isinstance(message, dict) else ""
@@ -752,7 +874,9 @@ def create_app(
 
     application.state.engine = engine
     application.state.inspection_gate = inspection_gate
-    application.include_router(build_admin_router(cfg, engine, audit_store, verify_admin_key))
+    application.include_router(
+        build_admin_router(cfg, engine, audit_store, verify_admin_key, detector)
+    )
 
     dist_dir = cfg.frontend_dist_dir
     if dist_dir.exists() and (dist_dir / "index.html").exists():

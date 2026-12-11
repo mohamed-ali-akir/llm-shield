@@ -65,6 +65,11 @@ La v4 répond en trois temps :
    mesurés : trois candidats v4 » : **le choix entre les candidats a été fait en voyant les
    suites gelées**, et aucun ne passe toutes les portes.
 
+**Recul à connaître** : la v4 détecte moins d'attaques directes publiques que la v3 (attaques
+externes 81,0 % → 72,6 %, rappel sur le test gelé 92,1 % → 87,1 %). Elle gagne sur les
+injections d'action (J15 47,7 % → 77,3 %, J19 55,6 % → 71,1 %) et bloque deux fois moins de
+documents agentiques bénins (50,9 % → 27,0 %).
+
 ## Historique : ce qui a changé de v2 à v3 (J14)
 
 Un relecteur indépendant a mesuré la v2 en production (règles + e5). Elle bloquait des

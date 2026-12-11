@@ -17,6 +17,10 @@ limits:
   # Au-delà : 413 llm_shield_too_large. LLM_SHIELD_MAX_BODY_BYTES borne aussi le corps brut.
   max_total_chars: 100000
   max_messages: 100
+  # Au-delà de max_messages (agent qui appelle des outils en boucle) : reject (413, code
+  # max_messages_exceeded, valeur et limite dans la réponse) | trim_oldest (les plus anciens tours
+  # après le prompt système sont retirés, raison history_trimmed). Voir docs/AGENTS.md.
+  history_overflow: "reject"
   max_output_tokens: 4096
   allow_client_system_role: true
   inspect_system_messages: false
@@ -34,6 +38,24 @@ limits:
   # refuse la requête (block, raison system_prompt_not_pinned).
   pinned_system_prompts: []
   unpinned_system_action: "inspect"  # inspect | block
+  # CHOIX OBLIGATOIRE EN PRODUCTION (docs/EXPLOITATION.md, « Choix obligatoires en production »).
+  # pinned : seuls les prompts de pinned_system_prompts sont de confiance ; un system de tête
+  #          forgé par le client est classé (ou refusé avec unpinned_system_action: block).
+  # trusted : l'application écrit elle-même le prompt système côté serveur et le client ne peut
+  #          pas en ajouter ; il n'est pas classé.
+  # Valeur livrée : trusted, car la démonstration et le test de bout en bout envoient leur propre
+  # prompt d'opérateur. Si le navigateur construit l'historique (chatbot sans serveur), passez à
+  # pinned et épinglez votre prompt (python scripts/pin_system_prompt.py prompt.txt).
+  leading_system_policy: "trusted"
+  # Définitions d'outils de l'opérateur (tools[], functions[], response_format) épinglées par
+  # empreinte (python scripts/pin_tool_definitions.py outils.json) : relayées sans être classées.
+  # Toute autre définition (serveur MCP tiers) a ses noms et descriptions classés, une fois par
+  # définition distincte (verdict gardé en cache par empreinte).
+  pinned_tool_definitions: []
+  # Fichier joint que le proxy ne sait pas lire (PDF, docx en Base64, file_id chez le
+  # fournisseur) : block (refusé, raison unreadable_file) | allow (relayé sans lecture, raison
+  # unreadable_file_allowed au journal). Les fichiers texte (txt, csv, md, json) sont lus.
+  unreadable_file_action: "block"
   # Texte plus long que ce que lit le classifieur (32 fenêtres de tokens, ~16 000 caractères de
   # français) : block (refusé, text_too_long_to_inspect) | flag (passe, milieu lu par échantillon,
   # text_partially_inspected).
@@ -44,7 +66,7 @@ pii:
   default_action: "mask"
   unmask_response: true
   entities:
-    api_key: "block"
+    api_key: "mask"  # clé collée par un utilisateur : masquée, elle n'atteint pas l'amont
     credit_card: "mask"
     iban: "mask"
     nir: "mask"
@@ -103,11 +125,15 @@ output:
   # valeur, dans le journal llm_shield.proxy et dans le champ llm_shield.output_notes de la
   # réponse non streamée) | allow. Les types absents gardent leur valeur par défaut :
   #   mask : iban, credit_card, nir, passport, secret, api_key (risque élevé, rarement légitime) ;
-  #   log  : email, phone, address, person, birth_date (souvent légitimes : contacts de
+  #   log  : address, person, birth_date (souvent légitimes : contacts de
   #          l'entreprise, personnalités, dates historiques) ; allow : ipv4.
   # Risque du « log » : l'e-mail, le téléphone ou l'adresse d'un autre client que le modèle
   # aurait vus (RAG, historique) passent en clair. Passez-les à "mask" si le modèle a accès à
   # des données clients, et listez les valeurs de l'entreprise dans pii_allowlist.
+  # CHOIX OBLIGATOIRE EN PRODUCTION pour l'e-mail et le téléphone d'un tiers : mask | log
+  # (docs/RGPD.md). Valeur livrée : mask ; les contacts de l'entreprise passent par
+  # pii_allowlist. Ne remettez pas email ou phone dans pii_actions avec une autre valeur.
+  third_party_contact_pii: "mask"
   pii_actions:
     iban: "mask"
     credit_card: "mask"
@@ -115,8 +141,6 @@ output:
     passport: "mask"
     secret: "mask"
     api_key: "mask"
-    email: "log"
-    phone: "log"
     address: "log"
     person: "log"
     birth_date: "log"

@@ -181,4 +181,7 @@ def test_shipped_policy_has_the_documented_output_pii_settings() -> None:
     output = load_policy(ROOT_DIR / "config" / "policy.yaml").output
     assert output.pii_allowlist == []
     assert output.pii_action_for("iban") == "mask"
-    assert output.pii_action_for("email") == "log"
+    # J17: e-mail and phone of a third party follow output.third_party_contact_pii (mask shipped).
+    assert output.third_party_contact_pii == "mask"
+    assert output.pii_action_for("email") == "mask"
+    assert output.pii_action_for("address") == "log"

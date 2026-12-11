@@ -24,6 +24,9 @@ services:
       LLM_SHIELD_CORS_ORIGINS: "${LLM_SHIELD_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
       # Threads ONNX par worker : 1 pour cpus: 1.0 (à relever avec le quota CPU).
       LLM_SHIELD_ONNX_THREADS: "${LLM_SHIELD_ONNX_THREADS:-1}"
+    # host.docker.internal = la machine hôte (Ollama local), aussi sous Linux.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - llm_shield_data:/app/data
       - ./config/policy.yaml:/app/config/policy.yaml:ro

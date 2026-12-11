@@ -4,10 +4,15 @@ import App from './App';
 import { setStoredAdminKey, setStoredProxyKey } from './api';
 
 const mockResponses: Record<string, unknown> = {
-  '/health': {
+  '/health': { status: 'ok' },
+  '/api/v1/health/details': {
     status: 'ok',
-    onnx_loaded: true,
+    version: '0.9.0',
+    env: 'production',
+    provider: 'openai',
     policy_version: '1.1',
+    policy_mode: 'enforce',
+    onnx_loaded: true,
   },
   '/api/v1/policy': {
     version: '1.1',
@@ -318,13 +323,51 @@ describe('LLM-Shield App', () => {
     await waitFor(() => {
       const calls = fetchSpy.mock.calls;
       const adminCall = [...calls].reverse().find((c) => String(c[0]).startsWith('/api/v1/logs'));
-      const healthCall = [...calls].reverse().find((c) => String(c[0]) === '/health');
+      const detailsCall = [...calls]
+        .reverse()
+        .find((c) => String(c[0]) === '/api/v1/health/details');
       expect((adminCall?.[1] as RequestInit)?.headers).toMatchObject({
         Authorization: 'Bearer admin-tok',
       });
-      expect((healthCall?.[1] as RequestInit)?.headers).toMatchObject({
+      expect((detailsCall?.[1] as RequestInit)?.headers).toMatchObject({
+        Authorization: 'Bearer admin-tok',
+      });
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Tester exec_shell/i }));
+    await waitFor(() => {
+      const toolCall = fetchSpy.mock.calls.find((c) => String(c[0]) === '/api/v1/tools/inspect');
+      expect((toolCall?.[1] as RequestInit)?.headers).toMatchObject({
         Authorization: 'Bearer proxy-tok',
       });
+    });
+  });
+
+  it('header shows only the public state without an admin key', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Service OK')).toBeTruthy();
+    });
+    const urls = fetchSpy.mock.calls.map((c) => String(c[0]));
+    expect(urls).toContain('/health');
+    expect(urls).not.toContain('/api/v1/health/details');
+    const header = document.querySelector('header')?.textContent ?? '';
+    expect(header).not.toMatch(/Politique v/);
+    expect(header).not.toContain('ONNX CPU actif');
+    expect(header).not.toContain('Heuristiques');
+  });
+
+  it('header reads version and model state from the admin route when an admin key is known', async () => {
+    setStoredAdminKey('admin-tok');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('ONNX CPU actif')).toBeTruthy();
+      expect(screen.getByText('v1.1')).toBeTruthy();
+    });
+    const detailsCall = fetchSpy.mock.calls.find(
+      (c) => String(c[0]) === '/api/v1/health/details',
+    );
+    expect((detailsCall?.[1] as RequestInit)?.headers).toMatchObject({
+      Authorization: 'Bearer admin-tok',
     });
   });
 

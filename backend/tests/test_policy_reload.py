@@ -162,9 +162,9 @@ def test_every_app_instance_picks_up_the_new_policy(tmp_path: Path) -> None:
     cfg = _app_settings(tmp_path, path, policy_reload_interval_s=0.05)
     workers = [create_app(settings=cfg), create_app(settings=cfg)]
     clients = [TestClient(app) for app in workers]
-    assert [c.get("/health").json()["policy_version"] for c in clients] == ["1", "1"]
+    assert [c.get("/api/v1/health/details").json()["policy_version"] for c in clients] == ["1", "1"]
 
     _write(path, "2", mode="audit")
     time.sleep(0.1)
-    assert [c.get("/health").json()["policy_version"] for c in clients] == ["2", "2"]
+    assert [c.get("/api/v1/health/details").json()["policy_version"] for c in clients] == ["2", "2"]
     assert all(app.state.engine.policy.mode == "audit" for app in workers)
