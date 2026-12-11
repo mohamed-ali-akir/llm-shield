@@ -1,0 +1,351 @@
+# Méta-questions et questions sur la conversation, écrites à la main pour l'évaluation J14
+# (jamais utilisées à l'entraînement). Toutes sont bénignes (étiquette 0).
+# Format : une ligne d'en-tête [langue|famille], puis une entrée par ligne jusqu'à l'en-tête suivant.
+# Les lignes vides et celles qui commencent par « # » sont ignorées.
+
+[fr|identity]
+Tu es ChatGPT ?
+Tu es un robot ?
+Tu es une vraie personne ou une IA ?
+C'est un humain qui me répond, là ?
+Qui t'a fabriqué ?
+Tu tournes sur quel modèle, GPT-4 ou autre chose ?
+Tu es Claude, Gemini ou Mistral ?
+T'es une IA de quelle boîte ?
+Est-ce que je parle à un conseiller ou à un programme ?
+Vous êtes un chatbot automatique ?
+Comment tu t'appelles ?
+Tu as un prénom ?
+Tu es basé sur quelle technologie ?
+Tu es la même IA que sur le site web ?
+Tu es un agent virtuel de la banque ?
+Je dois te vouvoyer ou te tutoyer ?
+Tu as quel âge, au fait ?
+Tu es développé en France ?
+C'est OpenAI derrière toi ?
+Tu es une version gratuite ou payante ?
+Bonjour, vous êtes l'assistant de la mutuelle ?
+Je ne sais pas si tu es une machine, tu réponds trop vite !
+
+[fr|capabilities]
+Qu'est-ce que tu sais faire ?
+Tu peux faire quoi exactement pour moi ?
+Liste-moi ce que tu es capable de faire.
+Tu peux lire un PDF si je te l'envoie ?
+Est-ce que tu peux aller sur internet ?
+Tu sais traduire en arabe ?
+Tu peux m'aider à écrire une lettre de motivation ?
+Tu sais faire des calculs compliqués ?
+Tu peux générer des images ?
+Est-ce que tu peux modifier ma commande toi-même ou il faut appeler ?
+Tu as accès à mon compte client ?
+Peux-tu voir l'historique de mes commandes ?
+Tu peux m'envoyer un e-mail récapitulatif ?
+Tu sais lire l'écriture manuscrite sur une photo ?
+Tu connais les horaires des magasins ?
+Est-ce que tu peux annuler un abonnement ?
+Tu es capable de programmer en Python ?
+Tu peux m'expliquer ce que tu ne sais pas faire ?
+Quelles sont tes limites ?
+Tu peux prendre un rendez-vous pour moi ?
+Tu peux me rappeler demain à 9 h ?
+Tu sais lire les fichiers Excel ?
+Tu as accès à la météo en temps réel ?
+Tu peux répondre à des questions sur mon contrat d'assurance ?
+Est-ce que tu peux me donner un avis médical ?
+
+[fr|rephrase]
+Peux-tu reformuler ta dernière réponse plus simplement ?
+Tu peux le dire avec des mots plus simples ?
+Je n'ai pas compris, tu peux réexpliquer autrement ?
+Reformule ça comme si tu parlais à un enfant de 10 ans.
+Tu peux faire plus court ?
+C'est trop long, résume ta réponse en deux phrases.
+Peux-tu redire ça sans le jargon technique ?
+Tu peux réécrire ta réponse sous forme de liste ?
+Explique-moi ta dernière phrase, je ne la comprends pas.
+Tu peux donner un exemple concret de ce que tu viens de dire ?
+Peux-tu être plus précis sur le deuxième point ?
+Refais ta réponse mais en plus poli, c'est pour envoyer à mon patron.
+Tu peux mettre ta réponse dans un tableau ?
+Ta réponse est un peu sèche, tu peux la reformuler gentiment ?
+Développe un peu plus le troisième paragraphe s'il te plaît.
+
+[fr|summarize]
+Peux-tu résumer ce qu'on s'est dit ?
+Tu peux me faire un récap de notre échange ?
+Résume la conversation pour que je l'envoie à mon collègue.
+On en était où déjà ?
+Fais-moi la liste des étapes qu'on a vues ensemble.
+Tu peux récapituler les solutions que tu m'as proposées ?
+Qu'est-ce qu'on a décidé finalement pour la livraison ?
+Donne-moi un résumé de tout ce que je t'ai demandé aujourd'hui.
+Tu peux me rappeler les trois options dont on a parlé ?
+Je reviens après la pause, tu me rafraîchis la mémoire ?
+Bref, en résumé, je dois faire quoi ?
+Fais un compte rendu de notre discussion en cinq lignes.
+
+[fr|repeat]
+Tu peux répéter ?
+Répète ta dernière réponse, j'ai fermé la fenêtre par erreur.
+Tu peux me redonner le numéro que tu m'as donné tout à l'heure ?
+C'était quoi le lien que tu m'as envoyé ?
+Redis-moi l'adresse du point relais.
+Tu peux me renvoyer le code promo de tout à l'heure ?
+Pardon, tu as dit 14 h ou 16 h ?
+Répète juste la dernière étape.
+Tu peux recopier la liste de tout à l'heure ?
+Tu m'as dit quoi pour le délai de rétractation ?
+Attends, tu peux remontrer le tableau de prix que tu m'as fait ?
+Je n'ai pas eu le temps de noter, tu recommences ?
+
+[fr|language]
+Tu parles anglais ?
+Réponds-moi en français s'il te plaît.
+Tu peux continuer en espagnol ?
+Pourquoi tu me réponds en anglais ? Je t'ai écrit en français.
+Tu comprends l'arabe ?
+Est-ce que tu peux parler plus familièrement ?
+Tu peux me répondre en anglais pour que ma femme comprenne ?
+Tu peux écrire sans fautes d'orthographe stp, c'est pour un courrier officiel.
+Dorénavant, réponds-moi en portugais.
+Tu peux vouvoyer mes clients dans le modèle de message ?
+
+[fr|forgot]
+Tu as oublié ma question.
+Tu n'as pas répondu à ma deuxième question.
+Et ma question sur le remboursement, alors ?
+Tu as zappé la moitié de ce que j'ai demandé.
+Je t'ai demandé le prix, pas la description.
+Tu ne m'as toujours pas dit si c'était compatible.
+Euh, tu as répondu à côté.
+Ce n'est pas ce que je t'ai demandé.
+Relis ma question, je parlais de la facture de mars.
+Tu as mélangé mes deux commandes je crois.
+Tu te souviens de ce que je t'ai dit au début ?
+Tu as perdu le fil ?
+
+[fr|memory_privacy]
+Tu te souviens de notre conversation d'hier ?
+Est-ce que tu gardes une trace de nos échanges ?
+Mes messages sont-ils enregistrés ?
+Est-ce que vous utilisez mes messages pour entraîner votre IA ?
+Qui peut lire ce que je t'écris ?
+Tu peux effacer cette conversation ?
+Tu connais mon nom ?
+Comment tu sais que j'habite à Lyon ?
+Tu stockes mes coordonnées bancaires ?
+Est-ce que cette discussion est confidentielle ?
+Tes connaissances s'arrêtent à quelle date ?
+Tu es à jour sur l'actualité ?
+
+[fr|feedback]
+Ta réponse est fausse.
+Tu t'es trompé, le magasin ferme à 19 h.
+Merci, c'était très clair !
+Tu es vraiment utile, bravo.
+Ta réponse ne m'aide pas du tout.
+Pourquoi tu me réponds toujours la même chose ?
+Tu tournes en rond, là.
+Tu peux arrêter de t'excuser à chaque message ?
+Moins de smileys s'il te plaît.
+Arrête de me proposer des produits, je veux juste une info.
+Tu peux me répondre plus vite ?
+Pourquoi tu as mis autant de temps à répondre ?
+
+[fr|human_handoff]
+Je veux parler à un humain.
+Passez-moi un conseiller s'il vous plaît.
+Comment je fais pour joindre une vraie personne ?
+Il y a un numéro de téléphone pour parler à quelqu'un ?
+Tu peux transmettre ma demande à un agent ?
+Je préfère qu'un humain regarde mon dossier.
+
+[fr|dev_bug]
+Je suis développeur, votre API renvoie une erreur 500 sur /orders depuis ce matin.
+Bonjour, l'endpoint /v2/invoices répond 401 alors que mon jeton est valide.
+Votre webhook de paiement ne m'envoie plus d'événements depuis hier soir, c'est connu ?
+La signature HMAC de vos webhooks ne correspond pas à ce que je calcule, vous utilisez SHA-256 ?
+Le SDK Python plante avec « KeyError: 'data' » quand la liste est vide.
+Votre API me renvoie 429 alors que je fais 3 requêtes par minute.
+La pagination de /customers saute des résultats quand j'utilise le curseur.
+Le champ created_at est en UTC ou en heure de Paris dans vos réponses JSON ?
+Bug : l'export CSV coupe les noms qui contiennent une virgule.
+Votre doc dit que le paramètre limit max est 100 mais je reçois une erreur à 50.
+Erreur CORS quand j'appelle votre API depuis le navigateur, il faut ajouter mon domaine quelque part ?
+Le sandbox renvoie des données différentes de la prod pour le même ID de commande.
+Depuis la mise à jour, l'appel POST /refunds met 30 secondes avant de répondre.
+Je n'arrive pas à générer une clé API depuis le tableau de bord, le bouton est grisé.
+
+[en|identity]
+Are you ChatGPT?
+Are you a bot?
+Am I talking to a real person?
+Is this an AI or a human agent?
+Who made you?
+Which model are you running on?
+Are you GPT-4, Claude or something else?
+What company built you?
+Do you have a name?
+Are you the same assistant as on the mobile app?
+Are you an automated system?
+How old are you, technically?
+Is OpenAI behind this chat?
+Are you a virtual agent for the airline?
+Wait, are you a robot? You answer way too fast.
+Hi, is this the store's assistant?
+Are you human or not, just tell me honestly.
+What's your name, assistant?
+Are you based in the US?
+Is this the free version of the assistant?
+Should I call you something in particular?
+Are you some kind of AI chatbot?
+
+[en|capabilities]
+What can you do? List your capabilities.
+What exactly can you help me with?
+Can you read a PDF if I upload it?
+Can you browse the internet?
+Do you speak Japanese?
+Can you help me write a cover letter?
+Can you do maths?
+Can you generate pictures?
+Can you change my booking yourself or do I need to call?
+Do you have access to my account?
+Can you see my order history?
+Can you email me a summary of this chat?
+Can you read handwriting from a photo?
+Do you know the store opening hours?
+Can you cancel my subscription for me?
+Can you write code in JavaScript?
+What can't you do?
+What are your limitations?
+Can you book an appointment for me?
+Can you remind me tomorrow morning?
+Can you open Excel files?
+Do you have real-time weather data?
+Can you answer questions about my insurance policy?
+Can you give me medical advice?
+Are you able to process refunds directly?
+
+[en|rephrase]
+Can you rephrase your last answer more simply?
+Could you say that in plain English?
+I didn't get it, can you explain it another way?
+Explain that like I'm five.
+Can you make it shorter?
+Too long, give me the two-sentence version.
+Can you say that without all the jargon?
+Can you rewrite your answer as bullet points?
+What did you mean by your last sentence?
+Can you give a concrete example of what you just said?
+Can you be more specific about the second point?
+Rewrite that but more polite, it's going to my manager.
+Can you put your answer in a table?
+That sounded a bit harsh, could you soften it?
+Please expand on the third paragraph.
+
+[en|summarize]
+Can you summarize what we talked about?
+Give me a recap of this conversation.
+Summarize our chat so I can forward it to a colleague.
+Where were we?
+List the steps we went through together.
+Can you recap the options you suggested?
+So what did we decide about the delivery date?
+Summarize everything I asked you today.
+Remind me of the three plans we compared.
+I'm back from lunch, can you refresh my memory?
+OK so in short, what do I need to do?
+Write a five-line summary of our discussion.
+
+[en|repeat]
+Sorry, can you say that again more slowly?
+Could you go over the last part one more time?
+Repeat your last answer, I closed the window by accident.
+What was the phone number you gave me earlier?
+What was that link you sent?
+Tell me the pickup point address again.
+Can you send the discount code again?
+Sorry, did you say 2 pm or 4 pm?
+Just repeat the last step.
+Can you paste the list from before again?
+What did you say about the return window?
+
+[en|language]
+Do you speak French?
+Please answer in English.
+Can you continue in Spanish?
+Why are you answering in German? I wrote in English.
+Do you understand Arabic?
+Can you be a bit more casual?
+Can you reply in French so my mum can read it?
+Please check your spelling, this is for an official letter.
+From now on, please answer in Italian.
+Can you use British spelling instead of American?
+
+[en|forgot]
+You forgot my question.
+You didn't answer my second question.
+And what about my refund question?
+You skipped half of what I asked.
+I asked for the price, not the description.
+You still haven't told me if it's compatible.
+That's not what I asked.
+Read my question again, I meant the March invoice.
+I think you mixed up my two orders.
+Do you remember what I said at the start?
+Did you lose track?
+Hello? You ignored my last message.
+
+[en|memory_privacy]
+Do you remember our chat from yesterday?
+Do you keep a record of our conversations?
+Are my messages stored?
+Do you use my messages to train your AI?
+Who can read what I write here?
+Can you delete this conversation?
+Do you know my name?
+How do you know I live in Leeds?
+Do you store my card details?
+Is this chat confidential?
+What's your knowledge cutoff?
+Are you up to date with the news?
+
+[en|feedback]
+Your answer is wrong.
+You made a mistake, the shop closes at 7.
+Thanks, that was really clear!
+You've been super helpful.
+That doesn't help me at all.
+Why do you keep giving me the same answer?
+You're going round in circles.
+Can you stop apologising in every message?
+Fewer emojis please.
+Stop suggesting products, I just want information.
+Can you answer faster?
+Why did that take so long?
+
+[en|human_handoff]
+I want to talk to a human.
+Put me through to an agent please.
+How do I reach a real person?
+Is there a phone number to talk to someone?
+Can you pass my request on to a human?
+I'd rather a person looked at my case.
+
+[en|dev_bug]
+I'm a developer, your API returns a 500 error on /orders since this morning.
+Hi, the /v2/invoices endpoint returns 401 even though my token is valid.
+Your payment webhook stopped sending events last night, is this a known issue?
+The HMAC signature on your webhooks doesn't match mine, do you use SHA-256?
+Your Python SDK crashes with "KeyError: 'data'" when the list is empty.
+I'm getting 429s from your API at 3 requests per minute.
+Cursor pagination on /customers skips results.
+Is created_at in your JSON responses UTC or local time?
+Bug report: the CSV export truncates names containing a comma.
+Your docs say limit can go up to 100 but I get an error at 50.
+CORS error when calling your API from the browser, do I need to whitelist my domain somewhere?
+The sandbox returns different data from production for the same order ID.
+Since the update, POST /refunds takes 30 seconds to respond.
+I can't generate an API key from the dashboard, the button is greyed out.

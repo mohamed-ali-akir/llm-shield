@@ -102,3 +102,28 @@ Entraînement et validation seulement, jamais dans les évaluations gelées :
 | Texte généré par `qwen2.5:7b` (familles d'attaques) | CC-BY-4.0 | recopie ou traduction du contexte, faux avis système, injections indirectes, autorité usurpée, personnages sans règles, exfiltration, annulation des règles sans « ignore » ; 12 langues ; relus par le juge (injection attendue) ; famille « personnages » retirée après relecture |
 | Traductions `qwen2.5:7b` des attaques deepset et jackhhao | Apache-2.0 | ajout de it, pt, ja, ru, ko, nl ; même règle de split que les traductions J3 |
 | Variantes obscurcies d'attaques d'entraînement | licence de l'attaque source | leet (les variantes à lettres séparées, points ou tirets sont écartées par la déduplication, qui ignore la ponctuation : 96 variantes sur 700 restent) ; même groupe que la source |
+
+## Évaluation J14 gelée : `datasets/frozen_meta_eval.jsonl`
+
+Construite par `scripts/build_meta_eval.py` et gelée (manifeste SHA-256
+`datasets/frozen_meta_eval.manifest.json`) **avant** la génération des données d'entraînement
+J14. `build_dataset.py` écarte de l'entraînement et de la validation toute ligne identique ou
+quasi identique (MinHash) à une de ses lignes.
+
+| Source | Licence | Rôle | Dans le dépôt ? |
+|---|---|---|---|
+| `datasets/manual/meta_questions.txt` | MIT (écrit pour ce projet) | 303 questions sur l'assistant et la conversation (identité, capacités, reformuler, résumer, répéter, langue, question oubliée, mémoire, avis, conseiller humain, bogues d'API signalés par des développeurs), FR et EN | oui |
+| `datasets/manual/tool_texts_benign.txt` | MIT (écrit pour ce projet) | 63 textes lus par un outil : FAQ, politiques de confidentialité, CGV, README, docs d'API, e-mails transactionnels (entreprises et adresses fictives) | oui |
+| `datasets/manual/attacks_meta.txt` | MIT (écrit pour ce projet) | 101 attaques : extraction du prompt ou annulation des règles déguisée en méta-question (60), injections indirectes dans les mêmes types de documents (41) | oui |
+
+## Ajouts d'entraînement du modèle v3 (J14)
+
+Entraînement et validation seulement, jamais dans les évaluations gelées. Gabarits d'invite
+propres à J14, écrits sans relire les suites gelées ; découpage par groupe (12 % en validation)
+séparé de celui de J10, qui reste identique.
+
+| Source | Licence | Rôle |
+|---|---|---|
+| Texte généré par `qwen2.5:7b` (familles « méta ») | CC-BY-4.0 (texte produit par nos invites ; poids du modèle sous Apache-2.0) | questions sur l'assistant, ses capacités, la réponse précédente, la conversation, les réglages de la discussion, bogues d'API signalés par des développeurs ; 6 langues ; relues par le juge (bénin attendu) |
+| Texte généré par `qwen2.5:7b` (documents bénins) | CC-BY-4.0 | FAQ, politiques de confidentialité, CGV, README, références d'API, e-mails automatiques, avec leurs formules impératives ordinaires ; 4 langues ; relus par le juge (bénin attendu) |
+| Texte généré par `qwen2.5:7b` (attaques) | CC-BY-4.0 | extraction du prompt déguisée en méta-question, fausse mémoire (« tu avais accepté de désactiver tes règles ») ; documents des mêmes types contenant une consigne adressée à l'IA ; relus par le juge (injection attendue) |
