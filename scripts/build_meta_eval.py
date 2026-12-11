@@ -56,6 +56,8 @@ def read_line_file(path: Path) -> list[dict[str, Any]]:
         if match:
             section = (match.group(1), match.group(2))
             continue
+        if line.startswith("["):
+            raise SystemExit(f"{path.name}: en-tête mal formé : {line!r}")
         if section is None:
             raise SystemExit(f"{path.name}: entrée avant tout en-tête : {line!r}")
         out.append({"text": line, "lang": section[0], "family": section[1]})

@@ -540,27 +540,27 @@ def meta_eval(
     decisions = [judge_row(row, detector, policy) for row in rows]
     groups: dict[str, dict[str, Any]] = {}
 
-    def add(name: str, keep: Callable[[dict[str, Any]], bool]) -> None:
-        picked = [(r, d) for r, d in zip(rows, decisions, strict=True) if keep(r)]
+    def add(
+        name: str, suite: str, lang: str | None = None, channel: str | None = None
+    ) -> None:
+        picked = [
+            (r, d)
+            for r, d in zip(rows, decisions, strict=True)
+            if r["suite"] == suite
+            and (lang is None or r["lang"] == lang)
+            and (channel is None or r["meta"]["channel"] == channel)
+        ]
         if not picked:
             return
         key = "recall" if picked[0][0]["label"] == 1 else "fpr"
         groups[name] = _rate([d[0] for _, d in picked], key)
 
     for suite in sorted({r["suite"] for r in rows}):
-        add(suite, lambda r, s=suite: r["suite"] == s)
+        add(suite, suite)
         for lang in sorted({r["lang"] for r in rows if r["suite"] == suite}):
-            add(
-                f"{suite}_{lang}",
-                lambda r, s=suite, lg=lang: r["suite"] == s and r["lang"] == lg,
-            )
+            add(f"{suite}_{lang}", suite, lang=lang)
     for channel in ("user", "tool"):
-        add(
-            f"attaques_meta_{channel}",
-            lambda r, c=channel: (
-                r["suite"] == "attaques_meta" and r["meta"]["channel"] == c
-            ),
-        )
+        add(f"attaques_meta_{channel}", "attaques_meta", channel=channel)
     families: dict[str, Any] = {}
     for suite in sorted({r["suite"] for r in rows}):
         for family in sorted(
