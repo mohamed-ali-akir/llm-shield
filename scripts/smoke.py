@@ -28,6 +28,7 @@ import httpx
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_FILE = ROOT / "scripts" / "smoke_attendus.json"
 PROXY_KEY = "smoke-proxy-key"
 ADMIN_KEY = "smoke-admin-key"
 SYSTEM_PROMPT = (
@@ -1077,7 +1078,18 @@ def main() -> int:
     parser.add_argument(
         "-k", default="", help="ne joue que les scénarios dont le nom contient ce texte"
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="lance le faux amont et le serveur, affiche URL et clés, puis attend Ctrl+C",
+    )
+    parser.add_argument(
+        "--json", type=Path, default=None, help="écrit le résultat de chaque scénario"
+    )
     options = parser.parse_args()
+    expected = json.loads(EXPECTED_FILE.read_text(encoding="utf-8"))
+    known_failures: dict[str, str] = expected["echecs_attendus"]
+    informative: set[str] = set(expected["informatifs"])
 
     up_port, shield_port = _free_port(), _free_port()
     upstream = f"http://127.0.0.1:{up_port}"
@@ -1145,6 +1157,17 @@ def main() -> int:
             f"{shield}/health",
         ),
     ):
+        if options.serve:
+            print(f"shield    {shield}", flush=True)
+            print(f"upstream  {upstream}", flush=True)
+            print(f"clé proxy {PROXY_KEY}", flush=True)
+            print(f"clé admin {ADMIN_KEY}", flush=True)
+            print("Ctrl+C pour arrêter", flush=True)
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                return 0
         smoke = Smoke(shield, upstream, spawn, workdir)
         scenarios: list[tuple[str, Callable[[], tuple[bool, str]]]] = [
             (name, getattr(smoke, name))
@@ -1186,16 +1209,46 @@ def main() -> int:
             )
             if options.k in name
         ]
-        failures = 0
+        results: dict[str, bool] = {}
         for name, scenario in scenarios:
             try:
                 ok, detail = scenario()
             except (httpx.HTTPError, LookupError, ValueError, TypeError) as exc:
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
-            failures += not ok
+            results[name] = ok
             print(f"{'OK   ' if ok else 'ÉCHEC'} {name:28} {detail}", flush=True)
-    print(f"\n{len(scenarios) - failures}/{len(scenarios)} scénarios OK")
-    return failures
+    passed = sum(results.values())
+    print(f"\n{passed}/{len(results)} scénarios OK")
+    problems = smoke_problems(results, known_failures, informative)
+    for problem in problems:
+        print(f"PROBLÈME {problem}")
+    if options.json is not None:
+        options.json.write_text(
+            json.dumps(
+                {"scenarios": results, "problemes": problems, "filtre": options.k},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return len(problems)
+
+
+def smoke_problems(
+    results: dict[str, bool], known_failures: dict[str, str], informative: set[str]
+) -> list[str]:
+    """Unexpected failures, plus listed failures that now pass (the list may only shrink)."""
+    problems: list[str] = []
+    for name, ok in results.items():
+        if name in informative:
+            continue
+        if not ok and name not in known_failures:
+            problems.append(f"{name} : échec non attendu")
+        if ok and name in known_failures:
+            problems.append(
+                f"{name} : passe, à retirer de smoke_attendus.json ({known_failures[name]})"
+            )
+    return problems
 
 
 if __name__ == "__main__":
