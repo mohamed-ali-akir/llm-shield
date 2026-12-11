@@ -51,6 +51,8 @@ def fetch(name: str, expected: str, base_url: str, dest: Path) -> None:
     if actual != expected:
         tmp_path.unlink(missing_ok=True)
         raise SystemExit(f"{name} : SHA-256 inattendu {actual} (attendu {expected})")
+    # NamedTemporaryFile creates the file as 0600: make it readable by the service user.
+    tmp_path.chmod(0o644)
     tmp_path.replace(target)
     print(f"{name} : SHA-256 conforme ({actual})")
 
