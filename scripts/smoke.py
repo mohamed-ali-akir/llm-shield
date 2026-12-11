@@ -1213,7 +1213,8 @@ def main() -> int:
         for name, scenario in scenarios:
             try:
                 ok, detail = scenario()
-            except (httpx.HTTPError, LookupError, ValueError, TypeError) as exc:
+            # Un scénario qui plante échoue seul : les suivants tournent et le JSON est écrit.
+            except Exception as exc:  # noqa: BLE001
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
             results[name] = ok
             print(f"{'OK   ' if ok else 'ÉCHEC'} {name:28} {detail}", flush=True)

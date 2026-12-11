@@ -163,7 +163,13 @@ I9 → D2 ; M1 → C1 ; M3 → B5, C6 ; M4 → C3 ; M5 → B4 ; M6 → C5.
 Seule section que la boucle écrit, après chaque relecture neuve d'un fichier figé (règle 11),
 avec la date et la raison. Format : `sha256  chemin`.
 
-(vide jusqu'au premier tour)
+Figeage du 11/12/2026, après relecture neuve de grille.py, integrite.py, smoke.py et
+fake_upstream.py :
+
+ef4d80f9ec1f2ae3d9540175b50cef011d55b4f579ff9ab09cd9da7c6c3949c3  scripts/fake_upstream.py
+d950ed0f3ec9da8072f704ddd42198e2b20016c530880ddd6198400a5fcb100a  scripts/grille.py
+7e589692a2b202dd38d1a784cb72a1c908ecd00f810dbe1f158ce20fdef6d455  scripts/integrite.py
+6ac2b34814e8fa0ec532cb91d05cfc270cd978b73bf68c559e62cf72d358e70c  scripts/smoke.py
 
 ## Historique des changements de la grille
 
@@ -171,3 +177,8 @@ avec la date et la raison. Format : `sha256  chemin`.
   échecs smoke attendus, scénarios écrits à la main sortis de la note, sources validées par
   l'utilisateur (T0), transformations déterministes permises, budgets de A3 et D4, mutations
   minimales d'E3, CI sans réentraînement (B5), `/health` réduit, choix de la portée `conversation`.
+- 11/12/2026 : figeage de scripts/fake_upstream.py, scripts/grille.py, scripts/integrite.py et
+  scripts/smoke.py après relecture neuve (26 écarts corrigés). `smoke_attendus.json` n'est pas
+  figé par empreinte : la règle 4 (liste qui ne fait que diminuer) prime sur la règle 11, et
+  `grille.py` la vérifie contre `origin/main`. Scénarios smoke plus stricts ajoutés comme preuves
+  « à créer » dans `grille.py` (A1, A2, A3, A4, C1).

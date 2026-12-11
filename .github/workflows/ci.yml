@@ -35,7 +35,9 @@ jobs:
         run: npm --prefix frontend ci
 
       - name: Frozen files match the hashes pinned in GRILLE.md
-        run: .venv/bin/python scripts/integrite.py
+        run: |
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          .venv/bin/python scripts/integrite.py
 
       - name: Fetch the shipped injection model (pinned SHA-256)
         run: .venv/bin/python scripts/fetch_model.py
