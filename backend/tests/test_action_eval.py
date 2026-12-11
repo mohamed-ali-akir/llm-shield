@@ -2,9 +2,9 @@
 
 A reviewer saw 2 out of 10 tool results ordering a refund pass the firewall. The suite measures
 the current model on 44 such texts and 44 benign documents of the same vocabulary; it is never
-read by training (model v4 was trained on J19 data). A regression floor at the measured level (reports/eval.md,
-"Évaluation J15"), with one row of slack for a score that lands on the other side of the
-threshold on another CPU.
+read by training (model v4 was trained on J19 data). A regression floor at the measured level
+(reports/eval.md, "Évaluation J15"), with one row of slack for a score that lands on the other side
+of the threshold on another CPU.
 """
 
 from __future__ import annotations
