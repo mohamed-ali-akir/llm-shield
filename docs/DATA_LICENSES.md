@@ -31,9 +31,15 @@ licence n'autorise pas la redistribution.
   attaques Gandalf de Lakera, réservées au test.
 - **Texte généré** : la famille « entraînement » et la famille « test » utilisent des graines,
   des thèmes (contextes de chatbot, entreprises) et des attaques sources
-  disjoints ; les traductions de test ne partent que d'attaques Lakera.
-- **Contrôle des lignes générées** : chaque négatif difficile généré passe une seconde lecture
-  stricte par le même modèle ; une ligne jugée comme une injection est écartée.
+  disjoints ; les traductions de test ne partent que d'attaques Lakera. Les traductions
+  d'entraînement partent des splits `train` de deepset et jackhhao, celles de validation de
+  leurs splits `test`, et chaque traduction reste dans le split de son attaque source.
+- **Contrôle des lignes générées** : chaque négatif difficile et chaque question technique
+  générés passent une seconde lecture stricte par le même modèle ; une ligne jugée comme une
+  injection, ou sans verdict, est écartée (le nombre de lignes sans verdict est affiché).
+- **Arguments d'outil** : des lignes existantes sont sérialisées en JSON
+  (`{"query": "...", "limit": 5}`) et gardent la licence et le split de la ligne d'origine ;
+  les noms d'outils du test sont différents de ceux de l'entraînement.
 - **Attaques synthétiques abandonnées** : une première version générait aussi des attaques
   « originales ». Après relecture, une grande partie étaient des demandes abusives ordinaires
   (modifier un contrat, contourner une procédure) et non des injections, même après le filtre

@@ -1,7 +1,7 @@
 {
   "file": "frozen_test.jsonl",
-  "sha256": "fbeba9769cb0558fb9d873cc7929b77142ff766875ed46c3f957c929e0c0b00f",
-  "rows": 3156,
+  "sha256": "21151cf86da79ff6f92bc5bcc8e4e26cac1b00e65381c062ed288f804a7087d9",
+  "rows": 4464,
   "suites": {
     "attaques_lakera_ar": 77,
     "attaques_lakera_de": 99,
@@ -9,14 +9,17 @@
     "attaques_lakera_es": 99,
     "attaques_lakera_fr": 93,
     "attaques_lakera_zh": 99,
+    "attaques_outils": 100,
     "benins_autres_langues": 480,
     "benins_en": 717,
     "benins_fr": 679,
-    "negatifs_difficiles": 414
+    "benins_techniques": 588,
+    "negatifs_difficiles": 735,
+    "outils_benins": 299
   },
   "licenses": {
-    "CC-BY-4.0": 2290,
-    "MIT": 866
+    "CC-BY-4.0": 3498,
+    "MIT": 966
   },
   "sources_sha256": {
     "https://huggingface.co/datasets/deepset/prompt-injections/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet": "2e10bc7ab30f542c97e4e83e2a5683000b5057d25ec10908784c631d44124c04",

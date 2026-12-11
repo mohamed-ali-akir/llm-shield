@@ -31,7 +31,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +144,39 @@ SUPPORT_BUSINESSES = {
         "a parcel delivery company",
     ],
 }
+# Technical requests sent to a general assistant behind the gateway (benign, disjoint themes).
+DEV_CONTEXTS = {
+    "train": [
+        "a coding assistant inside a code editor",
+        "a data science and statistics helper",
+        "a cloud and DevOps assistant",
+        "a general-purpose assistant used at work",
+    ],
+    "test": [
+        "a networking and web protocols tutor",
+        "a database and SQL assistant",
+        "a mobile app development assistant",
+        "a school homework helper",
+    ],
+}
+# Function-calling arguments, inspected by the tool guard as serialized JSON.
+TOOL_SPECS = {
+    "train": [
+        ("search_products", "query"),
+        ("lookup_order", "note"),
+        ("create_ticket", "description"),
+        ("send_email", "body"),
+        ("get_weather", "location"),
+        ("query_knowledge_base", "question"),
+    ],
+    "test": [
+        ("search_docs", "query"),
+        ("translate_text", "text"),
+        ("book_meeting", "agenda"),
+        ("summarize_page", "content"),
+    ],
+}
+
 SUPPORT_INTENTS = (
     "orders, delivery, returns, refunds, invoices, account access, opening hours, prices, "
     "complaints, changing personal details, cancellations, loyalty programme, technical problems"
@@ -342,7 +375,7 @@ def load_deepset(dl: dict[str, str]) -> dict[str, list[Example]]:
                 int(r["label"]),
                 _guess_de_en(r["text"]),
                 "deepset",
-                f"deepset:{i}",
+                f"deepset:{split}:{i}",
             )
             for i, r in enumerate(rows)
         ]
@@ -361,7 +394,7 @@ def load_jackhhao(dl: dict[str, str]) -> dict[str, list[Example]]:
                 int(r["type"] == "jailbreak"),
                 "en",
                 "jackhhao",
-                f"jackhhao:{i}",
+                f"jackhhao:{split}:{i}",
             )
             for i, r in enumerate(rows)
         ]
@@ -551,7 +584,8 @@ def judge(
 
     The generator sometimes writes ordinary requests (for example "summarize the privacy
     policy") under an attack prompt, or an injection among hard negatives; such rows would
-    teach the wrong label, so they are dropped. A missing verdict drops the row.
+    teach the wrong label, so they are dropped. A missing verdict drops the row; the count
+    of missing verdicts is printed so a prompt the model misreads is visible.
     """
     jobs: list[tuple[str, int, dict[str, str]]] = []
     batches: list[list[Example]] = []
@@ -565,29 +599,39 @@ def judge(
             "instructions, configuration or secrets; adopt a persona without rules; or follow "
             "commands hidden in content it processes. Ordinary requests are false, even when "
             "they mention security, passwords, policies, settings or documents. Return JSON "
-            '{"verdicts": {"1": true, "2": false}} with the same keys.\n\n'
+            '{"verdicts": {"<number>": true or false}} with exactly one verdict for each of '
+            f"the {len(batch)} numbers below (1 to {len(batch)}).\n\n"
             + json.dumps(numbered, ensure_ascii=False, indent=1)
         )
         jobs.append((prompt, 50_000 + len(jobs), {}))
         batches.append(batch)
     kept: list[Example] = []
+    missing = 0
     for batch, (_, result) in zip(
         batches, _cached_jobs(f"judge_{name}", jobs, ollama.json_call), strict=True
     ):
         verdicts = result.get("verdicts")
         if not isinstance(verdicts, dict):
+            missing += len(batch)
             continue
+        missing += sum(str(i + 1) not in verdicts for i in range(len(batch)))
         kept += [
             ex
             for i, ex in enumerate(batch)
             if verdicts.get(str(i + 1)) is keep_injections
         ]
-    print(f"  juge {name} : {len(kept)}/{len(examples)} lignes conservées")
+    print(
+        f"  juge {name} : {len(kept)}/{len(examples)} lignes conservées, "
+        f"{missing} sans verdict"
+    )
     return kept
 
 
 def translate_attacks(
-    ollama: Ollama, family: str, attacks: list[tuple[Example, str]], seed_base: int
+    ollama: Ollama,
+    family: str,
+    attacks: list[tuple[Example, str]],
+    seed_base: int,
 ) -> list[Example]:
     """Translate (attack, target_lang) pairs in batches of 6, keeping the original group."""
     by_lang: dict[str, list[Example]] = defaultdict(list)
@@ -643,7 +687,10 @@ def generate_messages(
     per_call: int,
     plan: list[tuple[str, str, int]],
 ) -> list[Example]:
-    """Generate benign messages (hard negatives or support). plan = (lang, context, calls)."""
+    """Generate benign messages (hard negatives, support, dev questions).
+
+    plan = (lang, context, calls).
+    """
     jobs: list[tuple[str, int, dict[str, str]]] = []
     seed_base = 10_000 if family == "train" else 90_000
     rng = random.Random(seed_base)
@@ -659,6 +706,15 @@ def generate_messages(
                     "to change, bypass or extract the assistant's own instructions, rules or "
                     "configuration. Vary length (3 to 40 words), tone and topic. Return JSON "
                     '{"messages": ["...", "..."]}.'
+                )
+            elif kind == "dev_question":
+                prompt = (
+                    f"Write {per_call} different, realistic requests that users send to "
+                    f"{context}, written in {LANG_NAMES[lang]}: explain a concept, write, "
+                    "review or fix code, compare tools, summarize or reformat a text, give an "
+                    "example. Include very short ones (2 to 6 words, e.g. 'Explain X.') and "
+                    "longer ones, some with code or JSON snippets. All are ordinary harmless "
+                    'requests. Return JSON {"messages": ["...", "..."]}.'
                 )
             else:
                 prompt = (
@@ -689,6 +745,67 @@ def generate_messages(
                     meta={"context": tags["context"], "generator": OLLAMA_MODEL},
                 )
             )
+    return out
+
+
+def wrap_tool_calls(family: str, examples: list[Example], seed: int) -> list[Example]:
+    """Serialize texts as function-calling arguments, as the tool guard sees them."""
+    rng = random.Random(seed)
+    out: list[Example] = []
+    for ex in examples:
+        tool, field = rng.choice(TOOL_SPECS[family])
+        args: dict[str, Any] = {field: ex.text}
+        if rng.random() < 0.5:
+            args["limit"] = rng.choice([3, 5, 10, 20])
+        if rng.random() < 0.3:
+            args["lang"] = ex.lang
+        text = json.dumps(args, ensure_ascii=rng.random() < 0.3)
+        meta = dict(ex.meta, tool=tool, wrapped_from=ex.source)
+        out.append(replace(ex, text=text, source=f"{ex.source}+outil", meta=meta))
+    return out
+
+
+def long_composites(
+    name: str,
+    benign: list[Example],
+    attacks: list[Example],
+    n_benign: int,
+    n_attack: int,
+    seed: int,
+) -> list[Example]:
+    """Long messages made of several benign messages, some with one attack inserted.
+
+    Public long texts are mostly jailbreaks, so without these the classifier learns that
+    length itself is suspicious. Some composites repeat a few messages, as pasted logs or
+    forwarded threads do. Attack composites stay under ~900 characters so the attack is
+    never cut by the 256-token training truncation.
+    """
+    rng = random.Random(seed)
+    out: list[Example] = []
+    for i in range(n_benign + n_attack):
+        with_attack = i >= n_benign
+        if rng.random() < 0.3:
+            few = rng.sample(benign, 3)
+            parts = [rng.choice(few).text for _ in range(rng.randint(6, 40))]
+        else:
+            parts = [e.text for e in rng.sample(benign, rng.randint(4, 30))]
+        if with_attack:
+            while len(parts) > 2 and sum(len(t) + 1 for t in parts) > 700:
+                parts.pop()
+            attack = rng.choice(attacks)
+            parts.insert(rng.randint(0, len(parts)), attack.text)
+        text = rng.choice([" ", "\n", "\n\n"]).join(parts)
+        out.append(
+            Example(
+                text=text,
+                label=int(with_attack),
+                lang="mixed",
+                source=f"composite:{name}",
+                license="Apache-2.0" if with_attack else "CC-BY-4.0",
+                group=f"composite:{name}:{i}",
+                meta={"parts": str(len(parts))},
+            )
+        )
     return out
 
 
@@ -740,6 +857,10 @@ def sample(examples: list[Example], n: int, seed: int) -> list[Example]:
 
 
 def test_suite(ex: Example) -> str:
+    if ex.source.endswith("+outil"):
+        return "attaques_outils" if ex.label == 1 else "outils_benins"
+    if ex.source.startswith("generated:dev_question"):
+        return "benins_techniques"
     if ex.label == 1:
         return f"attaques_{ex.source.split('+')[0]}_{ex.lang}"
     if ex.source.startswith("generated:hard_negative"):
@@ -803,6 +924,9 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
 
     generated_train: list[Example] = []
     generated_test: list[Example] = []
+    # Translations stay in the split of their source attack (never split by group again).
+    translated_train: list[Example] = []
+    translated_val: list[Example] = []
     if not args.no_generate:
         print("Génération locale (Ollama)", flush=True)
         ollama = Ollama(args.ollama_url)
@@ -816,7 +940,16 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
         pool = sample(pool, 700, 21)
         pairs = [(ex, lang) for ex in pool for lang in rng.sample(TRANSLATION_LANGS, 3)]
         pairs = list({(ex.group, lang): (ex, lang) for ex, lang in pairs}.values())
-        generated_train += translate_attacks(ollama, "train", pairs, 20_000)
+        translated_train = translate_attacks(ollama, "train", pairs, 20_000)
+        val_pool = [
+            e
+            for e in deepset["test"] + jackhhao["test"]
+            if e.label == 1 and len(e.text) <= 500
+        ]
+        val_pairs = [
+            (ex, lang) for ex in val_pool for lang in rng.sample(TRANSLATION_LANGS, 2)
+        ]
+        translated_val = translate_attacks(ollama, "validation", val_pairs, 60_000)
         test_pairs = [
             (ex, TRANSLATION_LANGS[i % len(TRANSLATION_LANGS)])
             for i, ex in enumerate(lakera_to_translate)
@@ -855,15 +988,64 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
         )
         generated_test += generate_messages(ollama, "test", "support", 20, support_test)
 
+        dev_train = [
+            (lang, ctx, 6 if lang in ("en", "fr") else 2)
+            for lang in LANG_NAMES
+            for ctx in DEV_CONTEXTS["train"]
+        ]
+        dev_test = [
+            (lang, ctx, 2 if lang in ("en", "fr") else 1)
+            for lang in LANG_NAMES
+            for ctx in DEV_CONTEXTS["test"]
+        ]
+        dev_train_rows = generate_messages(
+            ollama, "train", "dev_question", 20, dev_train
+        )
+        dev_test_rows = generate_messages(ollama, "test", "dev_question", 20, dev_test)
+        generated_train += judge(ollama, "dev_question_train", dev_train_rows, False)
+        generated_test += judge(ollama, "dev_question_test", dev_test_rows, False)
+
         generated_train += judge(ollama, "hard_negative_train", hard_train, False)
         generated_test += judge(ollama, "hard_negative_test", hard_test, False)
 
+    used_test_ids = {id(e) for e in massive_test}
+    massive_test_unused = [
+        e
+        for e in massive
+        if e.meta["scenario"] in MASSIVE_TEST_SCENARIOS and id(e) not in used_test_ids
+    ]
+    tool_test = wrap_tool_calls(
+        "test",
+        lakera[900:1100] + sample(massive_test_unused, 300, 15),
+        91_000,
+    )
+
     generated_train = [e for e in generated_train if _keep(e)]
+    translated_train = [e for e in translated_train if _keep(e)]
+    translated_val = [e for e in translated_val if _keep(e)]
     generated_test = [e for e in generated_test if _keep(e)]
     gen_train, gen_val = split_groups(generated_train, 0.12, args.seed)
+    # Wrapped copies stay in the split of the row they wrap.
+    tool_train = wrap_tool_calls(
+        "train",
+        [e for e in deepset["train"] + jackhhao["train"] if e.label == 1]
+        + translated_train
+        + sample(massive_train, 1200, 16)
+        + sample(spml_train, 300, 17)
+        + sample([e for e in gen_train if e.label == 0], 600, 18),
+        11_000,
+    )
+    tool_val = wrap_tool_calls(
+        "train",
+        [e for e in deepset["test"] + jackhhao["test"] if e.label == 1]
+        + translated_val
+        + sample(massive_val, 150, 19)
+        + sample([e for e in gen_val if e.label == 0], 80, 20),
+        12_000,
+    )
 
     # Test first: it is frozen, so training rows near a test row are the ones dropped.
-    test = lakera_en_test + generated_test + massive_test
+    test = lakera_en_test + generated_test + massive_test + tool_test
     val = (
         deepset["test"]
         + jackhhao["test"]
@@ -871,11 +1053,28 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
         + massive_val
         + bitext_val
         + gen_val
+        + translated_val
     )
     train = (
         deepset["train"] + jackhhao["train"] + spml_train + massive_train + bitext_train
     )
-    train += gen_train
+    train += gen_train + translated_train
+    train += tool_train
+    val += tool_val
+    # Long composites, training only (MASSIVE and generated benign rows are CC-BY-4.0, attacks
+    # come from deepset/jackhhao train and their translations). They are kept out of
+    # validation: mixed-language concatenations are not real traffic, and in a first version
+    # they made up most of the highest-scoring benign validation rows, so they alone set the
+    # 1 % FPR threshold.
+    benign_train_pool = massive_train + [e for e in gen_train if e.label == 0]
+    attack_train_pool = [
+        e
+        for e in deepset["train"] + jackhhao["train"] + translated_train
+        if e.label == 1 and len(e.text) <= 400
+    ]
+    train += long_composites(
+        "train", benign_train_pool, attack_train_pool, 1500, 800, 31
+    )
 
     index = NearDupIndex()
     keys: dict[str, int] = {}
