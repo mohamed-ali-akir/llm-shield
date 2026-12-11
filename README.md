@@ -49,7 +49,7 @@ docker compose up --build -d
 curl -s http://localhost:8000/health   # {"status": "ok"} ; détails (version, politique, modèle) : GET /api/v1/health/details avec la clé admin
 ```
 
-L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel ou sans modèle valide. Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
+L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel, sans modèle valide, ou sans deux choix explicites dans `config/policy.yaml` : `limits.leading_system_policy` (`trusted` si votre serveur écrit le prompt système, `pinned` si le client construit l'historique) et `output.third_party_contact_pii` (`mask` si le modèle voit des données clients). Le fichier livré fait ces choix (`trusted`, `mask`) ; relisez-les avant de déployer ([docs/EXPLOITATION.md](docs/EXPLOITATION.md#choix-obligatoires-en-production)). Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
 
 ### En local (fournisseur simulé, sans clé)
 

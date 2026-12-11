@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from llm_shield.config import Settings
 from llm_shield.firewall import FirewallEngine
 from llm_shield.metrics import ShieldMetrics
-from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
 from llm_shield.storage.audit import AuditEvent, AuditStats, AuditStore, Decision
 
 
@@ -55,6 +55,8 @@ def build_admin_router(
             reloaded = await asyncio.to_thread(load_policy, cfg.policy_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid policy file: {exc}") from exc
+        if cfg.env == "production" and (error := production_choices_error(reloaded)):
+            raise HTTPException(status_code=400, detail=f"Invalid policy file: {error}")
         engine.policy = reloaded
         engine.clear_verdict_cache()
         return {"reloaded": True, "version": reloaded.version, "mode": reloaded.mode}

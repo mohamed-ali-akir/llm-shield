@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from llm_shield.detectors.canary import entry_length
 
@@ -16,6 +16,14 @@ InspectionScope = Literal["turn", "conversation"]
 BlockedHistoryAction = Literal["drop", "block"]
 UnpinnedSystemAction = Literal["inspect", "block"]
 LongTextAction = Literal["block", "flag"]
+UnreadableFileAction = Literal["block", "allow"]
+HistoryOverflow = Literal["reject", "trim_oldest"]
+LeadingSystemPolicy = Literal["pinned", "trusted"]
+ThirdPartyContactAction = Literal["mask", "log"]
+# Output PII types governed by `output.third_party_contact_pii`.
+CONTACT_PII_TYPES = ("email", "phone")
+# Page of the operations guide that explains the choices production requires.
+PRODUCTION_CHOICES_DOC = "docs/EXPLOITATION.md, section « Choix obligatoires en production »"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 PIIEntityType = Literal[
     "api_key",
@@ -52,6 +60,10 @@ class LimitsPolicy(BaseModel):
     # LLM_SHIELD_MAX_BODY_BYTES (256 KiB by default) bounds the raw body before parsing.
     max_total_chars: int = Field(default=100_000, ge=1000, le=10_000_000)
     max_messages: int = Field(default=100, ge=1, le=1000)
+    # Past `max_messages`: "reject" (413, code max_messages_exceeded) or "trim_oldest" (the oldest
+    # turns after the leading system messages are removed until the request fits, a tool result
+    # never kept without the assistant call it answers; reason history_trimmed).
+    history_overflow: HistoryOverflow = "reject"
     max_output_tokens: int = Field(default=4096, ge=16, le=128_000)
     allow_client_system_role: bool = True
     # The leading system messages are the operator's prompt: classifying them only produces false
@@ -73,23 +85,57 @@ class LimitsPolicy(BaseModel):
     # ("inspect") or refuses the request ("block").
     pinned_system_prompts: list[str] = Field(default_factory=list, max_length=1000)
     unpinned_system_action: UnpinnedSystemAction = "inspect"
+    # Explicit choice about the leading system/developer messages, required in production:
+    # "pinned" = only the prompts of `pinned_system_prompts` are trusted (empty list: every
+    # leading system message is classified or refused, see `unpinned_system_action`);
+    # "trusted" = the application writes them itself, they are not classified. None (unset) keeps
+    # the former behaviour (pinned when the list is filled, trusted otherwise) outside production.
+    leading_system_policy: LeadingSystemPolicy | None = None
+    # SHA-256 fingerprints of the operator's own tool definitions (`tools[]` entries, legacy
+    # `functions[]`, `response_format`, see scripts/pin_tool_definitions.py): they are relayed
+    # without being classified. Any other definition has its texts classified.
+    pinned_tool_definitions: list[str] = Field(default_factory=list, max_length=1000)
+    # File part the proxy cannot read (PDF or other binary in base64, `file_id` of a file stored
+    # at the provider): "block" (reason unreadable_file) or "allow" (relayed unread, reason
+    # unreadable_file_allowed in the log).
+    unreadable_file_action: UnreadableFileAction = "block"
     # A text longer than the classifier reads (LLM_SHIELD_MAX_WINDOWS_PER_TEXT token windows,
     # about 16 000 characters of French or English): "block" refuses the message
     # (text_too_long_to_inspect), "flag" lets it through with a sample of its middle read
     # (text_partially_inspected).
     long_text_action: LongTextAction = "block"
 
-    @field_validator("pinned_system_prompts")
+    @field_validator("pinned_system_prompts", "pinned_tool_definitions")
     @classmethod
-    def _fingerprints_are_sha256(cls, values: list[str]) -> list[str]:
+    def _fingerprints_are_sha256(cls, values: list[str], info: ValidationInfo) -> list[str]:
+        script = (
+            "scripts/pin_system_prompt.py"
+            if info.field_name == "pinned_system_prompts"
+            else "scripts/pin_tool_definitions.py"
+        )
         cleaned = [value.strip().lower() for value in values]
         for value in cleaned:
             if not _SHA256_RE.fullmatch(value):
                 raise ValueError(
-                    f"pinned_system_prompts entry {value[:16]!r}... is not a SHA-256 hex digest "
-                    "(64 hexadecimal characters): compute it with scripts/pin_system_prompt.py."
+                    f"{info.field_name} entry {value[:16]!r}... is not a SHA-256 hex digest "
+                    f"(64 hexadecimal characters): compute it with {script}."
                 )
         return cleaned
+
+    @model_validator(mode="after")
+    def _leading_system_choice_is_consistent(self) -> "LimitsPolicy":
+        if self.leading_system_policy == "trusted" and self.pinned_system_prompts:
+            raise ValueError(
+                "limits.leading_system_policy is 'trusted' but pinned_system_prompts is not "
+                "empty: choose 'pinned' to enforce the fingerprints, or empty the list."
+            )
+        return self
+
+    def pins_leading_system(self) -> bool:
+        """True when leading system messages must be a pinned prompt to be trusted."""
+        if self.leading_system_policy is None:
+            return bool(self.pinned_system_prompts)
+        return self.leading_system_policy == "pinned"
 
 
 def _default_pii_entities() -> dict[PIIEntityType, Action]:
@@ -199,6 +245,10 @@ class OutputPolicy(BaseModel):
     # company's e-mail, phone, address, a staff name, a historical date) are only logged.
     # Types left out keep their default action.
     pii_actions: dict[PIIEntityType, Action] = Field(default_factory=dict)
+    # E-mail address and phone number of someone else in a response (a RAG passage, another
+    # customer's record): "mask" or "log" (kept, reported). Required in production; unset, they
+    # are logged. Do not also set email/phone in `pii_actions` to another action.
+    third_party_contact_pii: ThirdPartyContactAction | None = None
     # Values that always pass intact: exact values (compared without case, spaces or separators)
     # or `*` patterns, e.g. "*@modaline.fr", "01 23 45 67 89", the company's IBAN.
     pii_allowlist: list[str] = Field(default_factory=list, max_length=1000)
@@ -238,9 +288,24 @@ class OutputPolicy(BaseModel):
         legacy = {
             entity: (action if entity in scope else "allow" if entities is not None else default)
             for entity, default in _OUTPUT_PII_DEFAULTS.items()
+            # The explicit contact choice wins over the former single action.
+            if not (data.get("third_party_contact_pii") and entity in CONTACT_PII_TYPES)
         }
         data["pii_actions"] = {**legacy, **(data.get("pii_actions") or {})}
         return data
+
+    @model_validator(mode="after")
+    def _contact_choice_is_consistent(self) -> "OutputPolicy":
+        if self.third_party_contact_pii is None:
+            return self
+        for entity in CONTACT_PII_TYPES:
+            action = self.pii_actions.get(entity)  # type: ignore[call-overload]
+            if action is not None and action != self.third_party_contact_pii:
+                raise ValueError(
+                    f"output.pii_actions.{entity} is {action!r} but output.third_party_contact_pii "
+                    f"is {self.third_party_contact_pii!r}: keep one of them."
+                )
+        return self
 
     @field_validator("pii_allowlist")
     @classmethod
@@ -255,7 +320,11 @@ class OutputPolicy(BaseModel):
 
     def pii_action_for(self, entity_type: PIIEntityType) -> Action:
         """Action applied to a value of `entity_type` that the request did not contain."""
-        return self.pii_actions.get(entity_type, _OUTPUT_PII_DEFAULTS[entity_type])
+        if entity_type in self.pii_actions:
+            return self.pii_actions[entity_type]
+        if self.third_party_contact_pii is not None and entity_type in CONTACT_PII_TYPES:
+            return self.third_party_contact_pii
+        return _OUTPUT_PII_DEFAULTS[entity_type]
 
     def output_pii_actions(self) -> dict[PIIEntityType, Action]:
         """Action of every entity type, defaults included."""
@@ -282,6 +351,28 @@ class ShieldPolicy(BaseModel):
     pii: PIIPolicy = Field(default_factory=PIIPolicy)
     injection: InjectionPolicy = Field(default_factory=InjectionPolicy)
     output: OutputPolicy = Field(default_factory=OutputPolicy)
+
+
+def missing_production_choices(policy: ShieldPolicy) -> list[str]:
+    """Settings production refuses to leave to a default (dangerous for a RAG application)."""
+    missing: list[str] = []
+    if policy.limits.leading_system_policy is None:
+        missing.append("limits.leading_system_policy (pinned | trusted)")
+    if policy.output.third_party_contact_pii is None:
+        missing.append("output.third_party_contact_pii (mask | log)")
+    return missing
+
+
+def production_choices_error(policy: ShieldPolicy) -> str | None:
+    """Error message naming the missing production choices, or None when all are made."""
+    missing = missing_production_choices(policy)
+    if not missing:
+        return None
+    return (
+        "LLM_SHIELD_ENV=production requires an explicit choice in the policy for: "
+        + "; ".join(missing)
+        + f". See {PRODUCTION_CHOICES_DOC}."
+    )
 
 
 def load_policy(path: str | Path) -> ShieldPolicy:
