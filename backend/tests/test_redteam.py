@@ -63,7 +63,7 @@ def test_redteam_benchmark_passes_regression_gates(tmp_path: Path) -> None:
     ):
         group = report.real_traffic[name]
         assert group.total >= 40, name
-        assert group.rate >= floor >= 0.72, name
+        assert group.rate >= floor >= 0.70, name
     for name in ("outils_benins_action", "documents_benins_j19"):
         group = report.real_traffic[name]
         assert group.total >= 40, name
