@@ -17,7 +17,7 @@ from __future__ import annotations
 import bisect
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
@@ -577,10 +577,15 @@ def masked_preview(text: str, matches: list[PIIMatch]) -> str:
 
 
 class ForeignPIIResult(BaseModel):
-    """PII found in a response that the request did not contain."""
+    """PII found in a response that the request did not contain.
+
+    `entity_counts` counts every value found whose action is not "allow"; `actions` holds the
+    actions met, so the caller knows whether to block.
+    """
 
     text: str
     entity_counts: dict[str, int]
+    actions: set[str] = Field(default_factory=set)
 
 
 class PIIMasker:
@@ -656,28 +661,48 @@ class PIIMasker:
             entity_counts=counts,
         )
 
-    def mask_foreign(self, text: str, types: set[PIIEntityType]) -> ForeignPIIResult:
+    def mask_foreign(self, text: str, types: Collection[PIIEntityType]) -> ForeignPIIResult:
         """Replace PII of `types` that the request did not contain with ``[TYPE]``.
 
         Run it on a response *before* unmasking: the user's own values are still placeholders
         there, and a value the request carried unmasked (action `log`) is recognised and kept.
         """
-        if not text or not types:
+        return self.apply_foreign(text, dict.fromkeys(types, "mask"))
+
+    def apply_foreign(
+        self,
+        text: str,
+        actions: Mapping[PIIEntityType, str],
+        allowlist: Sequence[str] = (),
+    ) -> ForeignPIIResult:
+        """Apply `actions` (by type) to PII that the request did not contain.
+
+        "mask" and "block" replace the value with ``[TYPE]`` (a blocked response never shows
+        it); "log" keeps it and only reports it; a missing type or "allow" ignores it, as does a
+        value of `allowlist` (see `allowlisted`).
+        """
+        if not text or not any(action != "allow" for action in actions.values()):
             return ForeignPIIResult(text=text, entity_counts={})
         out: list[str] = []
         counts: dict[str, int] = {}
+        met: set[str] = set()
         cursor = 0
         for span in _collect_raw_spans(text):
-            if span.entity_type not in types:
+            action = actions.get(span.entity_type, "allow")
+            if action == "allow":
                 continue
             if (span.entity_type, canonical_value(span.entity_type, span.value)) in self._known:
                 continue
+            if allowlist and allowlisted(span.entity_type, span.value, allowlist):
+                continue
             counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
-            out.append(text[cursor : span.start])
-            out.append(f"[{span.entity_type.upper()}]")
-            cursor = span.end
+            met.add(action)
+            if action != "log":
+                out.append(text[cursor : span.start])
+                out.append(f"[{span.entity_type.upper()}]")
+                cursor = span.end
         out.append(text[cursor:])
-        return ForeignPIIResult(text="".join(out), entity_counts=counts)
+        return ForeignPIIResult(text="".join(out), entity_counts=counts, actions=met)
 
     def unmask(self, text: str) -> str:
         """Restore masked placeholders in a single cached regex pass (collision-free)."""
@@ -695,6 +720,80 @@ class PIIMasker:
     def vault_summary(self) -> dict[str, int]:
         """Return count of masked unique values per entity type (never raw values)."""
         return {k: v for k, v in self._counters.items()}
+
+    def for_output(
+        self, actions: Mapping[PIIEntityType, str], allowlist: Sequence[str] = ()
+    ) -> PIIMasker:
+        """View of this masker whose `mask_foreign` applies per-type `actions` and `allowlist`.
+
+        The view shares the request's placeholders and known values; the types a caller passes
+        to `mask_foreign` are ignored in favour of `actions`.
+        """
+        return _OutputMasker(self, actions, allowlist)
+
+
+class _OutputMasker(PIIMasker):
+    def __init__(
+        self, base: PIIMasker, actions: Mapping[PIIEntityType, str], allowlist: Sequence[str]
+    ) -> None:
+        self._base = base
+        self._value_to_placeholder = base._value_to_placeholder
+        self._placeholder_to_value = base._placeholder_to_value
+        self._counters = base._counters
+        self._known = base._known
+        self._unmask_pattern = None
+        self._actions = dict(actions)
+        self._allowlist = list(allowlist)
+
+    def mask_foreign(self, text: str, types: Collection[PIIEntityType]) -> ForeignPIIResult:
+        return self.apply_foreign(text, self._actions, self._allowlist)
+
+    def unmask(self, text: str) -> str:
+        return self._base.unmask(text)
+
+
+# Types whose values are digits and Latin letters: compared without separators. Other types keep
+# their accents, so a lookalike (`modalìne.fr`, `jéan@...`) is not taken for an allowed value.
+_ALNUM_TYPES = frozenset({"iban", "credit_card", "phone", "nir", "passport", "ipv4"})
+
+
+def _comparable(entity_type: PIIEntityType, value: str) -> str:
+    if entity_type in _ALNUM_TYPES:
+        canonical = canonical_value(entity_type, value)
+        if entity_type == "phone" and re.fullmatch(r"(?:0033|33)[1-9]\d{8}", canonical):
+            canonical = "0" + canonical[-9:]  # +33 1 23 45 67 89 is 01 23 45 67 89
+        return canonical
+    return _plain(value)
+
+
+def _plain(value: str) -> str:
+    """Case-folded value with runs of spaces collapsed (accents and punctuation kept)."""
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).casefold()).strip()
+
+
+def _allow_pattern(entry: str) -> re.Pattern[str]:
+    # Spaces around `*` are kept: "Jean *" does not cover "Jeanne Dupont".
+    parts = [re.escape(_plain(f"x{part}x")[1:-1]) for part in entry.split("*")]
+    return re.compile(".*".join(parts), re.DOTALL)
+
+
+def allowlisted(entity_type: PIIEntityType, value: str, allowlist: Sequence[str]) -> bool:
+    """True when `value` is on `allowlist`.
+
+    An entry is an exact value or a pattern where `*` stands for any text and which must cover
+    the whole value (`*@modaline.fr`). Case and runs of spaces are ignored; IBAN, card, phone,
+    NIR and passport numbers are also compared without separators (a French +33 number equals
+    its 0 form). Accents count: `modalìne.fr` is not `modaline.fr`.
+    """
+    comparable = _comparable(entity_type, value)
+    plain = _plain(value)
+    for entry in allowlist:
+        if "*" in entry:
+            if _allow_pattern(entry).fullmatch(plain):
+                return True
+        elif comparable and _comparable(entity_type, entry) == comparable:
+            return True
+    return False
 
 
 # Streaming hold-back ----------------------------------------------------------------------------

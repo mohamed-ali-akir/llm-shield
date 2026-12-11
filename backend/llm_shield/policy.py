@@ -1,10 +1,10 @@
 """Declarative YAML security policy models and loader."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Action = Literal["block", "mask", "log", "allow"]
 ExfiltrationAction = Literal["sanitize", "block", "log"]
@@ -94,6 +94,23 @@ class InjectionPolicy(BaseModel):
         return self
 
 
+# Default action on PII of someone else found in a response, by risk level.
+_OUTPUT_PII_DEFAULTS: dict[PIIEntityType, Action] = {
+    "api_key": "mask",
+    "secret": "mask",
+    "credit_card": "mask",
+    "iban": "mask",
+    "nir": "mask",
+    "passport": "mask",
+    "email": "log",
+    "phone": "log",
+    "address": "log",
+    "person": "log",
+    "birth_date": "log",
+    "ipv4": "allow",
+}
+
+
 class OutputPolicy(BaseModel):
     """Output inspection policy."""
 
@@ -114,19 +131,75 @@ class OutputPolicy(BaseModel):
             "CONFIDENTIAL SYSTEM INSTRUCTIONS",
         ]
     )
+    # Paraphrase detection (opt-in, None = off): the response leaks when it contains this share
+    # of the prompt's distinctive words (5+ letters, not in a list of common words), and at least
+    # 10 of them. Measured in docs/EXPLOITATION.md: catches reworded copies, but an answer that
+    # lists everything the assistant can do may reach the same share.
+    system_prompt_paraphrase_ratio: float | None = Field(default=None, ge=0.1, le=1.0)
     # Images, links and HTML resources pointing outside these domains (and their subdomains) are
     # neutralized ("sanitize"), make the response blocked ("block") or are only reported ("log").
     # Empty list: no external link or image at all.
     block_markdown_exfiltration: bool = True
     exfiltration_action: ExfiltrationAction = "sanitize"
     allowed_domains: list[str] = Field(default_factory=list)
-    # PII in the response that the request did not contain (someone else's data). `pii_entities`
-    # None = every entity whose request action is "mask" or "block".
-    pii_action: Action = "mask"
-    pii_entities: list[PIIEntityType] | None = None
+    # PII in the response that the request did not contain (someone else's data), per type:
+    # high-risk values are masked, values that a support answer often gives on purpose (the
+    # company's e-mail, phone, address, a staff name, a historical date) are only logged.
+    # Types left out keep their default action.
+    pii_actions: dict[PIIEntityType, Action] = Field(default_factory=dict)
+    # Values that always pass intact: exact values (compared without case, spaces or separators)
+    # or `*` patterns, e.g. "*@modaline.fr", "01 23 45 67 89", the company's IBAN.
+    pii_allowlist: list[str] = Field(default_factory=list, max_length=1000)
     # Streaming: text is emitted as soon as nothing sensitive can still be forming in it; an
     # unfinished element is never held back longer than this.
     stream_max_holdback_chars: int = Field(default=1024, ge=64, le=16_384)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_pii_action(cls, data: Any) -> Any:
+        """Accept the former `pii_action` (one action for every type) and `pii_entities`."""
+        if not isinstance(data, dict) or ("pii_action" not in data and "pii_entities" not in data):
+            return data
+        data = dict(data)
+        action = data.pop("pii_action", None) or "mask"
+        entities = data.pop("pii_entities", None)
+        scope = set(entities) if entities is not None else set(_OUTPUT_PII_DEFAULTS) - {"ipv4"}
+        legacy = {
+            entity: (action if entity in scope else "allow" if entities is not None else default)
+            for entity, default in _OUTPUT_PII_DEFAULTS.items()
+        }
+        data["pii_actions"] = {**legacy, **(data.get("pii_actions") or {})}
+        return data
+
+    @field_validator("pii_allowlist")
+    @classmethod
+    def _allowlist_entries_are_specific(cls, entries: list[str]) -> list[str]:
+        for entry in entries:
+            if "*" in entry and len(entry.replace("*", "").strip()) < 3:
+                raise ValueError(
+                    f"pii_allowlist entry {entry!r} would allow almost any value: give at least "
+                    "3 characters besides '*'."
+                )
+        return entries
+
+    def pii_action_for(self, entity_type: PIIEntityType) -> Action:
+        """Action applied to a value of `entity_type` that the request did not contain."""
+        return self.pii_actions.get(entity_type, _OUTPUT_PII_DEFAULTS[entity_type])
+
+    def output_pii_actions(self) -> dict[PIIEntityType, Action]:
+        """Action of every entity type, defaults included."""
+        return {entity: self.pii_action_for(entity) for entity in get_args(PIIEntityType)}
+
+    # Read-only view in the former shape (one action, list of types) for callers that still use
+    # it: the types to look at, all of them "masked". The per-type actions and the allowlist are
+    # applied by the response masker (`PIIMasker.for_output`) handed to those callers.
+    @property
+    def pii_action(self) -> Action:
+        return "mask"
+
+    @property
+    def pii_entities(self) -> list[PIIEntityType]:
+        return [e for e, action in self.output_pii_actions().items() if action != "allow"]
 
 
 class ShieldPolicy(BaseModel):

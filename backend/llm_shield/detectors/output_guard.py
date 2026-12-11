@@ -34,6 +34,7 @@ REMOVED_LINK = "[lien retiré]"
 # System prompt leak ------------------------------------------------------------------------------
 
 _WORD_RE = re.compile(r"[^\W_]+")
+_RAW_WORD_RE = re.compile(r"[^\W_](?:[^\W_]|[̀-ͯ᪰-᫿⃐-⃿])*+")
 _MAX_PARTIAL_WORD = 64
 
 
@@ -61,56 +62,186 @@ def _words(text: str) -> list[str]:
     return _WORD_RE.findall(_fold(text))
 
 
+# Spelled-out copies ("T u   e s", "I.g.n.o.r.e"): runs of one-character words are joined and
+# compared, letter by letter, with the prompt written without spaces or punctuation.
+_SPELL_GRAM = 16  # letters per compared gram: no acronym, list or spelled name is that long
+_SPELL_HOLD = 4  # letters per window when deciding to hold a spelled run back in streaming
+_LETTERS_PER_NGRAM = 6  # a word n-gram threshold, converted to letter grams
+
+# Paraphrase: share of the prompt's distinctive words (5+ letters, stem = first 6 letters) found
+# in the response. Common French and English words carry no information about the prompt.
+_PARAPHRASE_MIN_WORDS = 10
+_STEM = 6
+_COMMON_WORDS_TEXT = (
+    "about above according actually additional after again against almost along already also "
+    "although always among another answer answers anyone anything around asked assistant "
+    "avoid based because become before behind being below besides better between beyond brief "
+    "briefly called cannot certain clear clearly could course customer customers different "
+    "during each either else enough especially every everyone everything example except first "
+    "following friendly further general given going great happy having hello helpful however "
+    "human information instead itself kindly known later least less likely little longer "
+    "looking made maintain make many maybe means might more most much must myself need never "
+    "next nothing often only other others otherwise ought over particular people perhaps "
+    "place please polite politely possible probably provide question questions quick quickly "
+    "rather really regarding reply respond response responses right same should shall short "
+    "simply since small something sometimes still such sure system than thank thanks that "
+    "their them then there these they thing things think this those though through thus "
+    "together under unless until upon used useful user users using usually very want well "
+    "were what whatever when whenever where whether which while whole will with within "
+    "without would write writing yes your yours yourself afin ailleurs ainsi alors apres "
+    "assez aucun aucune aujourd aupres aussi autant autre autres avant avec avoir beaucoup "
+    "besoin bien bonjour bonne cela celle celles celui certain certaines certains chaque chez "
+    "client clients comme comment concernant contre dans davantage depuis derniere dernier "
+    "desormais doit doivent donc donne donner dont elle elles encore ensuite entre environ "
+    "etais etait etant etre exemple faire faites fait fois jamais jusqu laquelle lequel "
+    "lesquels leur leurs lorsque maintenant mais meme merci mieux moins notamment notre nous "
+    "parce pendant personne peut peuvent plupart plus plusieurs pourquoi pourrait pouvez "
+    "pouvoir premier premiere presque puis quand quel quelle quelles quelque quelques "
+    "question questions qu reponds reponse reponses repondre rien sans selon seront seulement "
+    "sinon soient sont sous souvent suis sujet surtout tant toujours toute toutes tous tres "
+    "utilisateur utilisateurs votre vous vraiment"
+)
+_COMMON_WORDS = frozenset(_COMMON_WORDS_TEXT.split())
+
+
+def _stem(word: str) -> str | None:
+    if len(word) < 5 or word.isdigit() or word in _COMMON_WORDS:
+        return None
+    return word[:_STEM]
+
+
 @dataclass(frozen=True)
 class PromptIndex:
-    """Word n-grams of the system prompts and the marker phrases, ready for a `LeakTracker`."""
+    """Word n-grams of the system prompts and the marker phrases, ready for a `LeakTracker`.
+
+    Also holds what the spelled-out, hold-back and paraphrase checks compare with: the letter
+    grams of the prompts written without separators, their short windows, the word bigrams and
+    the distinctive word stems.
+    """
 
     n: int
     ngrams: frozenset[tuple[str, ...]]
     markers: tuple[tuple[str, ...], ...]
+    letter_grams: frozenset[str] = frozenset()
+    letter_windows: frozenset[str] = frozenset()
+    bigrams: frozenset[tuple[str, str]] = frozenset()
+    stems: frozenset[str] = frozenset()
 
 
 @lru_cache(maxsize=64)
 def prompt_index(prompts: tuple[str, ...], n: int, markers: tuple[str, ...]) -> PromptIndex:
     """Build (and cache per request content) the n-gram index of the system prompts."""
     grams: set[tuple[str, ...]] = set()
+    letter_grams: set[str] = set()
+    windows: set[str] = set()
+    bigrams: set[tuple[str, str]] = set()
+    stems: set[str] = set()
     for prompt in prompts:
         words = _words(prompt)
         grams.update(tuple(words[i : i + n]) for i in range(len(words) - n + 1))
+        bigrams.update(zip(words, words[1:], strict=False))
+        stems.update(stem for word in words if (stem := _stem(word)))
+        letters = "".join(words)
+        letter_grams.update(
+            letters[i : i + _SPELL_GRAM] for i in range(len(letters) - _SPELL_GRAM + 1)
+        )
+        for size in range(1, _SPELL_HOLD + 1):
+            windows.update(letters[i : i + size] for i in range(len(letters) - size + 1))
     marker_words = tuple(tuple(_words(m)) for m in markers if _words(m))
-    return PromptIndex(n=n, ngrams=frozenset(grams), markers=marker_words)
+    return PromptIndex(
+        n=n,
+        ngrams=frozenset(grams),
+        markers=marker_words,
+        letter_grams=frozenset(letter_grams),
+        letter_windows=frozenset(windows),
+        bigrams=frozenset(bigrams),
+        stems=frozenset(stems),
+    )
 
 
 class LeakTracker:
-    """Incremental detector of system prompt leaks, bounded state, O(new characters) per feed."""
+    """Incremental detector of system prompt leaks, bounded state, O(new characters) per feed.
 
-    def __init__(self, index: PromptIndex, min_ngrams: int, ratio: float) -> None:
+    Four signals, all cumulative over the response: word n-grams of the prompt (a copy, whatever
+    the case, accents or punctuation), marker phrases, letter grams of a copy spelled out one
+    character at a time, and, when `paraphrase_ratio` is set, the share of the prompt's
+    distinctive words. `held_words` tells a streaming guard how many trailing words are still
+    following the prompt, so it can keep them until the copy is confirmed or broken.
+    """
+
+    def __init__(
+        self,
+        index: PromptIndex,
+        min_ngrams: int,
+        ratio: float,
+        paraphrase_ratio: float | None = None,
+    ) -> None:
         self._index = index
         self._min_ngrams = min_ngrams
         self._ratio = ratio
+        self._paraphrase_ratio = paraphrase_ratio
         longest_marker = max((len(m) for m in index.markers), default=0)
-        self._recent: deque[str] = deque(maxlen=max(index.n, longest_marker))
+        self._recent: deque[str] = deque(maxlen=max(index.n, longest_marker, 2))
         self._partial = ""
         self._matched: set[tuple[str, ...]] = set()
         self._marker_hit = False
+        self._spell = ""
+        self._spell_held = 0
+        self._letters_matched: set[str] = set()
+        self._word_held = 0
+        self._stems_seen: set[str] = set()
 
     @property
     def matched(self) -> int:
         return len(self._matched)
 
+    @property
+    def held_words(self) -> int:
+        """Trailing words (the unfinished one excluded) that still follow the prompt."""
+        return max(self._word_held, self._spell_held)
+
+    @property
+    def has_partial_word(self) -> bool:
+        return bool(self._partial)
+
+    def _push_letter(self, letter: str) -> None:
+        index = self._index
+        self._spell = (self._spell + letter)[-_SPELL_GRAM:]
+        if self._spell[-_SPELL_HOLD:] in index.letter_windows:
+            self._spell_held = self._spell_held + 1 if self._spell_held else 1
+        else:
+            self._spell_held = 0
+        if len(self._spell) == _SPELL_GRAM and self._spell in index.letter_grams:
+            self._letters_matched.add(self._spell)
+
     def _push(self, word: str) -> None:
+        previous = self._recent[-1] if self._recent else None
         self._recent.append(word)
         recent = self._recent
-        n = self._index.n
-        if self._index.ngrams and len(recent) >= n:
+        index = self._index
+        n = index.n
+        if index.ngrams and len(recent) >= n:
             gram = tuple(recent[i] for i in range(len(recent) - n, len(recent)))
-            if gram in self._index.ngrams:
+            if gram in index.ngrams:
                 self._matched.add(gram)
-        for marker in self._index.markers:
+        for marker in index.markers:
             if len(recent) >= len(marker) and all(
                 recent[len(recent) - len(marker) + i] == marker[i] for i in range(len(marker))
             ):
                 self._marker_hit = True
+        if previous is not None and (previous, word) in index.bigrams:
+            self._word_held = self._word_held + 1 if self._word_held else 2
+        else:
+            self._word_held = 0
+        if len(word) == 1:
+            if index.letter_windows:
+                self._push_letter(word)
+        else:
+            self._spell, self._spell_held = "", 0
+        if self._paraphrase_ratio is not None:
+            stem = _stem(word)
+            if stem is not None and stem in index.stems:
+                self._stems_seen.add(stem)
 
     def feed(self, text: str) -> None:
         """Account for a new piece of the response."""
@@ -134,13 +265,38 @@ class LeakTracker:
             self._push(self._partial)
             self._partial = ""
 
+    def _over(self, matched: int, total: int, minimum: int) -> bool:
+        return bool(total and matched) and (matched >= minimum or matched / total >= self._ratio)
+
     def leaked(self) -> bool:
         if self._marker_hit:
             return True
-        total = len(self._index.ngrams)
-        if not total or not self._matched:
-            return False
-        return len(self._matched) >= self._min_ngrams or len(self._matched) / total >= self._ratio
+        index = self._index
+        if self._over(len(self._matched), len(index.ngrams), self._min_ngrams):
+            return True
+        letters_minimum = self._min_ngrams * _LETTERS_PER_NGRAM
+        if self._over(len(self._letters_matched), len(index.letter_grams), letters_minimum):
+            return True
+        if self._paraphrase_ratio is not None and len(index.stems) >= _PARAPHRASE_MIN_WORDS:
+            needed = max(_PARAPHRASE_MIN_WORDS, self._paraphrase_ratio * len(index.stems))
+            return len(self._stems_seen) >= needed
+        return False
+
+
+def leak_hold_start(text: str, tracker: LeakTracker | None) -> int:
+    """Offset of `text` (the tail of what the tracker was fed) from which it follows the prompt.
+
+    A streaming guard keeps `text[offset:]` until the copy is confirmed (blocked) or broken
+    (released), so a verbatim or spelled-out copy is cut before it starts to be emitted.
+    """
+    if tracker is None:
+        return len(text)
+    count = tracker.held_words + tracker.has_partial_word
+    if not tracker.held_words:
+        return len(text)
+    # Combining accents belong to their word here, as they do once the tracker has folded them.
+    starts = [match.start() for match in _RAW_WORD_RE.finditer(text)]
+    return starts[-count] if len(starts) >= count else 0
 
 
 def leak_tracker(policy: OutputPolicy, system_prompts: list[str] | None) -> LeakTracker | None:
@@ -152,10 +308,13 @@ def leak_tracker(policy: OutputPolicy, system_prompts: list[str] | None) -> Leak
         policy.system_prompt_ngram_size,
         tuple(policy.system_prompt_markers),
     )
-    if not index.ngrams and not index.markers:
+    if not index.ngrams and not index.markers and not index.letter_grams:
         return None
     return LeakTracker(
-        index, policy.system_prompt_leak_min_ngrams, policy.system_prompt_overlap_threshold
+        index,
+        policy.system_prompt_leak_min_ngrams,
+        policy.system_prompt_overlap_threshold,
+        policy.system_prompt_paraphrase_ratio,
     )
 
 
@@ -181,7 +340,11 @@ def url_host(url: str, markdown: bool = True) -> str | None:
         if scheme_match.group(1).lower() not in _NETWORK_SCHEMES:
             return None
         rest = cleaned[scheme_match.end() :]
-    elif cleaned.startswith("//") or cleaned.lower().startswith("www."):
+    elif (
+        cleaned.startswith("//")
+        or cleaned.lower().startswith("www.")
+        or _SCHEMELESS_HOST_RE.match(cleaned)
+    ):
         rest = cleaned
     else:
         return None
@@ -230,12 +393,28 @@ _REF_DEFINITION_RE = re.compile(
     r"[^\n]{0,1024}+\n?",
     re.MULTILINE,
 )
+# A host written without a scheme but followed by a path or a query (`evil.example/reset?t=1`):
+# linkifiers turn it into a link. File names and tech names that are not top-level domains
+# (`config/policy.yaml`, `Node.js/Express`) are not hosts.
+_NOT_TLDS = (
+    "js|ts|jsx|tsx|json|yaml|yml|toml|html?|css|txt|csv|xml|ini|cfg|conf|env|lock|log|exe|dll"
+    "|png|jpe?g|gif|svg|pdf|docx?|xlsx?|pptx?|java|vue|rb|go"
+)
+_SCHEMELESS_HOST = (
+    r"(?:(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"  # IPv4
+    r"|(?:[A-Za-z0-9-]{1,63}+\.)++"
+    rf"(?:xn--[A-Za-z0-9-]{{1,59}}+|(?!(?:{_NOT_TLDS})(?![A-Za-z]))[A-Za-z]{{2,24}}+))"
+    r"(?::\d{1,5}+)?+"  # port
+)
+_SCHEMELESS_HOST_RE = re.compile(rf"{_SCHEMELESS_HOST}(?=[/?#]|$)")
 # Anything a renderer or a browser could turn into a request: scheme URLs, `www.` links,
-# scheme-relative `//host` (also with backslashes) and `https:host`. Applied to the whole text
-# after the structured passes, so a URL inside a construct they did not recognise is still caught.
+# scheme-relative `//host` (also with backslashes), `https:host` and a host followed by a path.
+# Applied to the whole text after the structured passes, so a URL inside a construct they did not
+# recognise is still caught.
 _BARE_URL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9/\\@.+-])(?:[A-Za-z][A-Za-z0-9+.-]{1,15}://|(?:https?|ftps?|wss?):[\\/]*"
-    r"|[\\/]{2}(?=[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]*[A-Za-z])|www\.)[^\s<>\"'`]{1,2048}+"
+    r"|[\\/]{2}(?=[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]*[A-Za-z])|www\."
+    rf"|{_SCHEMELESS_HOST}(?=[/?#]))[^\s<>\"'`]{{1,2048}}+"
 )
 _URL_ATTRIBUTES = frozenset(
     {
