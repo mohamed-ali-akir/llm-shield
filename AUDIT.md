@@ -54,7 +54,7 @@ La colonne « Statut » est mise à jour à chaque correction.
 | M3 | CI : `pip-audit … \|\| true`, jamais bloquant ; la CI réentraîne le modèle avant les tests et ne teste donc pas le modèle livré. | Corrigé (J3) : la CI télécharge le modèle livré (`scripts/fetch_model.py`, SHA-256) et le teste ; audits de dépendances bloquants |
 | M4 | Une seule clé proxy pour tous les clients. | Corrigé (J6) : `LLM_SHIELD_PROXY_KEYS` (nom:clé), nom dans `request.state.api_key_name` |
 | M5 | Pas de fiche du modèle ni de licence des données d'entraînement. | Corrigé (J3) : `docs/MODEL_CARD.md` et `docs/DATA_LICENSES.md` |
-| M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Accepté : URL fixée par l'admin ; restreindre la sortie réseau au niveau de l'hôte (voir `docs/ARCHITECTURE.md`) |
+| M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Corrigé (11/12/2026) : en production, le nom de l'amont actif est résolu au démarrage ; adresse privée refusée sans `LLM_SHIELD_ALLOW_PRIVATE_UPSTREAM`, lien local, réservée ou non résolue toujours refusée (`backend/tests/test_ssrf_dns.py`). Reste : changement DNS après démarrage, à couvrir par un filtrage de sortie réseau |
 | M7 | Délai amont fixe de 60 s ; `max_tokens` plafonné à 4 096 sans le dire au client. | Corrigé (J11) : `LLM_SHIELD_UPSTREAM_TIMEOUT_S`, `LLM_SHIELD_MAX_OUTPUT_TOKENS` ; une demande abaissée est signalée par `X-LLM-Shield-Max-Tokens-Capped` et `llm_shield.max_tokens_capped` |
 
 ## Seconde relecture (11/12/2026, branche `prod-ready`, 7/10)
