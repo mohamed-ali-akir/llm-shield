@@ -551,7 +551,7 @@ def test_each_choice_is_inspected(tmp_path: Path) -> None:
         (FakeUpstream(status=400, error_body=OPENAI_ERROR_400), 400),
         (FakeUpstream(status=429, error_body="rate limited"), 429),
         (FakeUpstream(status=500), 502),
-        (FakeUpstream(status=503, error_body="<html>down</html>"), 502),
+        (FakeUpstream(status=503, error_body="<html>down</html>"), 503),
         (FakeUpstream(exception=httpx.ConnectError("refused")), 502),
         (FakeUpstream(exception=httpx.ReadTimeout("slow")), 504),
     ],
@@ -570,6 +570,68 @@ def test_upstream_errors_map_to_clean_statuses(
     if expected == 400:
         assert error["type"] == "invalid_request_error"
         assert error["param"] == "temperature"
+
+
+RATE_LIMIT_HEADERS = {
+    "Retry-After": "7",
+    "x-ratelimit-limit-requests": "500",
+    "x-ratelimit-remaining-requests": "0",
+    "x-ratelimit-reset-requests": "7s",
+    "x-ratelimit-limit-tokens": "30000",
+    "x-ratelimit-remaining-tokens": "0",
+    "x-ratelimit-reset-tokens": "12s",
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "stream"),
+    [
+        ("/v1/chat/completions", False),
+        ("/v1/chat/completions", True),
+        ("/api/chat", False),
+        ("/api/chat", True),
+    ],
+)
+def test_upstream_rate_limit_relays_retry_after_and_rate_limit_headers(
+    tmp_path: Path, path: str, stream: bool
+) -> None:
+    upstream = FakeUpstream(
+        status=429,
+        error_body={"error": {"message": "Rate limit reached", "type": "requests"}},
+        error_headers={**RATE_LIMIT_HEADERS, "x-request-id": "req_up", "set-cookie": "a=b"},
+    )
+    body = {"model": "gpt-4o", "messages": [_user("Bonjour")], "stream": stream}
+    resp = _client(tmp_path, upstream).post(path, json=body)
+    assert resp.status_code == 429
+    for name, value in RATE_LIMIT_HEADERS.items():
+        assert resp.headers.get(name) == value, name
+    # Only the rate-limit headers are relayed, nothing else from the upstream.
+    assert "set-cookie" not in resp.headers
+    assert resp.headers.get("x-request-id") != "req_up"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("retry_after", ["30", "Wed, 21 Oct 2026 07:28:00 GMT", None])
+def test_upstream_unavailable_is_relayed_as_503(
+    tmp_path: Path, stream: bool, retry_after: str | None
+) -> None:
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    upstream = FakeUpstream(status=503, error_body="<html>down</html>", error_headers=headers)
+    body = {"model": "gpt-4o", "messages": [_user("Bonjour")], "stream": stream}
+    resp = _client(tmp_path, upstream).post("/v1/chat/completions", json=body)
+    assert resp.status_code == 503
+    assert resp.json()["error"]["type"] == "upstream_unavailable"
+    assert resp.headers.get("Retry-After") == retry_after
+
+
+@pytest.mark.parametrize("value", ["abc", "-3", "99999999", "1.5"])
+def test_invalid_upstream_retry_after_is_not_relayed(tmp_path: Path, value: str) -> None:
+    upstream = FakeUpstream(status=429, error_body="slow", error_headers={"Retry-After": value})
+    resp = _client(tmp_path, upstream).post(
+        "/v1/chat/completions", json={"model": "gpt-4o", "messages": [_user("Bonjour")]}
+    )
+    assert resp.status_code == 429
+    assert "Retry-After" not in resp.headers
 
 
 def test_non_openai_upstream_body_is_a_bad_gateway(tmp_path: Path) -> None:

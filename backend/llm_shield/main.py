@@ -144,9 +144,15 @@ def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) ->
 def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     """Map an upstream failure to the status and OpenAI error object returned to the client.
 
-    A 4xx from the upstream is the client's fault and is relayed with its status; a 5xx, a broken
-    connection or an unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
+    A 4xx from the upstream is the client's fault and is relayed with its status; a 503 (upstream
+    overloaded or in maintenance) is relayed as 503; any other 5xx, a broken connection or an
+    unexpected body is a bad gateway (502); a timeout is a gateway timeout (504). The headers to
+    send with it come from `upstream_failure_headers`.
     """
+    if isinstance(exc, UpstreamStatusError) and exc.status_code == 503:
+        return 503, {
+            "error": {"message": "Upstream LLM unavailable", "type": "upstream_unavailable"}
+        }
     if isinstance(exc, UpstreamStatusError) and 400 <= exc.status_code < 500:
         error: JSON = {
             "message": f"Upstream LLM rejected the request (HTTP {exc.status_code}).",
@@ -166,6 +172,13 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
             "error": {"message": "Upstream LLM request timed out", "type": "upstream_timeout"}
         }
     return 502, {"error": {"message": "Upstream LLM error", "type": "bad_gateway"}}
+
+
+def upstream_failure_headers(exc: Exception) -> dict[str, str]:
+    """`Retry-After` and `x-ratelimit-*` of an upstream 429 or 503, relayed to the client."""
+    if isinstance(exc, UpstreamStatusError) and exc.status_code in (429, 503):
+        return dict(exc.retry_headers)
+    return {}
 
 
 def create_app(
@@ -365,7 +378,7 @@ def create_app(
         )
         if not openai_format:
             body = {"error": body["error"]["message"]}
-        return JSONResponse(status_code=status, content=body)
+        return JSONResponse(status_code=status, content=body, headers=upstream_failure_headers(exc))
 
     async def _mark_output_blocked(ctx: FirewallContext, guard: ResponseGuard) -> None:
         """Record a blocked output in the audit log; log the findings that did not block."""
@@ -694,7 +707,11 @@ def create_app(
             data, guard = await _guarded_completion(ctx, payload)
         except (UpstreamError, httpx.HTTPError) as exc:
             status, body = upstream_failure(exc)
-            raise HTTPException(status_code=status, detail=body["error"]["message"]) from exc
+            raise HTTPException(
+                status_code=status,
+                detail=body["error"]["message"],
+                headers=upstream_failure_headers(exc) or None,
+            ) from exc
         choices = data.get("choices") or [{}]
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         text = content_text(message.get("content")) if isinstance(message, dict) else ""

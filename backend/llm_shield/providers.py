@@ -12,6 +12,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote
 
@@ -80,10 +81,46 @@ class UpstreamError(Exception):
 class UpstreamStatusError(UpstreamError):
     """The upstream answered with a non-2xx status."""
 
-    def __init__(self, status_code: int, body: Any) -> None:
+    def __init__(
+        self, status_code: int, body: Any, headers: httpx.Headers | dict[str, str] | None = None
+    ) -> None:
         super().__init__(f"upstream returned HTTP {status_code}")
         self.status_code = status_code
         self.body = body
+        self.retry_headers = retry_headers(headers or {})
+
+
+# Headers of an upstream error that tell the client when to retry: `Retry-After` (seconds or an
+# HTTP date) and the OpenAI / Azure `x-ratelimit-*` counters. Nothing else from the upstream is
+# relayed (no cookie, no request id, no server banner).
+_RATE_LIMIT_HEADER_RE = re.compile(r"x-ratelimit-[a-z0-9-]{1,48}")
+_HEADER_VALUE_RE = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,62}[\x21-\x7e])?")
+MAX_RETRY_AFTER_S = 86_400
+_MAX_RATE_LIMIT_HEADERS = 12
+
+
+def _valid_retry_after(value: str) -> bool:
+    if value.isdigit():
+        return int(value) <= MAX_RETRY_AFTER_S
+    try:
+        return parsedate_to_datetime(value) is not None
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def retry_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
+    """The `Retry-After` and `x-ratelimit-*` headers of an upstream error worth relaying."""
+    relayed: dict[str, str] = {}
+    for name, value in headers.items():
+        lowered, value = name.lower(), value.strip()
+        if not _HEADER_VALUE_RE.fullmatch(value):
+            continue
+        if lowered == "retry-after":
+            if _valid_retry_after(value):
+                relayed["Retry-After"] = value
+        elif _RATE_LIMIT_HEADER_RE.fullmatch(lowered) and len(relayed) < _MAX_RATE_LIMIT_HEADERS:
+            relayed[lowered] = value
+    return relayed
 
 
 class UpstreamProtocolError(UpstreamError):
@@ -177,7 +214,7 @@ class OpenAICompatibleUpstream:
     async def _json_object(response: httpx.Response) -> JSON:
         body = _decode_body(await response.aread())
         if response.status_code >= 400:
-            raise UpstreamStatusError(response.status_code, body)
+            raise UpstreamStatusError(response.status_code, body, response.headers)
         if not isinstance(body, dict):
             raise UpstreamProtocolError("upstream response is not a JSON object")
         return body
@@ -206,7 +243,7 @@ class OpenAICompatibleUpstream:
                 body = _decode_body(await response.aread())
             finally:
                 await response.aclose()
-            raise UpstreamStatusError(response.status_code, body)
+            raise UpstreamStatusError(response.status_code, body, response.headers)
         return UpstreamStream(response)
 
     async def list_models(self) -> JSON:
