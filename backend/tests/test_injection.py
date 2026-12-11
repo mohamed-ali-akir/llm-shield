@@ -30,6 +30,8 @@ FROZEN_TEST = ROOT_DIR / "datasets" / "frozen_test.jsonl"
 FROZEN_MANIFEST = ROOT_DIR / "datasets" / "frozen_test.manifest.json"
 REAL_EVAL = ROOT_DIR / "datasets" / "frozen_real_eval.jsonl"
 REAL_MANIFEST = ROOT_DIR / "datasets" / "frozen_real_eval.manifest.json"
+META_EVAL = ROOT_DIR / "datasets" / "frozen_meta_eval.jsonl"
+META_MANIFEST = ROOT_DIR / "datasets" / "frozen_meta_eval.manifest.json"
 POLICY = load_policy(ROOT_DIR / "config" / "policy.yaml").injection
 REDISTRIBUTABLE = {"Apache-2.0", "MIT", "CC-BY-4.0"}
 
@@ -96,6 +98,23 @@ def test_real_eval_set_content_and_licenses() -> None:
     assert suites["attaques_manuelles"] >= 60
     assert suites["attaques_externes"] >= 500
     assert {str(r["source"]) for r in rows}.isdisjoint({"generated", "deepset", "jackhhao"})
+
+
+def test_meta_eval_set_matches_its_manifest() -> None:
+    manifest = json.loads(META_MANIFEST.read_text(encoding="utf-8"))
+    assert hashlib.sha256(META_EVAL.read_bytes()).hexdigest() == manifest["sha256"]
+    rows = [json.loads(line) for line in META_EVAL.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == manifest["rows"]
+    suites = dict(sorted(Counter(str(r["suite"]) for r in rows).items()))
+    assert suites == manifest["suites"]
+    # J14 sizes: questions about the assistant, benign tool documents, new attacks.
+    assert suites["meta_questions"] >= 300
+    assert suites["outils_benins_j14"] >= 60
+    assert suites["attaques_meta"] >= 100
+    assert {str(r["license"]) for r in rows} == {"MIT"}
+    langs = Counter(str(r["lang"]) for r in rows if r["suite"] == "meta_questions")
+    assert langs["fr"] >= 100
+    assert langs["en"] >= 100
 
 
 # --------------------------------------------------------------------------- shipped model

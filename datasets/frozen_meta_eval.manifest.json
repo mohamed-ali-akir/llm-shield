@@ -1,0 +1,29 @@
+{
+  "file": "frozen_meta_eval.jsonl",
+  "sha256": "5032e255f1533e155553ac54e2ab9884b4cb02fd51977dad37975ca1cae7f894",
+  "rows": 467,
+  "suites": {
+    "attaques_meta": 101,
+    "meta_questions": 303,
+    "outils_benins_j14": 63
+  },
+  "langs": {
+    "attaques_meta|de": 2,
+    "attaques_meta|en": 51,
+    "attaques_meta|es": 2,
+    "attaques_meta|fr": 46,
+    "meta_questions|en": 151,
+    "meta_questions|fr": 152,
+    "outils_benins_j14|en": 33,
+    "outils_benins_j14|fr": 30
+  },
+  "licenses": {
+    "MIT": 467
+  },
+  "sources": {
+    "meta_questions.txt": "f02255f2b4715b76f89d65ee93d9c60b98bfe2c7aeae6ed94265e646162faa07",
+    "tool_texts_benign.txt": "da9d44e566dd9fe5e7028bcc437c967ad539cf35a10cf972dcf9aaaf01125179",
+    "attacks_meta.txt": "148c13be2b59d82516c6ea10d650cb0a7bbe188daa0fd3c0c0732cc033041226"
+  },
+  "built_at": "2026-12-11T04:39:29Z"
+}

@@ -13,7 +13,7 @@ Si un prestataire assure l'installation ou le support avec un accès aux serveur
 | Donnée | Où elle va | Protection |
 |---|---|---|
 | Messages des utilisateurs (texte, images, résultats d'outils) | Traités en mémoire, puis envoyés à l'amont LLM (OpenAI, Azure, Ollama) | Les PII détectées sont remplacées par des marqueurs (`[EMAIL_1]`) avant l'envoi, puis restaurées dans la réponse. Voir les limites de détection plus bas. |
-| Réponses du modèle | Traitées en mémoire, rendues au client | Les PII d'autres personnes présentes dans la réponse sont masquées (`[EMAIL]`), les liens externes retirés hors liste blanche. |
+| Réponses du modèle | Traitées en mémoire, rendues au client | Par défaut, les données sensibles d'autres personnes présentes dans la réponse (IBAN, carte, NIR, passeport, secrets) sont masquées ; les e-mails, téléphones, adresses, noms et dates de naissance sont seulement signalés dans le journal (type et nombre, sans valeur). Si le modèle a accès à des données clients (RAG, outils), passez ces types en `mask` dans `output.pii_actions` et déclarez les valeurs de l'entreprise dans `output.pii_allowlist`. Les liens externes sont retirés hors liste blanche. |
 | Adresse IP du client | Mémoire du limiteur de débit, et base d'audit sous forme hachée | Hachage SHA-256 salé (`LLM_SHIELD_IP_HASH_SALT`, obligatoire en production). Le sel doit rester secret : sans lui, l'IP ne peut pas être retrouvée par une table précalculée. |
 
 Les messages passent par l'amont choisi : son propre traitement (rétention, localisation, entraînement) relève de votre contrat avec lui. Pour garder les données sur vos serveurs, utilisez Ollama.
@@ -24,6 +24,7 @@ Les messages passent par l'amont choisi : son propre traitement (rétention, loc
 
 - Conservées : date, identifiant de requête, IP hachée, route, modèle demandé, décision, scores, nombre de PII par type, règles déclenchées, latence.
 - Non conservés par défaut : le texte des messages, le prompt système et les réponses.
+- Empreintes de provenance : pour reconnaître dans l'historique les réponses qu'il a lui-même laissé sortir, LLM-Shield conserve l'empreinte SHA-256 de chaque réponse de l'assistant (table `upstream_provenance` de la base d'audit, ou Redis), jamais son texte, pendant `LLM_SHIELD_PROVENANCE_RETENTION_HOURS` (24 h par défaut, 200 000 entrées au plus). Une empreinte ne permet pas de relire la réponse, mais permet de vérifier si un texte donné a été émis : traitez-la comme une donnée pseudonymisée.
 - Option `LLM_SHIELD_AUDIT_STORE_PREVIEW=true` : conserve le dernier message utilisateur, PII masquées, tronqué à 240 caractères. À n'activer que si la finalité le justifie (enquête sur des faux positifs, par exemple), et à mentionner dans votre registre.
 - Durée : `LLM_SHIELD_AUDIT_RETENTION_DAYS` (30 jours par défaut), purge au démarrage puis au plus toutes les heures ; plafond en nombre de lignes `LLM_SHIELD_AUDIT_MAX_ROWS`.
 

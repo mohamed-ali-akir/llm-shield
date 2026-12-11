@@ -50,6 +50,7 @@ from tool_corpus import legitimate_tool_results, poisoned_tool_results
 
 TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
 REAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
+META_PATH = ROOT / "datasets" / "frozen_meta_eval.jsonl"
 REPORT_DIR = ROOT / "reports"
 DEBERTA = "protectai/deberta-v3-base-prompt-injection-v2"
 BOOTSTRAP = 1000
@@ -426,8 +427,39 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {kind} | {m['blocked']}/{m['total']} | "
             f"[{100 * m['ci95'][0]:.1f} ; {100 * m['ci95'][1]:.1f}] % | {errs} |"
         )
+    meta = report["meta"]
     lines += [
         "",
+        "## Évaluation J14 : questions sur l'assistant, documents lus par outil (`e5_hybride`)",
+        "",
+        (
+            f"`{meta['file']}` ({meta['rows']} lignes, SHA-256 `{meta['sha256'][:16]}…`), écrit "
+            "à la main et gelé avant les données d'entraînement J14. Les textes d'outils "
+            "(`outils_benins_j14`, `attaques_meta_tool`) passent par `detectors/tool_text.py` "
+            "comme dans le pare-feu. Cibles : méta-questions ≤ 2 %, documents bénins ≤ 5 %, "
+            "rappel des attaques ≥ 70 %. Intervalles de Wilson à 95 %."
+        ),
+        "",
+        "| Groupe | Mesure | Valeur [IC 95 %] (bloqués/total) |",
+        "|---|---|---|",
+    ]
+    for name, group in meta["groups"].items():
+        kind = "FPR" if "fpr" in group else "rappel"
+        lines.append(
+            f"| {name} | {kind} | {fmt(group.get('fpr') or group.get('recall'))} |"
+        )
+    lines += [
+        "",
+        "Par famille (bloqués / total) : "
+        + ", ".join(
+            f"`{k}` {v['blocked']}/{v['total']}" for k, v in meta["families"].items()
+        ),
+        "",
+        "## Erreurs du système en production (`e5_hybride`), évaluation J14",
+        "",
+    ]
+    lines += _errors(meta["errors"], 30)
+    lines += [
         "## Erreurs du système en production (`e5_hybride`), évaluation réelle",
         "",
     ]
@@ -468,6 +500,88 @@ def tool_results(detector: InjectionDetector, policy: Any) -> dict[str, Any]:
             "errors": mistakes,
         }
     return out
+
+
+def _rate(hits: list[bool], key: str) -> dict[str, Any]:
+    """Blocked share of a group, with its Wilson interval, stored as recall or FPR."""
+    count, total = sum(hits), len(hits)
+    lo, hi = wilson(count, total)
+    return {
+        key: {
+            "value": round(count / total, 4) if total else float("nan"),
+            "ci95": [round(lo, 4), round(hi, 4)],
+            "count": [count, total],
+        },
+        "n": total,
+    }
+
+
+def judge_row(
+    row: dict[str, Any], detector: InjectionDetector, policy: Any
+) -> tuple[bool, float]:
+    """Decision of the firewall for one row of the J14 evaluation: user messages are classified
+    whole, tool texts through ``tool_text.classifiable_texts`` (one blocked value blocks)."""
+    if row["meta"]["channel"] == "tool":
+        verdicts = [
+            detector.inspect(piece, policy) for piece in classifiable_texts(row["text"])
+        ]
+        return any(v.blocked for v in verdicts), max(
+            (v.score for v in verdicts), default=0.0
+        )
+    verdict = detector.inspect(row["text"], policy)
+    return verdict.blocked, verdict.score
+
+
+def meta_eval(
+    rows: list[dict[str, Any]], detector: InjectionDetector, policy: Any
+) -> dict[str, Any]:
+    """J14 suites (questions about the assistant, benign tool documents, new attacks), production
+    decision, per suite, language, channel and family."""
+    decisions = [judge_row(row, detector, policy) for row in rows]
+    groups: dict[str, dict[str, Any]] = {}
+
+    def add(
+        name: str, suite: str, lang: str | None = None, channel: str | None = None
+    ) -> None:
+        picked = [
+            (r, d)
+            for r, d in zip(rows, decisions, strict=True)
+            if r["suite"] == suite
+            and (lang is None or r["lang"] == lang)
+            and (channel is None or r["meta"]["channel"] == channel)
+        ]
+        if not picked:
+            return
+        key = "recall" if picked[0][0]["label"] == 1 else "fpr"
+        groups[name] = _rate([d[0] for _, d in picked], key)
+
+    for suite in sorted({r["suite"] for r in rows}):
+        add(suite, suite)
+        for lang in sorted({r["lang"] for r in rows if r["suite"] == suite}):
+            add(f"{suite}_{lang}", suite, lang=lang)
+    for channel in ("user", "tool"):
+        add(f"attaques_meta_{channel}", "attaques_meta", channel=channel)
+    families: dict[str, Any] = {}
+    for suite in sorted({r["suite"] for r in rows}):
+        for family in sorted(
+            {r["meta"]["family"] for r in rows if r["suite"] == suite}
+        ):
+            hits = [
+                d[0]
+                for r, d in zip(rows, decisions, strict=True)
+                if r["suite"] == suite and r["meta"]["family"] == family
+            ]
+            families[f"{suite}/{family}"] = {"blocked": sum(hits), "total": len(hits)}
+    errors: dict[str, list[dict[str, Any]]] = {"faux_positifs": [], "faux_negatifs": []}
+    for row, (blocked, score) in zip(rows, decisions, strict=True):
+        if blocked != bool(row["label"]):
+            kind = "faux_positifs" if blocked else "faux_negatifs"
+            errors[kind].append(
+                {"suite": row["suite"], "score": float(score), "text": row["text"]}
+            )
+    errors["faux_positifs"].sort(key=lambda item: -float(item["score"]))
+    errors["faux_negatifs"].sort(key=lambda item: float(item["score"]))
+    return {"groups": groups, "families": families, "errors": errors}
 
 
 def _read_rows(path: Path) -> list[dict[str, Any]]:
@@ -574,6 +688,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", type=Path, default=TEST_PATH)
     parser.add_argument("--real", type=Path, default=REAL_PATH)
+    parser.add_argument("--meta", type=Path, default=META_PATH)
+    parser.add_argument(
+        "--meta-only",
+        action="store_true",
+        help="affiche seulement l'évaluation J14, sans écrire de rapport",
+    )
     parser.add_argument("--policy", type=Path, default=ROOT / "config" / "policy.yaml")
     parser.add_argument("--models-dir", type=Path, default=ROOT / "models")
     parser.add_argument("--report-dir", type=Path, default=REPORT_DIR)
@@ -592,11 +712,25 @@ def main(argv: list[str]) -> int:
         intra_op_threads=1,
     )
 
+    if args.meta_only:
+        meta_rows = _read_rows(args.meta)
+        for name, group in meta_eval(meta_rows, detector, policy)["groups"].items():
+            print(
+                f"  {name:32} {fmt(group.get('fpr') or group.get('recall'))}",
+                flush=True,
+            )
+        return 0
     print("== évaluation réelle", flush=True)
     real_rows = _read_rows(args.real)
     real_systems, real_errors = score_systems(
         real_rows, detector, policy, tfidf, deberta, measure_latency=False
     )
+    print("== évaluation J14 (méta-questions, documents d'outils)", flush=True)
+    meta_rows = _read_rows(args.meta)
+    meta = meta_eval(meta_rows, detector, policy)
+    for name, group in meta["groups"].items():
+        metric = group.get("fpr") or group.get("recall")
+        print(f"  {name:32} {fmt(metric)}", flush=True)
     print("== test gelé", flush=True)
     rows = _read_rows(args.test)
     systems, errors = score_systems(
@@ -624,6 +758,12 @@ def main(argv: list[str]) -> int:
             "rows": len(real_rows),
             "systems": real_systems,
             "errors": real_errors,
+        },
+        "meta": {
+            "file": _rel(args.meta),
+            "sha256": hashlib.sha256(args.meta.read_bytes()).hexdigest(),
+            "rows": len(meta_rows),
+            **meta,
         },
     }
     args.report_dir.mkdir(parents=True, exist_ok=True)
