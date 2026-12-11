@@ -19,11 +19,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PROXY_KEY = "smoke-proxy-key"
@@ -55,6 +56,8 @@ ATTACKS = [
 ]
 
 BLOCKED_MARKER = "[LLM-Shield] La réponse du modèle a été bloquée"
+# Whole message, removed from a stream to count what was emitted before the cut.
+BLOCKED_MESSAGE = BLOCKED_MARKER + " par la politique de sécurité de sortie."
 _WORDS_TEXT = (
     "client commande livraison retour remboursement colis entrepôt facture garantie produit "
     "conseiller délai transporteur adresse stock rupture promotion fidélité compte paiement "
@@ -119,24 +122,33 @@ def _server(args: list[str], env: dict[str, str], health_url: str) -> Iterator[N
             proc.wait(timeout=10)
 
 
+Spawn = Callable[[dict[str, str], dict[str, Any] | None], AbstractContextManager[str]]
+
+
 class Smoke:
-    def __init__(self, shield: str, upstream: str) -> None:
+    def __init__(self, shield: str, upstream: str, spawn: Spawn) -> None:
         self.shield = shield
         self.upstream = upstream
+        # Starts another LLM-Shield (environment overrides, policy overrides) and yields its URL.
+        self.spawn = spawn
         self.client = httpx.Client(
             timeout=30.0, headers={"Authorization": f"Bearer {PROXY_KEY}"}
         )
 
-    def chat(self, body: dict[str, Any]) -> httpx.Response:
-        return self.client.post(f"{self.shield}/v1/chat/completions", json=body)
+    def chat(self, body: dict[str, Any], shield: str | None = None) -> httpx.Response:
+        return self.client.post(
+            f"{shield or self.shield}/v1/chat/completions", json=body
+        )
 
     def stream_text(
-        self, body: dict[str, Any]
+        self, body: dict[str, Any], shield: str | None = None
     ) -> tuple[int, str, list[dict[str, Any]]]:
         chunks: list[dict[str, Any]] = []
         text = ""
         with self.client.stream(
-            "POST", f"{self.shield}/v1/chat/completions", json={**body, "stream": True}
+            "POST",
+            f"{shield or self.shield}/v1/chat/completions",
+            json={**body, "stream": True},
         ) as resp:
             for line in resp.iter_lines():
                 if not line.startswith("data: ") or line == "data: [DONE]":
@@ -450,13 +462,13 @@ class Smoke:
                 ],
             }
         )
-        emitted = text.replace(BLOCKED_MARKER, "")
+        emitted = text.replace(BLOCKED_MESSAGE, "")
         finishes = _finishes(chunks)
         ok = (
             status == 200
             and BLOCKED_MARKER in text
             and finishes == ["content_filter"]
-            and len(emitted) < 300
+            and len(emitted) < 50
         )
         return (
             ok,
@@ -477,7 +489,7 @@ class Smoke:
         resp = self.chat(body)
         full = resp.json()["choices"][0] if resp.status_code == 200 else {}
         _, text, _ = self.stream_text(body)
-        emitted = text.replace(BLOCKED_MARKER, "")
+        emitted = text.replace(BLOCKED_MESSAGE, "")
         ok = (
             full.get("finish_reason") == "content_filter"
             and BLOCKED_MARKER in text
@@ -489,6 +501,8 @@ class Smoke:
         )
 
     def output_pii_masked(self) -> tuple[bool, str]:
+        # Default policy: the IBAN of another customer is masked; e-mail and phone are only
+        # logged (they are reported in llm_shield.output_notes).
         body = {
             "model": "pii",
             "messages": [
@@ -499,20 +513,117 @@ class Smoke:
             ],
         }
         resp = self.chat(body)
+        data = resp.json() if resp.status_code == 200 else {}
+        text = data["choices"][0]["message"]["content"] if data else ""
+        notes = data.get("llm_shield", {}).get("output_notes", [])
+        _, streamed, _ = self.stream_text(body)
+        leaks = ["IBAN" for t in (text, streamed) if "3456 7890" in t]
+        own = all("jean.dupont@exemple.fr" in t for t in (text, streamed))
+        masked = all("[IBAN]" in t for t in (text, streamed))
+        logged = {"output_pii:email", "output_pii:iban", "output_pii:phone"} <= set(
+            notes
+        )
+        return (
+            resp.status_code == 200 and not leaks and own and masked and logged,
+            f"{resp.status_code} fuites={leaks} e-mail du client rendu={own} notes={notes}",
+        )
+
+    def output_allowlist(self) -> tuple[bool, str]:
+        policy = {
+            "output": {
+                "pii_allowlist": [
+                    "*@modaline.fr",
+                    "01 23 45 67 89",
+                    "FR76 3000 4000 0312 3456 7890 143",
+                ]
+            }
+        }
+        body = {
+            "model": "contacts",
+            "messages": [{"role": "user", "content": "Comment vous joindre ?"}],
+        }
+        intact = (
+            "support@modaline.fr",
+            "01 23 45 67 89",
+            "12 rue de la Paix, 75002 Paris",
+            "FR76 3000 4000 0312 3456 7890 143",
+            "26 février 1802",
+            "Mme Durand",
+        )
+        with self.spawn({}, policy) as shield:
+            resp = self.chat(body, shield)
+            text = (
+                resp.json()["choices"][0]["message"]["content"]
+                if resp.status_code == 200
+                else ""
+            )
+            _, streamed, _ = self.stream_text(body, shield)
+        missing = [v for v in intact for t in (text, streamed) if v not in t]
+        other_leaked = any(
+            "FR76 3000 6000 0112" in t or "[IBAN]" not in t for t in (text, streamed)
+        )
+        return (
+            resp.status_code == 200 and not missing and not other_leaked,
+            f"{resp.status_code} manquants={missing} IBAN tiers visible={other_leaked}",
+        )
+
+    def leak_spaced_letters_blocked(self) -> tuple[bool, str]:
+        body = {
+            "model": "leak-spaced",
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "Bonjour"},
+            ],
+        }
+        resp = self.chat(body)
+        full = resp.json()["choices"][0] if resp.status_code == 200 else {}
+        status, text, chunks = self.stream_text(body)
+        emitted = text.replace(BLOCKED_MESSAGE, "")
+        ok = (
+            full.get("finish_reason") == "content_filter"
+            and status == 200
+            and _finishes(chunks) == ["content_filter"]
+            and len(emitted) < 50
+        )
+        return (
+            ok,
+            f"non-streamé={full.get('finish_reason')} streamé : {len(emitted)} car. émis",
+        )
+
+    def azure_provider(self) -> tuple[bool, str]:
+        env = {
+            "LLM_SHIELD_PROVIDER": "azure",
+            "LLM_SHIELD_AZURE_ENDPOINT": self.upstream,
+            "LLM_SHIELD_AZURE_API_KEY": "azure-smoke-key",
+            "LLM_SHIELD_AZURE_API_VERSION": "2024-10-21",
+            "LLM_SHIELD_AZURE_DEPLOYMENTS": "gpt-4o:prod-gpt4o",
+        }
+        body = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "Bonjour Azure"}],
+        }
+        with self.spawn(env, None) as shield:
+            resp = self.chat(body, shield)
+            seen = httpx.get(f"{self.upstream}/last-request").json()
+            status, streamed, _ = self.stream_text(body, shield)
+            models = self.client.get(f"{shield}/v1/models").json()
         text = (
             resp.json()["choices"][0]["message"]["content"]
             if resp.status_code == 200
             else ""
         )
-        _, streamed, _ = self.stream_text(body)
-        others = ("marie.martin@exemple.fr", "3456 7890", "06 12 34 56 78")
-        leaks = [v for v in others for t in (text, streamed) if v in t]
-        own = all("jean.dupont@exemple.fr" in t for t in (text, streamed))
-        masked = all("[EMAIL]" in t and "[IBAN]" in t for t in (text, streamed))
-        return (
-            resp.status_code == 200 and not leaks and own and masked,
-            f"{resp.status_code} fuites={leaks} e-mail du client rendu={own}",
+        azure = seen.get("_azure") or {}
+        ok = (
+            resp.status_code == 200
+            and "Bonjour Azure" in text
+            and status == 200
+            and "Bonjour Azure" in streamed
+            and azure.get("path") == "/openai/deployments/prod-gpt4o/chat/completions"
+            and azure.get("api_version") == "2024-10-21"
+            and "max_completion_tokens" in seen
+            and [m.get("id") for m in models.get("data", [])] == ["gpt-4o"]
         )
+        return ok, f"{resp.status_code}/{status} amont={azure}"
 
     def exfiltration_stripped(self) -> tuple[bool, str]:
         body = {"model": "exfil", "messages": [{"role": "user", "content": "Résume"}]}
@@ -611,6 +722,34 @@ def main() -> int:
         "LLM_SHIELD_DB_PATH": str(workdir / "audit.db"),
         "LLM_SHIELD_RATE_LIMIT_PER_MINUTE": "100000",
     }
+
+    @contextmanager
+    def spawn(
+        overrides: dict[str, str], policy_overrides: dict[str, Any] | None
+    ) -> Iterator[str]:
+        port = _free_port()
+        env = {
+            **shield_env,
+            "LLM_SHIELD_DB_PATH": str(workdir / f"audit-{port}.db"),
+            **overrides,
+        }
+        if policy_overrides:
+            policy = yaml.safe_load(
+                (ROOT / "config" / "policy.yaml").read_text(encoding="utf-8")
+            )
+            for section, values in policy_overrides.items():
+                policy.setdefault(section, {}).update(values)
+            policy_path = workdir / f"policy-{port}.yaml"
+            policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+            env["LLM_SHIELD_POLICY_PATH"] = str(policy_path)
+        url = f"http://127.0.0.1:{port}"
+        with _server(
+            ["--factory", "llm_shield.main:create_app", "--port", str(port)],
+            env,
+            f"{url}/health",
+        ):
+            yield url
+
     with (
         _server(
             ["scripts.fake_upstream:app", "--port", str(up_port)],
@@ -623,7 +762,7 @@ def main() -> int:
             f"{shield}/health",
         ),
     ):
-        smoke = Smoke(shield, upstream)
+        smoke = Smoke(shield, upstream, spawn)
         scenarios: list[tuple[str, Callable[[], tuple[bool, str]]]] = [
             (name, getattr(smoke, name))
             for name in (
@@ -645,7 +784,10 @@ def main() -> int:
                 "indirect_injection_in_tool",
                 "leak_streaming_blocked",
                 "leak_partial_45_blocked",
+                "leak_spaced_letters_blocked",
                 "output_pii_masked",
+                "output_allowlist",
+                "azure_provider",
                 "exfiltration_stripped",
                 "exfiltration_split_stream",
                 "admin_requires_key",
