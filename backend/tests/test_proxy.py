@@ -16,7 +16,7 @@ from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, OutputGuar
 from llm_shield.detectors.pii import PIIMasker
 from llm_shield.firewall import SafeStreamProcessor
 from llm_shield.main import create_app
-from llm_shield.policy import OutputPolicy
+from llm_shield.policy import OutputPolicy, PIIPolicy, ShieldPolicy
 
 VALID_IBAN = "FR76 3000 6000 0112 3456 7890 189"
 SYNTHETIC_API_KEY = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
@@ -142,7 +142,10 @@ def test_openai_proxy_blocks_prompt_injection_and_api_key_without_logging_secret
     tmp_path: Path,
 ) -> None:
     cfg = _make_settings(tmp_path, audit_store_preview=True)
-    client = TestClient(create_app(settings=cfg))
+    # `api_key: block` (the default is `mask`, see test_cles_collees.py).
+    entities = {**PIIPolicy().entities, "api_key": "block"}
+    policy = ShieldPolicy(pii=PIIPolicy(entities=entities))
+    client = TestClient(create_app(settings=cfg, policy=policy))
 
     inj_resp = client.post(
         "/v1/chat/completions",

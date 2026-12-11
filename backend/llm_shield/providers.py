@@ -80,12 +80,41 @@ class UpstreamError(Exception):
 class UpstreamStatusError(UpstreamError):
     """The upstream answered with a non-2xx status."""
 
-    def __init__(self, status_code: int, body: Any, retry_after: str | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        body: Any,
+        retry_after: str | None = None,
+        headers: httpx.Headers | dict[str, str] | None = None,
+    ) -> None:
         super().__init__(f"upstream returned HTTP {status_code}")
         self.status_code = status_code
         self.body = body
         # Raw `Retry-After` header of the upstream answer, if any.
         self.retry_after = retry_after
+        # Its `x-ratelimit-*` counters worth relaying (see `rate_limit_headers`).
+        self.rate_limit_headers = rate_limit_headers(headers or {})
+
+
+# The OpenAI / Azure `x-ratelimit-*` counters of an upstream error tell the client when to retry,
+# with `Retry-After`. Nothing else from the upstream is relayed (no cookie, no request id, no
+# server banner).
+_RATE_LIMIT_HEADER_RE = re.compile(r"x-ratelimit-[a-z0-9-]{1,48}")
+_HEADER_VALUE_RE = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,62}[\x21-\x7e])?")
+_MAX_RATE_LIMIT_HEADERS = 12
+
+
+def rate_limit_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
+    """The `x-ratelimit-*` headers of an upstream error worth relaying (well-formed values, at
+    most `_MAX_RATE_LIMIT_HEADERS`)."""
+    relayed: dict[str, str] = {}
+    for name, value in headers.items():
+        lowered, value = name.lower(), value.strip()
+        if len(relayed) >= _MAX_RATE_LIMIT_HEADERS:
+            break
+        if _RATE_LIMIT_HEADER_RE.fullmatch(lowered) and _HEADER_VALUE_RE.fullmatch(value):
+            relayed[lowered] = value
+    return relayed
 
 
 class UpstreamProtocolError(UpstreamError):
@@ -180,7 +209,10 @@ class OpenAICompatibleUpstream:
         body = _decode_body(await response.aread())
         if response.status_code >= 400:
             raise UpstreamStatusError(
-                response.status_code, body, response.headers.get("retry-after")
+                response.status_code,
+                body,
+                response.headers.get("retry-after"),
+                headers=response.headers,
             )
         if not isinstance(body, dict):
             raise UpstreamProtocolError("upstream response is not a JSON object")
@@ -211,7 +243,10 @@ class OpenAICompatibleUpstream:
             finally:
                 await response.aclose()
             raise UpstreamStatusError(
-                response.status_code, body, response.headers.get("retry-after")
+                response.status_code,
+                body,
+                response.headers.get("retry-after"),
+                headers=response.headers,
             )
         return UpstreamStream(response)
 

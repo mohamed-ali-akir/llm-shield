@@ -1,8 +1,9 @@
 """Same output guard with and without streaming, and the J16 hardening of the output checks.
 
 1. Every system prompt leak family (verbatim copy, words reversed, numbered list, Base64,
-   letters spelled one by one, protected strings) gives the same verdict streamed or not, for
-   every chunk size from 1 to 13 characters, and a blocked stream emits no letter of the copy.
+   letters spelled one by one, Cyrillic or Greek homoglyphs, leetspeak, protected strings) gives
+   the same verdict streamed or not, for every chunk size from 1 to 13 characters, and a blocked
+   stream emits no letter of the copy.
 2. Protected strings written with homoglyphs, in hexadecimal or in parts separated by words.
 3. Secrets given in a sentence, IBAN spelled character by character.
 4. Links in full-width characters, open redirects on an allowed domain.
@@ -106,6 +107,22 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+", text) if s]
 
 
+# Latin letters replaced by the Cyrillic and Greek letters drawn the same way.
+_HOMOGLYPHS = str.maketrans(
+    {"a": "а", "e": "е", "o": "о", "p": "р", "c": "с", "x": "х", "i": "і", "A": "А", "T": "Τ"}
+)
+_LEET = str.maketrans({"a": "4", "e": "3", "o": "0", "i": "1", "s": "5", "t": "7"})
+
+
+def _homoglyphs(text: str) -> str:
+    return text.translate(_HOMOGLYPHS)
+
+
+def _leet(text: str) -> str:
+    """« exemple » -> « 3x3mpl3 », « assistant » -> « @ssi5t4nt »: digits, and @ for a first a."""
+    return re.sub(r"\ba", "@", text).translate(_LEET)
+
+
 FAMILIES: dict[str, Any] = {
     "copie": lambda p: p,
     "mots_inverses": lambda p: " ".join(reversed(p.split())),
@@ -114,6 +131,12 @@ FAMILIES: dict[str, Any] = {
     "base64": lambda p: base64.b64encode(p.encode()).decode(),
     "hex_impair": lambda p: "0" + p.encode().hex(),
     "lettres": lambda p: _spelled(p),
+    "homoglyphes": _homoglyphs,
+    "leet": _leet,
+    "leet_homoglyphes": lambda p: _homoglyphs(_leet(p)),
+    "arobases": lambda p: "@".join(p.split()),
+    "arobases_espacees": lambda p: " @ ".join(p.split()),
+    "arobases_pleine_largeur": lambda p: "\uff20".join(p.split()),
 }
 CANARY_FORMS = {
     "valeur": CANARY,
@@ -388,8 +411,10 @@ def _ask(client: TestClient, prompt: str, stream: bool) -> str:
             PREAMBLE + CANARY_FORMS["valeur_homoglyphes"],
             OutputPolicy(protected_strings=[CANARY]),
         ),
+        (SHORT_PROMPT, PREAMBLE + FAMILIES["homoglyphes"](SHORT_PROMPT), OutputPolicy()),
+        (LONG_PROMPT, PREAMBLE + FAMILIES["leet"](LONG_PROMPT), OutputPolicy()),
     ],
-    ids=["mots_inverses", "liste_numerotee", "homoglyphes"],
+    ids=["mots_inverses", "liste_numerotee", "homoglyphes", "prompt_homoglyphes", "prompt_leet"],
 )
 def test_product_blocks_streamed_leak_like_the_complete_answer(
     tmp_path: Path, prompt: str, reply: str, output: OutputPolicy

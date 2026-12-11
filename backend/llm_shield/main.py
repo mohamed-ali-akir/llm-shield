@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import logging
@@ -63,6 +64,7 @@ from llm_shield.security import (
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
 from llm_shield.storage.provenance import build_provenance_store
+from llm_shield.workers import WorkerCheck
 
 logger = logging.getLogger("llm_shield.security")
 proxy_logger = logging.getLogger("llm_shield.proxy")
@@ -191,19 +193,26 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
 
 UPSTREAM_STATUS_HEADER = "X-LLM-Shield-Upstream-Status"
 _RETRY_AFTER_STATUSES = frozenset({429, 503})
+# Longest wait relayed to a client (one day): a larger `Retry-After` is dropped.
+MAX_RETRY_AFTER_S = 86_400
 
 
-def _valid_retry_after(value: str | None) -> str | None:
-    """The upstream `Retry-After` value if it is a delay in seconds or an HTTP date."""
+def _valid_retry_after(value: str | None, now: float | None = None) -> str | None:
+    """The upstream `Retry-After` value if it is a delay in seconds or an HTTP date, at most
+    `MAX_RETRY_AFTER_S` ahead (a date already past is relayed: it means "now")."""
     if value is None:
         return None
     value = value.strip()
     if value.isascii() and value.isdigit() and len(value) <= 9:
-        return value
+        return value if int(value) <= MAX_RETRY_AFTER_S else None
     if len(value) <= 64 and value.isascii() and value.isprintable():
         try:
-            parsedate_to_datetime(value)
-        except (TypeError, ValueError, IndexError):
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if when.tzinfo is None:
+            return None
+        if when.timestamp() - (time.time() if now is None else now) > MAX_RETRY_AFTER_S:
             return None
         return value
     return None
@@ -214,13 +223,16 @@ def upstream_failure_headers(exc: Exception) -> dict[str, str]:
 
     `X-LLM-Shield-Upstream-Status` tells an upstream failure from a refusal of the shield itself:
     the upstream HTTP status, `timeout`, or `error` (unreachable, broken or invalid answer). The
-    upstream `Retry-After` is relayed on 429 and 503.
+    upstream `Retry-After` (checked and bounded) and `x-ratelimit-*` counters are relayed on 429
+    and 503.
     """
     if isinstance(exc, UpstreamStatusError):
         headers = {UPSTREAM_STATUS_HEADER: str(exc.status_code)}
-        retry_after = _valid_retry_after(exc.retry_after)
-        if exc.status_code in _RETRY_AFTER_STATUSES and retry_after:
-            headers["Retry-After"] = retry_after
+        if exc.status_code in _RETRY_AFTER_STATUSES:
+            headers.update(exc.rate_limit_headers)
+            retry_after = _valid_retry_after(exc.retry_after)
+            if retry_after:
+                headers["Retry-After"] = retry_after
         return headers
     if isinstance(exc, httpx.TimeoutException):
         return {UPSTREAM_STATUS_HEADER: "timeout"}
@@ -281,15 +293,24 @@ def create_app(
     metrics = ShieldMetrics()
     audit_store.set_observer(metrics)
     upstream = InstrumentedUpstream(upstream, metrics, cfg.provider)
+    # Several workers without PROMETHEUS_MULTIPROC_DIR: logged now if declared, and checked
+    # again on every /metrics and /api/v1/health call (see llm_shield.workers).
+    worker_check = WorkerCheck(cfg.db_path)
+    worker_check.status()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        heartbeat = asyncio.create_task(worker_check.run_heartbeat())
         try:
             yield
         finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
             if provider is None:
                 await upstream.aclose()
             provenance.close()
+            worker_check.close()
             audit_store.close()
 
     is_prod = cfg.env == "production"
@@ -323,6 +344,7 @@ def create_app(
     )
     application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
     application.state.metrics = metrics
+    application.state.worker_check = worker_check
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.parsed_cors_origins(),
@@ -852,7 +874,9 @@ def create_app(
 
     application.state.engine = engine
     application.state.inspection_gate = inspection_gate
-    application.include_router(build_admin_router(cfg, engine, audit_store, verify_admin_key))
+    application.include_router(
+        build_admin_router(cfg, engine, audit_store, verify_admin_key, detector)
+    )
 
     dist_dir = cfg.frontend_dist_dir
     if dist_dir.exists() and (dist_dir / "index.html").exists():

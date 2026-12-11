@@ -140,7 +140,7 @@ class LimitsPolicy(BaseModel):
 
 def _default_pii_entities() -> dict[PIIEntityType, Action]:
     return {
-        "api_key": "block",
+        "api_key": "mask",
         "credit_card": "mask",
         "iban": "mask",
         "nir": "mask",

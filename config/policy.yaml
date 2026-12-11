@@ -66,7 +66,7 @@ pii:
   default_action: "mask"
   unmask_response: true
   entities:
-    api_key: "block"
+    api_key: "mask"  # clé collée par un utilisateur : masquée, elle n'atteint pas l'amont
     credit_card: "mask"
     iban: "mask"
     nir: "mask"

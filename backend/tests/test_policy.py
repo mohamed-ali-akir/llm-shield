@@ -14,7 +14,7 @@ def test_load_default_project_policy() -> None:
     policy = load_policy(policy_path)
     assert policy.version == "1.1"
     assert policy.mode == "enforce"
-    assert policy.pii.action_for("api_key") == "block"
+    assert policy.pii.action_for("api_key") == "mask"
     assert policy.pii.action_for("iban") == "mask"
     assert policy.pii.action_for("ipv4") == "log"
     assert policy.limits.allowed_tools == []

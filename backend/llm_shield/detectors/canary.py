@@ -41,7 +41,7 @@ GAP_WORDS = 3
 _TEXT_WORD_RE = re.compile(r"[^\W_]+")
 # Lower-case Greek and Cyrillic letters (after casefold) drawn like a Latin letter, in upper or
 # lower case: the protected value is compared on what a reader sees.
-_CONFUSABLES = str.maketrans(
+CONFUSABLES = str.maketrans(
     {
         "α": "a", "β": "b", "ε": "e", "ζ": "z", "η": "h", "ι": "i", "κ": "k", "μ": "m",
         "ν": "n", "ο": "o", "ρ": "p", "τ": "t", "υ": "y", "χ": "x", "ϲ": "c", "ϳ": "j",
@@ -54,7 +54,7 @@ _CONFUSABLES = str.maketrans(
 
 @lru_cache(maxsize=8192)
 def _fold_char(char: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", char.casefold().translate(_CONFUSABLES))
+    decomposed = unicodedata.normalize("NFKD", char.casefold().translate(CONFUSABLES))
     return "".join(c for c in decomposed if c.isalnum() and not unicodedata.combining(c))
 
 

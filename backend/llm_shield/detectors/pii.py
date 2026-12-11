@@ -682,6 +682,10 @@ class PIIMasker:
         self._unmask_pattern = None
         return placeholder
 
+    def masked_values(self, entity_types: set[PIIEntityType]) -> set[str]:
+        """Raw values of `entity_types` this masker replaced by a placeholder."""
+        return {value for (kind, value) in self._value_to_placeholder if kind in entity_types}
+
     def mask(
         self,
         text: str,
