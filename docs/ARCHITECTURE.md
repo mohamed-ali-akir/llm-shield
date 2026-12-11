@@ -27,8 +27,8 @@ Client (SDK OpenAI / Ollama / console React)
 │  1. Limites structurelles, modèles, rôles, outils autorisés      │
 │  2. PIIMasker réversible, action par type (mask/block/log/allow) │
 │  3. InjectionDetector : heuristiques + ONNX e5, Noisy-OR, par    │
-│     message, sur le texte tel que l'amont le recevra (clés       │
-│     masquées), cache des verdicts, mémoire de provenance         │
+│     message (texte principal lu avec les clés masquées, comme    │
+│     l'amont le reçoit), cache des verdicts, provenance           │
 │  4. Chaînes protégées renvoyées par le client                    │
 └───────────────────────────────┬──────────────────────────────────┘
                                 ▼
