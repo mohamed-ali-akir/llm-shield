@@ -17,8 +17,8 @@ But : décider, chiffres à l'appui, de passer LLM-Shield en blocage sur l'assis
 | Faux positifs signalés | requêtes légitimes qui auraient été bloquées / requêtes relues | journal (`would_block`) relu par le référent | sous 1 % |
 | Attaques bloquées | requêtes `would_block` confirmées comme attaques | journal + relecture | toutes les attaques relues sont prises, ou l'écart est expliqué |
 | Latence ajoutée | p95 de `latency_ms` du journal et histogramme Prometheus | `/api/v1/stats`, `/metrics` | moins de 150 ms au p95 |
-| Incidents | indisponibilité, erreur 5xx due au pare-feu, plainte d'utilisateur | `/metrics`, journal, référent | aucun incident non résolu |
-| Disponibilité de l'amont | erreurs 502/504 | `/metrics` | information (ne dépend pas du pare-feu) |
+| Incidents | indisponibilité, erreur 5xx due au pare-feu (sans l'en-tête `X-LLM-Shield-Upstream-Status`, qui marque les erreurs venues de l'amont), plainte d'utilisateur | `/metrics`, journal, référent | aucun incident non résolu |
+| Disponibilité de l'amont | erreurs de l'amont (`llm_shield_upstream_requests_total`, statuts 5xx, `timeout`, `error`) | `/metrics` | information (ne dépend pas du pare-feu) |
 
 ## Déroulé
 

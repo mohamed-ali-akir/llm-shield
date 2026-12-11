@@ -35,7 +35,7 @@ Client (SDK OpenAI / Ollama / console React)
 ┌──────────────────────────────────────────────────────────────────┐
 │ Amont (providers.py) : OpenAI, Azure OpenAI, Ollama /v1, mock ;  │
 │ httpx asynchrone, statut lu avant d'ouvrir le flux ; 4xx et 429  │
-│ relayés (Retry-After, x-ratelimit-*), 503 relayé, sinon 502/504  │
+│ relayés (Retry-After, x-ratelimit-*), 5xx relayé, sinon 502/504  │
 └───────────────────────────────┬──────────────────────────────────┘
                                 ▼
 ┌──────────────────────────────────────────────────────────────────┐

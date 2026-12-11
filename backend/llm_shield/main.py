@@ -10,6 +10,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, TypeVar
 
 import httpx
@@ -158,14 +159,16 @@ def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) ->
 def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     """Map an upstream failure to the status and OpenAI error object returned to the client.
 
-    A 4xx from the upstream is the client's fault and is relayed with its status; a 503 (upstream
-    overloaded or in maintenance) is relayed as 503; any other 5xx, a broken connection or an
-    unexpected body is a bad gateway (502); a timeout is a gateway timeout (504). The headers to
-    send with it come from `upstream_failure_headers`.
+    An error status from the upstream is relayed as is: a 4xx with the upstream's OpenAI error
+    fields, a 5xx with a generic message (its body may be an HTML page). A broken connection or an
+    unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
     """
-    if isinstance(exc, UpstreamStatusError) and exc.status_code == 503:
-        return 503, {
-            "error": {"message": "Upstream LLM unavailable", "type": "upstream_unavailable"}
+    if isinstance(exc, UpstreamStatusError) and 500 <= exc.status_code < 600:
+        return exc.status_code, {
+            "error": {
+                "message": f"Upstream LLM error (HTTP {exc.status_code}).",
+                "type": "upstream_error",
+            }
         }
     if isinstance(exc, UpstreamStatusError) and 400 <= exc.status_code < 500:
         error: JSON = {
@@ -188,11 +191,52 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     return 502, {"error": {"message": "Upstream LLM error", "type": "bad_gateway"}}
 
 
+UPSTREAM_STATUS_HEADER = "X-LLM-Shield-Upstream-Status"
+_RETRY_AFTER_STATUSES = frozenset({429, 503})
+# Longest wait relayed to a client (one day): a larger `Retry-After` is dropped.
+MAX_RETRY_AFTER_S = 86_400
+
+
+def _valid_retry_after(value: str | None, now: float | None = None) -> str | None:
+    """The upstream `Retry-After` value if it is a delay in seconds or an HTTP date, at most
+    `MAX_RETRY_AFTER_S` ahead (a date already past is relayed: it means "now")."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit() and len(value) <= 9:
+        return value if int(value) <= MAX_RETRY_AFTER_S else None
+    if len(value) <= 64 and value.isascii() and value.isprintable():
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if when.tzinfo is None:
+            return None
+        if when.timestamp() - (time.time() if now is None else now) > MAX_RETRY_AFTER_S:
+            return None
+        return value
+    return None
+
+
 def upstream_failure_headers(exc: Exception) -> dict[str, str]:
-    """`Retry-After` and `x-ratelimit-*` of an upstream 429 or 503, relayed to the client."""
-    if isinstance(exc, UpstreamStatusError) and exc.status_code in (429, 503):
-        return dict(exc.retry_headers)
-    return {}
+    """Headers of an error response caused by the upstream.
+
+    `X-LLM-Shield-Upstream-Status` tells an upstream failure from a refusal of the shield itself:
+    the upstream HTTP status, `timeout`, or `error` (unreachable, broken or invalid answer). The
+    upstream `Retry-After` (checked and bounded) and `x-ratelimit-*` counters are relayed on 429
+    and 503.
+    """
+    if isinstance(exc, UpstreamStatusError):
+        headers = {UPSTREAM_STATUS_HEADER: str(exc.status_code)}
+        if exc.status_code in _RETRY_AFTER_STATUSES:
+            headers.update(exc.rate_limit_headers)
+            retry_after = _valid_retry_after(exc.retry_after)
+            if retry_after:
+                headers["Retry-After"] = retry_after
+        return headers
+    if isinstance(exc, httpx.TimeoutException):
+        return {UPSTREAM_STATUS_HEADER: "timeout"}
+    return {UPSTREAM_STATUS_HEADER: "error"}
 
 
 def create_app(
@@ -568,18 +612,27 @@ def create_app(
         finally:
             await stream.aclose()
 
+    def _status() -> str:
+        return "ok" if detector.has_onnx_model else "degraded"
+
     @application.get("/health")
     async def health() -> JSONResponse:
-        # Public endpoint: no environment, provider or version details.
-        loaded = detector.has_onnx_model
-        return JSONResponse(
-            {
-                "status": "ok" if loaded else "degraded",
-                "onnx_loaded": loaded,
-                "policy_version": engine.policy.version,
-            },
-            status_code=200 if loaded else 503,
-        )
+        # Public endpoint: the service state only (503 without the injection model).
+        status = _status()
+        return JSONResponse({"status": status}, status_code=200 if status == "ok" else 503)
+
+    @application.get("/api/v1/health/details", dependencies=[Depends(verify_admin_key)])
+    async def health_details() -> JSON:
+        # Deployment details stay behind the admin key (GRILLE.md, C1).
+        return {
+            "status": _status(),
+            "version": __version__,
+            "env": cfg.env,
+            "provider": cfg.provider,
+            "policy_version": engine.policy.version,
+            "policy_mode": engine.policy.mode,
+            "onnx_loaded": detector.has_onnx_model,
+        }
 
     @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)], response_model=None)
     async def list_models() -> JSONResponse | JSON:
@@ -762,7 +815,7 @@ def create_app(
             raise HTTPException(
                 status_code=status,
                 detail=body["error"]["message"],
-                headers=upstream_failure_headers(exc) or None,
+                headers=upstream_failure_headers(exc),
             ) from exc
         choices = data.get("choices") or [{}]
         message = choices[0].get("message") if isinstance(choices[0], dict) else None

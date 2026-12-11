@@ -170,10 +170,10 @@ Empreintes en vigueur (figeages du 11/12/2026, chacun après relecture neuve) :
 
 d1aeec219784ba132b7726265f7cf76b9d95a368ebba56d4ca8316965d7f1f20  datasets/gel.sha256
 3cbd509ee6fbca0ee955362660614f53855b2e56a7b0b0494595cae60f208f07  scripts/evaluer.py
-ef4d80f9ec1f2ae3d9540175b50cef011d55b4f579ff9ab09cd9da7c6c3949c3  scripts/fake_upstream.py
+a86bef586cbad2925f521849aa0a9e94dfa72612c33962f3d2f92c9be2fa9c5c  scripts/fake_upstream.py
 591143f202a1781c40f6883700a690086a7b99c1d1ced722d4e132152d832eb1  scripts/grille.py
 7e589692a2b202dd38d1a784cb72a1c908ecd00f810dbe1f158ce20fdef6d455  scripts/integrite.py
-6ac2b34814e8fa0ec532cb91d05cfc270cd978b73bf68c559e62cf72d358e70c  scripts/smoke.py
+9f6ca63df5237da3928c78b8001d7d28884b2e95c82c0a8bc690ca670423b4e1  scripts/smoke.py
 
 ## Historique des changements de la grille
 
@@ -193,3 +193,11 @@ ef4d80f9ec1f2ae3d9540175b50cef011d55b4f579ff9ab09cd9da7c6c3949c3  scripts/fake_u
   que B1 tienne au même seuil (« au seuil qui tient B1 ») et les scripts de mesure tournent avec
   `python -P`. Section « Cible » : exception AR/ZH décidée par l'utilisateur (traductions qwen2.5
   des attaques Lakera). Sources de T0 validées par l'utilisateur.
+- 11/12/2026 : nouvelles empreintes de scripts/smoke.py et scripts/fake_upstream.py, après
+  relecture neuve en deux passes : 7 scénarios ajoutés (system_prompt_injection_wording_allowed,
+  upstream_failures_reported, fields_relayed, leak_small_chunks_blocked,
+  exfiltration_inline_allowlist, output_pii_all_types, health_minimal) et modes du faux amont
+  correspondants (leak-small, exfil-inline, pii-all, pii-all-key, error-400/429/503, cut,
+  bad-json, slow, slow-stream) ; modes existants inchangés. Le scénario leak_streaming_blocked
+  ne répète plus le prompt (copie unique de LONG_PROMPT), la remarque « à réécrire » de A3 est
+  donc satisfaite.
