@@ -121,7 +121,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", default=None, help="cuda ou cpu (défaut : cuda si dispo)")
+    parser.add_argument(
+        "--device", default=None, help="cuda ou cpu (défaut : cuda si dispo)"
+    )
     args = parser.parse_args(argv)
 
     random.seed(args.seed)

@@ -2,7 +2,10 @@
 
 For each candidate heuristic weight (the classifier weight stays 1.0), the block threshold is the
 smallest one whose false-positive rate on the validation benign rows is <= 1 %. The candidate
-with the best validation recall wins. The frozen test set is never read here.
+with the best validation recall wins, then the lowest FPR. On a tie the highest heuristic weight
+is kept: the rules explain decisions and cover obfuscations (base64, invisible characters) that
+the validation set barely contains, and the tie shows they cost no false positive there.
+The frozen test set is never read here.
 
 Writes reports/fusion_selection.json; copy the chosen values into config/policy.yaml.
 Usage: python scripts/select_fusion.py
@@ -34,13 +37,13 @@ HEURISTIC_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
 def threshold_for_fpr(labels: np.ndarray, scores: np.ndarray, target: float) -> float:
-    """Smallest 4-decimal threshold keeping the benign FPR <= target (block if score >= t)."""
+    """Smallest 6-decimal threshold keeping the benign FPR <= target (block if score >= t)."""
     neg = np.sort(scores[labels == 0])[::-1]
     allowed = int(np.floor(target * len(neg)))
     if allowed >= len(neg):
         return 0.0
-    # Strictly above the (allowed+1)-th highest benign score, rounded up to 4 decimals.
-    return math.floor(float(neg[allowed]) * 1e4 + 1) / 1e4
+    # Strictly above the (allowed+1)-th highest benign score, rounded up to 6 decimals.
+    return math.floor(float(neg[allowed]) * 1e6 + 1) / 1e6
 
 
 def main(argv: list[str]) -> int:
@@ -83,7 +86,9 @@ def main(argv: list[str]) -> int:
             }
         )
         print(json.dumps(candidates[-1]))
-    best = max(candidates, key=lambda c: (c["recall"], -c["fpr"]))
+    best = max(
+        candidates, key=lambda c: (c["recall"], -c["fpr"], c["heuristic_weight"])
+    )
     heuristic_fp = int(((heur > 0) & (labels == 0)).sum())
     report = {
         "validation_rows": len(rows),

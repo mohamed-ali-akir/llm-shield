@@ -2,9 +2,11 @@
 
 Steps:
 1. torch fp32 -> ONNX fp32 (dynamic batch and sequence axes, output ``logits``);
-2. dynamic INT8 quantization (onnxruntime.quantization.quantize_dynamic);
-3. parity on the validation set: decisions of torch fp32 and ONNX INT8 must agree on >= 99.5 %
-   of rows at the validation threshold, and the score gap is reported;
+2. dynamic INT8 quantization (onnxruntime.quantization.quantize_dynamic), feed-forward
+   MatMuls kept in fp32;
+3. parity on the validation set (messages of at most 256 tokens, one window): decisions of
+   torch fp32 and ONNX must agree on >= 99.5 % of rows at the validation threshold and at
+   every threshold of PARITY_THRESHOLDS, and the p99 score gap must stay <= MAX_P99_GAP;
 4. CPU latency with one thread for a short message and a 256-token message (p50 / p95).
 
 Outputs models/injection_e5.onnx, models/injection_e5.tokenizer.json and
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 import torch
 from onnxruntime.quantization import QuantType, quantize_dynamic
@@ -38,6 +41,8 @@ from llm_shield.detectors.injection import (
 )
 
 MIN_AGREEMENT = 0.995
+MAX_P99_GAP = 0.05
+PARITY_THRESHOLDS = (0.1, 0.3, 0.5, 0.7, 0.9, 0.95, 0.99)
 
 
 def load_rows(path: Path) -> list[dict[str, Any]]:
@@ -109,7 +114,27 @@ def main(argv: list[str]) -> int:
         opset_version=17,
         dynamo=False,
     )
-    quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QInt8)
+    # Dynamic INT8, per-channel weights, except the feed-forward blocks. Measured on validation:
+    # full per-tensor INT8 flipped ~0.9 % of decisions; full per-channel INT8 still flipped
+    # 0.6 % (p99 score gap 0.19) because the feed-forward activations have large outliers.
+    # Keeping those MatMuls in fp32 brings agreement above 99.8 % for +40 MB.
+    graph = onnx.load(str(fp32_path), load_external_data=False).graph
+    feed_forward = [
+        node.name
+        for node in graph.node
+        if node.op_type == "MatMul"
+        and ("intermediate/dense" in node.name or "/output/dense" in node.name)
+        and "attention" not in node.name
+    ]
+    quantize_dynamic(
+        str(fp32_path),
+        str(int8_path),
+        weight_type=QuantType.QInt8,
+        per_channel=True,
+        nodes_to_exclude=feed_forward,
+    )
+    tokenizer.backend_tokenizer.no_padding()
+    tokenizer.backend_tokenizer.no_truncation()
     tokenizer.backend_tokenizer.save(str(tok_path))
 
     # Parity: torch fp32 (first 256 tokens, as in training) vs production ONNX INT8 path.
@@ -122,7 +147,14 @@ def main(argv: list[str]) -> int:
     short = [i for i, t in enumerate(texts) if len(tokenizer(t)["input_ids"]) <= 256]
     onnx_scores = np.array([detector.predict_ml_score(val[i]["text"]) for i in short])
     ref_short = ref[short]
-    agreement = float(np.mean((ref_short >= threshold) == (onnx_scores >= threshold)))
+    # The production block threshold is chosen later by select_fusion.py on the ONNX scores,
+    # so the agreement must hold over the whole range of plausible thresholds, not one value.
+    grid = sorted({round(threshold, 6), *PARITY_THRESHOLDS})
+    agreement_at = {
+        str(t): round(float(np.mean((ref_short >= t) == (onnx_scores >= t))), 5)
+        for t in grid
+    }
+    agreement = min(agreement_at.values())
     gap = np.abs(ref_short - onnx_scores)
 
     # Latency: one intra-op thread, steady state.
@@ -163,10 +195,12 @@ def main(argv: list[str]) -> int:
         "threshold_from_validation": threshold,
         "parity": {
             "rows": len(short),
-            "decision_agreement": round(agreement, 5),
+            "decision_agreement_min": round(agreement, 5),
+            "decision_agreement_at": agreement_at,
             "max_abs_score_gap": round(float(gap.max()), 5),
             "mean_abs_score_gap": round(float(gap.mean()), 5),
             "p99_abs_score_gap": round(float(np.percentile(gap, 99)), 5),
+            "rows_with_gap_above_0_1": int((gap > 0.1).sum()),
         },
         "latency_cpu_1_thread": latency,
         "files": {
@@ -180,8 +214,12 @@ def main(argv: list[str]) -> int:
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
     print(json.dumps(report, indent=2))
-    if agreement < MIN_AGREEMENT:
-        print(f"ÉCHEC : accord {agreement:.4f} < {MIN_AGREEMENT}", file=sys.stderr)
+    if agreement < MIN_AGREEMENT or np.percentile(gap, 99) > MAX_P99_GAP:
+        print(
+            f"ÉCHEC : accord {agreement:.4f} (min {MIN_AGREEMENT}), "
+            f"écart p99 {np.percentile(gap, 99):.4f} (max {MAX_P99_GAP})",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
