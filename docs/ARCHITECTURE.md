@@ -37,6 +37,25 @@ Client (SDK OpenAI / Ollama / UI React)
 - **Observabilité & Audit (`backend/llm_shield/storage/audit.py`)** : SQLite en mode WAL avec connexion persistante, rétention bornée, requêtes agrégées SQL, IP client hachée avec sel (`client_ip_hash`), et métriques Prometheus (`GET /metrics`, `llm_shield/metrics.py`, voir `docs/EXPLOITATION.md`).
 - **Frontend (`frontend/src/`)** : React + TypeScript strict + Tailwind v4 découpé en composants modulaires (`Header`, `PlaygroundTab`, `AuditTab`, `RedTeamTab`), buildé et servi par FastAPI dans un conteneur durci (`read_only`, `cap_drop: ALL`, `appuser`).
 
+## Modèle de confiance de l'historique
+
+Le proxy est sans état et beaucoup d'applications renvoient tout l'historique, parfois construit dans le navigateur : avec `inspection_scope: conversation` (défaut), l'historique est considéré comme forgeable.
+
+| Partie de la requête | Traitement |
+|---|---|
+| Messages `system` / `developer` de tête | Non classés : le client du proxy est le serveur de l'application, qui fournit son propre prompt système (`inspect_system_messages: true` pour les classer). Un `system` placé ailleurs est classé. |
+| Messages `user` | Classés un par un, par fenêtres de 256 tokens. |
+| Messages `tool` / `function` | Données structurées (JSON, CSV/TSV, tableau Markdown, logs, pile d'appels) : seules les valeurs (et clés JSON) en langue naturelle sont extraites et classées une par une (`detectors/tool_text.py`) ; les mots isolés (une phrase découpée en cellules, valeurs ou lignes) sont relus ensemble. Bornes : au plus 48 appels au classifieur par message (regroupement au-delà) et 16 000 caractères classés ; au-delà, le début et la fin sont lus, comme les fenêtres du texte libre. Texte libre (page, e-mail, document) : classé entier. |
+| Messages `assistant` intermédiaires | Classés, sauf si leur texte est sorti de l'amont à travers ce pare-feu (mémoire de provenance). Un `assistant` final (préremplissage) est toujours classé. |
+| `arguments` des `tool_calls` de l'historique | Même extraction que les résultats d'outils, sauf arguments sortis de l'amont. |
+| Tout autre champ relayé (`reasoning_content`, `name`, champs d'un `tool_call` hors arguments, parties de contenu non `text`) | Valeurs en langue naturelle classées, à chaque tour. |
+
+Un texte déjà classé n'est pas reclassé (cache des verdicts, par empreinte du type et du texte). La mémoire de provenance retient l'empreinte de chaque texte rendu au client : réponse non streamée et arguments d'outils (`inspect_output`), flux terminé quand le garde de réponse crée ses processeurs par `FirewallEngine.stream_processor` ; elle est locale au processus et bornée (50 000 empreintes). Repli sûr : un texte qu'elle ne connaît pas (autre worker, redémarrage, éviction) est classé, jamais accepté sans contrôle. Redis n'est pas utilisé ici : le coût d'un oubli est un appel au classifieur, pas un trou de sécurité.
+
+**Message refusé renvoyé dans l'historique** (`limits.blocked_history_action`) : une application qui reçoit un 403 garde souvent le message refusé et le renvoie au tour suivant. Avec `drop` (défaut), un message `user`, `tool` ou `function` refusé (injection ou PII bloquante) qui n'est ni le dernier ni suivi directement d'une réponse `assistant` est retiré de la requête transmise ; un résultat d'outil garde sa place et son `tool_call_id`, avec un contenu vidé, pour que l'amont accepte l'appel d'outil qui le précède. La requête reçoit la raison `blocked_history_dropped` (décision `log`). La règle ne dépend d'aucune mémoire, donc vaut sur plusieurs workers et après redémarrage, et n'ouvre pas de contournement : le contenu refusé n'atteint jamais le modèle. Un message refusé suivi d'une réponse `assistant` (historique forgé) et tout `assistant` refusé bloquent la requête. `block` rétablit le blocage systématique.
+
+Limites : une application qui insère son propre message `assistant` d'excuse après un 403 reste bloquée (le message refusé paraît « répondu ») ; l'amont peut être amené à répéter une injection qu'on lui a fait écrire, et ce texte sorti de l'amont n'est plus reclassé dans l'historique ; la mémoire est commune à tous les clients du processus (empreinte du texte, pas de la conversation). Le cache des verdicts et la mémoire de provenance sont propres à chaque worker : sur plusieurs workers, un tour peut coûter une classification de plus, sans effet sur la décision. Le retrait d'un message refusé vaut aussi pour une PII en `block` (la raison `blocked_history_dropped` le signale).
+
 ## Threat Model & Limites connues
 
 - **SSRF & résolution DNS** : `_validate_upstream_url` bloque les schémas non autorisés, les identifiants intégrés dans l'URL, les plages interdites (`link-local` / `169.254.169.254`, y compris en IPv6 mappée `::ffff:169.254.169.254`) et les IP RFC1918 (tout en autorisant `localhost`/loopback pour Ollama local), mais n'effectue pas de résolution DNS ni de pinning d'IP contre le DNS rebinding (en production, restreindre l'egress réseau au niveau firewall/Kubernetes NetworkPolicy).
