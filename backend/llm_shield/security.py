@@ -259,17 +259,21 @@ class RateLimitPolicy:
         return self.default_per_minute
 
 
-def _too_large(scope: Scope) -> JSONResponse:
-    """413 for a body over the limit: OpenAI error format, Ollama shape on /api/chat."""
+def _too_large(scope: Scope, limit: int, value: int) -> JSONResponse:
+    """413 for a body over the limit: OpenAI error format, Ollama shape on /api/chat.
+
+    `value` is the announced Content-Length, or the bytes received when the cut was made.
+    """
     message = "Payload exceeds maximum allowed size."
+    details = {
+        "type": "llm_shield_too_large",
+        "code": "max_body_bytes_exceeded",
+        "value": value,
+        "limit": limit,
+    }
     if scope.get("path") == "/api/chat":
-        return JSONResponse(
-            status_code=413, content={"error": message, "type": "llm_shield_too_large"}
-        )
-    return JSONResponse(
-        status_code=413,
-        content={"error": {"message": message, "type": "llm_shield_too_large"}},
-    )
+        return JSONResponse(status_code=413, content={"error": message, **details})
+    return JSONResponse(status_code=413, content={"error": {"message": message, **details}})
 
 
 class MaxBodySizeMiddleware:
@@ -289,8 +293,9 @@ class MaxBodySizeMiddleware:
         raw_cl = headers.get(b"content-length")
         if raw_cl is not None:
             try:
-                if int(raw_cl.decode("ascii")) > self._max_body_bytes:
-                    await _too_large(scope)(scope, receive, send)
+                announced = int(raw_cl.decode("ascii"))
+                if announced > self._max_body_bytes:
+                    await _too_large(scope, self._max_body_bytes, announced)(scope, receive, send)
                     return
             except ValueError:
                 resp = JSONResponse(
@@ -311,7 +316,7 @@ class MaxBodySizeMiddleware:
             chunk = message.get("body", b"")
             received_bytes += len(chunk)
             if received_bytes > self._max_body_bytes:
-                await _too_large(scope)(scope, receive, send)
+                await _too_large(scope, self._max_body_bytes, received_bytes)(scope, receive, send)
                 return
             body_chunks.append(chunk)
             more_body = bool(message.get("more_body", False))

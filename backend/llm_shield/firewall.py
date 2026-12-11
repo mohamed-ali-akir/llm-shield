@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -56,6 +58,16 @@ REMOVED_CONTENT = "[Contenu retiré par LLM-Shield]"
 # them with a 413 (`llm_shield_too_large`), never with the 403 of a security refusal.
 SIZE_REASONS = frozenset(
     {"max_messages_exceeded", "max_total_chars_exceeded", "max_prompt_chars_exceeded"}
+)
+# Reasons of an accepted request that say what the shield changed in it or relayed unread:
+# returned to the client in `llm_shield.input_notes`.
+INPUT_NOTES = frozenset(
+    {
+        "history_trimmed",
+        "blocked_history_dropped",
+        "unreadable_file_allowed",
+        "text_partially_inspected",
+    }
 )
 
 
@@ -382,8 +394,8 @@ def _other_fields(msg: ChatMessage) -> dict[str, Any]:
     """Every field of a message except `role`, the text parts and the tool-call arguments.
 
     Tool calls keep their other fields (`function.name`, unknown keys, non-object entries), and
-    content parts that are not `text` parts keep their `text` values: all of it is relayed to the
-    upstream, so all of it is read as data.
+    content parts that are not `text` parts give every text they carry (`_part_content`): all of
+    it is relayed to the upstream, so all of it is read as data.
     """
     fields: dict[str, Any] = dict(msg.model_extra or {})
     if "tool_calls" in fields:
@@ -405,22 +417,188 @@ def _other_fields(msg: ChatMessage) -> dict[str, Any]:
                 and isinstance(part.get("text"), str)
             )
         ]
-        texts = [_part_texts(part) for part in parts]
+        texts = [_part_content(part)[0] for part in parts]
         if any(texts):
             fields["content_parts"] = texts
     return fields
 
 
-def _part_texts(value: Any) -> list[str]:
-    """Strings held under a `text` key anywhere in a content part."""
+_DATA_URL_RE = re.compile(r"^data:([^;,]*)(;[^,]*)?,", re.IGNORECASE)
+# Bare Base64 (no data: prefix) in a file or media field: no spaces, only line breaks (MIME
+# wrapping), so a sentence written in plain letters is read as text, not decoded.
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=\r\n_-]+$")
+# Signatures of the images and sounds a model reads as such (PNG, JPEG, GIF, WebP, WAV, MP3, Ogg,
+# FLAC). Only bytes that carry one are skipped as media: the media type a client declares is not
+# trusted (a PDF or a text labelled `image/png` is read, or counted as unreadable).
+_MEDIA_SIGNATURES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"ID3",
+    b"\xff\xfb",
+    b"\xff\xf3",
+    b"\xff\xf2",
+    b"OggS",
+    b"fLaC",
+)
+
+
+def _is_media(data: bytes) -> bool:
+    if data.startswith(_MEDIA_SIGNATURES):
+        return True
+    return data[:4] == b"RIFF" and data[8:12] in (b"WEBP", b"WAVE")
+
+
+def _as_text(data: bytes) -> str | None:
+    """`data` as text when it is UTF-8 without control characters (a .txt, .csv, .md, .json)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    controls = sum(1 for char in text if ord(char) < 32 and char not in "\n\r\t\f")
+    return text if controls == 0 else None
+
+
+def _inline_data(value: str, *, encoded_field: bool) -> tuple[str, str]:
+    """Read an inline payload: ("text", text) | ("media", "") | ("binary", "").
+
+    A data URL in Base64 is decoded, and so is a bare Base64 string in a field meant to carry
+    encoded data (`file_data`, image URL, audio data). Decoded text is read whatever media type
+    the client declared; bytes with an image or sound signature are media (not read, not counted);
+    other bytes (PDF, docx, zip) are binary, which the proxy cannot read. Anything else, a data URL
+    that is not Base64 or does not decode included, is read as it is.
+    """
+    match = _DATA_URL_RE.match(value)
+    bare = match is None and encoded_field and len(value) >= 16 and _BASE64_RE.match(value)
+    if match is None and not bare:
+        return "text", value
+    if match is not None and ";base64" not in (match.group(2) or "").lower():
+        return "text", value  # data:text/plain,Some%20text: read with its prefix
+    payload = value[match.end() :] if match else value
+    compact = "".join(payload.split())
+    altchars = b"-_" if "-" in compact or "_" in compact else None
+    try:
+        data = base64.b64decode(compact, altchars=altchars, validate=True)
+    except (binascii.Error, ValueError):
+        return "text", value
+    text = _as_text(data)
+    if text is not None:
+        return "text", text
+    return ("media", "") if _is_media(data) else ("binary", "")
+
+
+# Content parts whose string values carry encoded data (images, sounds, files).
+_ENCODED_PARTS = ("image_url", "input_image", "input_audio", "file", "input_file")
+
+
+def _part_content(part: Any) -> tuple[list[str], int]:
+    """Every text a content part carries, and the number of files in it the proxy cannot read.
+
+    Every string value is read, whatever the part type (`refusal`, `input_text`, unknown types);
+    only real image and sound data is skipped (see `_inline_data`, which trusts the bytes, not the
+    declared type). A file part (`file`, `input_file`) gives the text of its `file_data` when it
+    is a text file. A binary file (PDF, docx in Base64), and any file known by reference
+    (`file_id`, `file_url`: the provider reads it, the proxy cannot), is counted as unreadable
+    (`limits.unreadable_file_action`).
+    """
+    if not isinstance(part, dict):
+        return [], 0
+    kind = part.get("type")
+    encoded = kind in _ENCODED_PARTS
+    texts: list[str] = []
+    unreadable = 0
+    if kind in ("file", "input_file"):
+        nested = part.get("file")
+        file = nested if isinstance(nested, dict) else part
+        unreadable += sum(1 for key in ("file_id", "file_url") if file.get(key))
+    for value in _string_values(part, skip=("file_id", "file_url") if encoded else ()):
+        how, text = _inline_data(value, encoded_field=encoded)
+        if how == "text":
+            texts.append(text)
+        elif how == "binary":
+            unreadable += 1
+    return texts, unreadable
+
+
+def _string_values(value: Any, skip: tuple[str, ...] = ()) -> list[str]:
+    """Every string value of `value`, at any depth (values under the keys `skip` excluded)."""
+    if isinstance(value, str):
+        return [value]
     if isinstance(value, dict):
-        found = [value["text"]] if isinstance(value.get("text"), str) else []
-        return found + [
-            t for key, item in value.items() if key != "text" for t in _part_texts(item)
+        return [
+            t for key, item in value.items() if key not in skip for t in _string_values(item, skip)
         ]
     if isinstance(value, list):
-        return [t for item in value for t in _part_texts(item)]
+        return [t for item in value for t in _string_values(item, skip)]
     return []
+
+
+def _unreadable_files(msg: ChatMessage) -> int:
+    """Files of a message whose content the proxy cannot read (binary or by reference)."""
+    if not isinstance(msg.content, list):
+        return 0
+    return sum(_part_content(part)[1] for part in msg.content)
+
+
+def tool_definition_fingerprint(definition: Any) -> str:
+    """Fingerprint of a tool definition for `limits.pinned_tool_definitions`.
+
+    SHA-256 (hex) of the definition serialized as canonical JSON (keys sorted, no spaces,
+    non-ASCII kept), so the same definition sent with its keys in another order keeps its
+    fingerprint, and any change of a name, a description or a schema gives another one.
+    """
+    canonical = json.dumps(definition, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def request_definitions(body: dict[str, Any]) -> list[Any]:
+    """Fields of an OpenAI request body the model reads besides the messages.
+
+    Tool definitions (`tools`, legacy `functions`), and `response_format` and `tool_choice`
+    when they carry more than a type (`{"type": "json_object"}` and `"auto"` carry no text).
+    """
+    found: list[Any] = []
+    for field in ("tools", "functions"):
+        value = body.get(field)
+        if isinstance(value, list):
+            found += value
+    for field in ("response_format", "tool_choice"):
+        value = body.get(field)
+        if isinstance(value, dict) and set(value) != {"type"}:
+            found.append(value)
+    return found
+
+
+def _definition_strings(value: Any) -> list[str]:
+    """Every key and string value of a definition (names, descriptions, enums, examples)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [t for key, item in value.items() for t in (str(key), *_definition_strings(item))]
+    if isinstance(value, list):
+        return [t for item in value for t in _definition_strings(item)]
+    return []
+
+
+def trim_history(messages: list[ChatMessage], max_messages: int) -> list[ChatMessage] | None:
+    """Oldest turns removed so that at most `max_messages` remain (`history_overflow`).
+
+    The leading system/developer messages are kept, then the oldest messages after them are
+    removed; a tool result whose assistant call was removed goes too (the upstream rejects a
+    result without its call). None when the request cannot be brought under the limit this way.
+    """
+    lead = 0
+    while lead < len(messages) and messages[lead].role in SYSTEM_ROLES:
+        lead += 1
+    body = list(messages[lead:])
+    while body and lead + len(body) > max_messages:
+        body.pop(0)
+    while body and body[0].role in ("tool", "function"):
+        body.pop(0)
+    if not body or lead + len(body) > max_messages:
+        return None
+    return list(messages[:lead]) + body
 
 
 def _call_arguments(msg: ChatMessage) -> list[str]:
@@ -508,6 +686,8 @@ class InspectionSummary(BaseModel):
     would_block: list[str] = []
     # Refused only for its size (every reason in SIZE_REASONS): 413 on the proxy routes.
     too_large: bool = False
+    # First size limit exceeded: {"code": reason, "value": measured, "limit": configured}.
+    limit_exceeded: dict[str, Any] | None = None
 
 
 @dataclass
@@ -657,13 +837,15 @@ class FirewallEngine:
     def _unpinned_leading(self, messages: list[ChatMessage]) -> set[int]:
         """Leading system/developer messages that are not a pinned operator prompt.
 
-        Empty when the policy pins nothing (the leading system messages are then trusted). A
+        Empty when the policy does not pin the leading system messages (`leading_system_policy`
+        "trusted", or unset with no fingerprint): they are then trusted. With "pinned" and no
+        fingerprint, every leading system message is unpinned. A
         message carrying any field besides its text (non-text parts, `name`...) is not pinned:
         only the text is fingerprinted, the rest would reach the model unchecked.
         """
-        pinned = self.policy.limits.pinned_system_prompts
-        if not pinned:
+        if not self.policy.limits.pins_leading_system():
             return set()
+        pinned = self.policy.limits.pinned_system_prompts
         allowed = set(pinned)
         return {
             index
@@ -728,7 +910,47 @@ class FirewallEngine:
         with self._verdict_lock:
             self._verdicts.clear()
 
-    def _plan_injection(self, messages: list[ChatMessage]) -> tuple[_Plan, int]:
+    def _plan_definitions(
+        self, definitions: list[Any], policy_key: str, plan: _Plan, pending: set[str]
+    ) -> tuple[int, dict[int, str]]:
+        """Add the request's tool definitions and response schemas to `plan` (negative indices).
+
+        A definition pinned by the operator (`limits.pinned_tool_definitions`) is not read. Any
+        other is read like tool data: the language values of its names, descriptions, enums and
+        examples. Its overall verdict is cached under its fingerprint, so a definition sent again
+        on every turn (an agent's tool list) is classified once. Returns the characters still to
+        classify and, per planned index, the fingerprint key under which to cache its verdict.
+        """
+        pinned = set(self.policy.limits.pinned_tool_definitions)
+        pending_chars = 0
+        to_cache: dict[int, str] = {}
+        for position, definition in enumerate(definitions):
+            fingerprint = tool_definition_fingerprint(definition)
+            if fingerprint in pinned:
+                continue
+            index = -(position + 1)
+            definition_key = _verdict_key(policy_key, "definition", fingerprint)
+            cached = self._cached_verdict(definition_key)
+            if cached is not None:
+                plan.append((index, [("definition", "", definition_key, cached)]))
+                continue
+            strings = json.dumps(_definition_strings(definition), ensure_ascii=False)
+            units: list[_Unit] = []
+            for text in classifiable_texts(strings, None):
+                key = _verdict_key(policy_key, "definition", text)
+                piece = self._cached_verdict(key)
+                units.append(("definition", text, key, piece))
+                if piece is None and key not in pending:
+                    pending.add(key)
+                    pending_chars += len(text)
+            if units:
+                plan.append((index, units))
+                to_cache[index] = definition_key
+        return pending_chars, to_cache
+
+    def _plan_injection(
+        self, messages: list[ChatMessage], definitions: list[Any] | None = None
+    ) -> tuple[_Plan, int, dict[int, str]]:
         """Pieces to classify per selected message, and the characters still to classify.
 
         What `_message_units` skips (operator prompt, assistant replies released from the
@@ -754,7 +976,10 @@ class FirewallEngine:
                     pending.add(key)
                     pending_chars += len(text)
             plan.append((index, units))
-        return plan, pending_chars
+        definition_chars, to_cache = self._plan_definitions(
+            definitions or [], policy_key, plan, pending
+        )
+        return plan, pending_chars + definition_chars, to_cache
 
     def _inspect_injection(self, plan: _Plan) -> tuple[dict[int, InjectionResult], int]:
         """Classify each piece of each planned message; worst result per message index.
@@ -798,6 +1023,7 @@ class FirewallEngine:
         """
         return (
             self.policy.limits.blocked_history_action == "drop"
+            and index >= 0
             and messages[index].role in ("user", "tool", "function")
             and index + 1 < len(messages)
             and messages[index + 1].role != "assistant"
@@ -829,12 +1055,19 @@ class FirewallEngine:
         request_id: str = "",
         client_ip: str = "",
         tool_names: list[str] | None = None,
+        definitions: list[Any] | None = None,
     ) -> FirewallContext:
-        """Inspect incoming chat messages with immediate short-circuit on structural violations."""
+        """Inspect incoming chat messages with immediate short-circuit on structural violations.
+
+        `definitions` are the request fields the model reads besides the messages: tool
+        definitions (`tools`, legacy `functions`) and response schemas (`response_format`,
+        Ollama `format`). Their texts are classified like tool data.
+        """
         start = time.perf_counter()
         masker = PIIMasker()
         reasons: list[str] = []
         blocked = False
+        definitions = definitions or []
 
         # 1. Structural limits, allowed_models, and client system-role policy (short-circuit!)
         # Two size limits: the whole request (structural, cheap to count), then the text the
@@ -843,10 +1076,33 @@ class FirewallEngine:
         limits = self.policy.limits
         audit = self.policy.mode == "audit"
         plan: _Plan | None = None
+        to_cache: dict[int, str] = {}
+        exceeded: dict[str, Any] | None = None
+        trimmed = False
+        if len(messages) > limits.max_messages and limits.history_overflow == "trim_oldest":
+            shorter = trim_history(messages, limits.max_messages)
+            if shorter is not None:
+                messages, trimmed = shorter, True
         if len(messages) > limits.max_messages:
             reasons.append("max_messages_exceeded")
-        if sum(_inspectable_chars(m) for m in messages) > limits.max_total_chars:
+            exceeded = {
+                "code": "max_messages_exceeded",
+                "value": len(messages),
+                "limit": limits.max_messages,
+            }
+        pinned_definitions = set(limits.pinned_tool_definitions)
+        total_chars = sum(_inspectable_chars(m) for m in messages) + sum(
+            len(json.dumps(definition, ensure_ascii=False))
+            for definition in definitions
+            if tool_definition_fingerprint(definition) not in pinned_definitions
+        )
+        if total_chars > limits.max_total_chars:
             reasons.append("max_total_chars_exceeded")
+            exceeded = exceeded or {
+                "code": "max_total_chars_exceeded",
+                "value": total_chars,
+                "limit": limits.max_total_chars,
+            }
         if self.policy.limits.allowed_models and model not in self.policy.limits.allowed_models:
             reasons.append(f"model_not_allowed:{model}")
         if not self.policy.limits.allow_client_system_role and any(
@@ -860,10 +1116,15 @@ class FirewallEngine:
                     reasons.append(f"tool_not_allowed:{name}")
         size_refused = any(reason in SIZE_REASONS for reason in reasons)
         if not size_refused and (audit or not reasons):
-            plan, pending_chars = self._plan_injection(messages)
+            plan, pending_chars, to_cache = self._plan_injection(messages, definitions)
             if pending_chars > limits.max_prompt_chars:
                 reasons.append("max_prompt_chars_exceeded")
                 size_refused = True
+                exceeded = {
+                    "code": "max_prompt_chars_exceeded",
+                    "value": pending_chars,
+                    "limit": limits.max_prompt_chars,
+                }
 
         structural = list(reasons)
         if reasons and (not audit or size_refused):
@@ -890,6 +1151,7 @@ class FirewallEngine:
                 # In audit mode only the size limits refuse: the other reasons are not enforced.
                 too_large=size_refused
                 and (audit or all(reason in SIZE_REASONS for reason in reasons)),
+                limit_exceeded=exceeded if size_refused else None,
             )
             audit_event = (
                 self.audit_store.record(
@@ -969,18 +1231,34 @@ class FirewallEngine:
 
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
         if plan is None:  # planned in step 1 whenever the request gets this far
-            plan, _ = self._plan_injection(messages)
+            plan, _, to_cache = self._plan_injection(messages, definitions)
         verdicts, inspected_chars = self._inspect_injection(plan)
+        for index, definition_key in to_cache.items():
+            if index in verdicts:
+                with self._verdict_lock:
+                    self._verdicts[definition_key] = verdicts[index]
         partially_inspected = False
         for index, verdict in verdicts.items():
             if verdict.blocked:
-                refusals.setdefault(index, []).append("prompt_injection_detected")
+                refusals.setdefault(index, []).append(
+                    "prompt_injection_detected"
+                    if index >= 0
+                    else "tool_definition_injection_detected"
+                )
             if verdict.truncated:
                 # The classifier did not read every window of a text of this message.
                 if self.policy.limits.long_text_action == "block":
                     refusals.setdefault(index, []).append("text_too_long_to_inspect")
                 else:
                     partially_inspected = True
+        # 3a. Files the proxy cannot read (binary document, file known only by its id).
+        unreadable_allowed = False
+        for index, msg in enumerate(messages):
+            if _unreadable_files(msg):
+                if limits.unreadable_file_action == "block":
+                    refusals.setdefault(index, []).append("unreadable_file")
+                else:
+                    unreadable_allowed = True
         if self.policy.limits.unpinned_system_action == "block":
             for index in self._unpinned_leading(messages):
                 refusals.setdefault(index, []).append("system_prompt_not_pinned")
@@ -1032,6 +1310,12 @@ class FirewallEngine:
             any_logged = True
         if partially_inspected:
             reasons.append("text_partially_inspected")
+            any_logged = True
+        if unreadable_allowed:
+            reasons.append("unreadable_file_allowed")
+            any_logged = True
+        if trimmed:
+            reasons.append("history_trimmed")
             any_logged = True
 
         # 5. Final decision
