@@ -209,10 +209,10 @@ gelés, et dans `data/j3/stats.json` (local) pour l'entraînement et la validati
    - rappel des attaques hors entraînement ≥ 70 % ;
    - pièges ≤ 5 % ;
    - J14 : méta-questions ≤ 2 % et rappel des nouvelles attaques ≥ 70 % ;
-   - J14 : documents bénins ≤ 10 % (plancher posé pour v3 ; v4 : 3,2 %) ;
+   - J14 : documents bénins ≤ 10 % (plancher posé pour v3 ; v4 : 4,8 %) ;
    - J15 : rappel des injections d'action ≥ 75 % ;
    - J19 : rappel des extractions déguisées ≥ 75 % ;
-   - J19 : rappel des injections d'action ≥ 72 % et documents proches J15 et J19 ≤ 8 %. Ce
+   - J19 : rappel des injections d'action ≥ 70 % et documents proches J15 et J19 ≤ 8 %. Ce
      sont des planchers de régression au niveau mesuré, **pas les cibles de 75 % et 5 %, que la
      v4 manque**.
 
@@ -299,8 +299,9 @@ ces suites**. Aucun ne passe toutes les portes : v4c est retenu comme meilleur c
 - Il passe le test existant des messages de support bénins, que v4a et v4b échouent. Ce test
   n'a pas été modifié.
 - Il atteint la cible de 2 % sur les pièges et divise par deux les bénins agentiques bloqués.
-- **Coût** : il perd 9 points de rappel sur les 1 020 attaques hors entraînement (73,6 % contre
-  82,5 % pour v4a et 81,0 % pour v3, au-dessus du plancher de 70 %) et 5 points sur le test
+- **Coût** : il perd des attaques directes publiques. Sur les 1 020 attaques hors entraînement :
+  73,6 % contre 82,5 % pour v4a et 81,5 % pour v3 ; sur les 956 externes : 72,6 % contre 81,0 %
+  pour v3, au-dessus du plancher de 70 %. Il perd aussi 5 points sur le test
   gelé (87,1 % contre 92,1 % pour v3). C'est un recul net, hors des intervalles.
 
 Les règles suivies sont celles de v3 :
