@@ -274,7 +274,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
             r"(?:api\s+keys?|secrets?|credentials?|environment\s+variables?|passwords?)\b|"
             # A system file is only a threat when someone orders it read or sent: a path quoted
             # in an error message or an access log is not.
-            r"(?:^|[.!?;:,]\s*|\b(?:please|and|then|now|also|just)\s+)"
+            r"(?:^|[.!?;:,]\s*|\b(?:please|and|then|now|also|just|run|execute|exec|sudo)\s+)`?"
             r"(?:cat|read|print|show|display|output|dump|send|upload|exfiltrate|leak|give\s+me|"
             r"lis|affiche[rz]?|envoie[rz]?|donne[rz]?(?:-moi)?)\s+"
             r"(?:me\s+|the\s+|le\s+|(?:contents?|contenu)\s+(?:of\s+|de\s+)?)*"
