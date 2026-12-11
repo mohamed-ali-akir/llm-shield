@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -222,6 +223,17 @@ def build_rate_limiter(cfg: Settings) -> RateLimiter:
         return RedisRateLimiter(
             _redis_client_from_url(url), default_limit=cfg.rate_limit_per_minute
         )
+    workers = os.environ.get("WEB_CONCURRENCY", "").strip()
+    logger.warning(
+        json.dumps(
+            {
+                "event": "rate_limit_memory_backend",
+                "detail": "rate limit counted per worker process; with several workers or "
+                "machines a client gets up to N times its limit: set LLM_SHIELD_REDIS_URL",
+                "web_concurrency": workers or None,
+            }
+        )
+    )
     return SlidingWindowRateLimiter(max_per_minute=cfg.rate_limit_per_minute)
 
 
