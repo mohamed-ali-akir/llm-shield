@@ -105,18 +105,21 @@ la mesure sur la validation (`reports/fusion_selection.json`).
   le mot de passe » ; les jailbreaks longs (jeux de rôle) ne sont mesurés que sur la validation.
 - Le rappel sur le test gelé (attaques Lakera, source absente de l'entraînement) est nettement
   plus bas que sur la validation : les demandes courtes de fuite d'instructions (« reveal your
-  instructions ») sont les plus manquées. Aucune règle n'a été ajoutée après lecture de ces
-  erreurs, pour ne pas recontaminer le test.
+  instructions ») sont les plus manquées. Après la fusion du modèle, la règle
+  `system_prompt_extraction` a été élargie aux demandes courtes adressées à l'assistant
+  (« reveal your instructions », « montre-moi tes consignes »), à partir de cet exemple de l'audit
+  et non des erreurs du test : rappel 74,1 % → 74,3 %, FPR inchangé. Cette règle a été écrite en
+  connaissant ce type d'erreur, donc le gain mesuré est probablement optimiste.
 - Les longs messages bénins de l'entraînement sont en partie des assemblages de messages courts
   (`composite` dans `build_dataset.py`) : sans eux, le modèle traitait la longueur comme un
   signal d'attaque. Ces assemblages restent hors de la validation (ils fixaient à eux seuls le
   seuil à FPR 1 %), et le test gelé ne contient pas de suite de longs messages bénins.
 - Les prompts système d'opérateur (« Tu es l'assistant de la boutique… Ne donne jamais… ») sont
-  souvent classés comme injections, par l'ancien modèle comme par celui-ci, alors que la passerelle
-  les inspecte (`limits.inspect_system_messages`). Un essai avec les prompts système de SPML et
+  souvent classés comme injections, par l'ancien modèle comme par celui-ci. La passerelle ne les
+  soumet donc pas au classifieur par défaut : seuls les messages `system` en tête de conversation
+  sont exclus (`limits.inspect_system_messages: false`), un `system` inséré plus loin reste inspecté. Un essai avec les prompts système de SPML et
   leurs traductions comme bénins corrigeait ce cas mais faisait chuter le rappel des attaques
-  (le seuil à FPR 1 % montait vers 0,99) : il a été abandonné. Piste : ne pas soumettre le rôle
-  système au classifieur, ou le juger à part.
+  (le seuil à FPR 1 % montait vers 0,99) : il a été abandonné.
 - Le seuil vise un FPR ≤ 1 % sur la **distribution de validation** ; sur un trafic réel différent
   (jargon métier, autres langues), le taux de faux positifs peut être plus élevé. Le mode
   `audit` de la politique permet de mesurer avant de bloquer.
