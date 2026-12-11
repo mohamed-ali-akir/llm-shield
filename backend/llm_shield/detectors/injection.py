@@ -520,10 +520,17 @@ class InjectionDetector:
         """True when the classifier cannot read every token window of ``text``."""
         if self._classifier is None:
             return False
+        # Measured on the text the tokenizer reads: NFKC can expand a character many times
+        # (U+331A gives 5 characters), so the raw length proves nothing.
         bound = _MIN_TRUNCATED_CHARS * self.max_windows // MAX_WINDOWS
-        if len(text) <= bound:
+        # Cheap exit for short NFKC-normal text: the prepared text is then at most the text plus
+        # its decoded base64 payloads (3/4 of their length), so under twice the raw length.
+        if 2 * len(text) <= bound and unicodedata.is_normalized("NFKC", text):
             return False
-        return len(self._classifier.all_windows(prepare_for_model(text))) > self.max_windows
+        prepared = prepare_for_model(text)
+        if len(prepared) <= bound:
+            return False
+        return len(self._classifier.all_windows(prepared)) > self.max_windows
 
     def inspect(self, text: str, policy: InjectionPolicy | None = None) -> InjectionResult:
         """Inspect a prompt and return hybrid score, explanation, and decision."""

@@ -418,10 +418,17 @@ def create_app(
         if not await inspection_gate.acquire():
             metrics.inspection_rejected.labels("busy").inc()
             raise InspectionRejected(503, "Firewall busy. Please retry shortly.", 1)
-        try:
-            result = await asyncio.to_thread(run)
-        finally:
-            inspection_gate.release()
+        loop = asyncio.get_running_loop()
+
+        def job() -> _T:
+            # The slot is freed when the computation ends, not when the request is cancelled
+            # (a cancelled coroutine leaves its thread running).
+            try:
+                return run()
+            finally:
+                loop.call_soon_threadsafe(inspection_gate.release)
+
+        result = await asyncio.to_thread(job)
         chars = chars_of(result)
         metrics.inspected_chars.inc(chars)
         if char_limit > 0 and chars:

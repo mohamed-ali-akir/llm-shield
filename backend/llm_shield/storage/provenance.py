@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("llm_shield.provenance")
 
 _ERROR_LOG_INTERVAL_S = 60.0
+# After a backend failure, fingerprints are neither written nor read for this long.
+_BREAK_S = 30.0
 # Expired rows are deleted at most this often, and the row cap checked every _CAP_EVERY inserts.
 _PURGE_INTERVAL_S = 600.0
 _CAP_EVERY = 500
@@ -46,15 +48,24 @@ class ProvenanceStore(Protocol):
 
 
 class _ErrorLog:
-    """Logs a backend failure at most once a minute (every request fails during an outage)."""
+    """Logs a backend failure at most once a minute (every request fails during an outage).
+
+    Also a circuit breaker: after a failure the backend is left alone for `_BREAK_S` seconds
+    (`open()` is True), so an outage costs one timeout, not one per request.
+    """
 
     def __init__(self, backend: str) -> None:
         self._backend = backend
         self._last = float("-inf")
         self._suppressed = 0
+        self._down_until = float("-inf")
+
+    def open(self) -> bool:
+        return time.monotonic() < self._down_until
 
     def __call__(self, operation: str, exc: BaseException) -> None:
         now = time.monotonic()
+        self._down_until = now + _BREAK_S
         if now - self._last < _ERROR_LOG_INTERVAL_S:
             self._suppressed += 1
             return
@@ -104,6 +115,8 @@ class SQLiteProvenanceStore:
             self._conn.commit()
 
     def add(self, fingerprint: str) -> None:
+        if self._log_error.open():
+            return
         now = float(self._clock())
         try:
             with self._lock:
@@ -122,6 +135,8 @@ class SQLiteProvenanceStore:
             self._log_error("add", exc)
 
     def contains(self, fingerprint: str) -> bool:
+        if self._log_error.open():
+            return False
         cutoff = float(self._clock()) - self._retention_s
         try:
             with self._lock:
@@ -198,12 +213,16 @@ class RedisProvenanceStore:
         return cls(client, retention_s=retention_s)
 
     def add(self, fingerprint: str) -> None:
+        if self._log_error.open():
+            return
         try:
             self._client.set(self._prefix + fingerprint, b"1", ex=self._ttl_s)
         except self._errors as exc:
             self._log_error("add", exc)
 
     def contains(self, fingerprint: str) -> bool:
+        if self._log_error.open():
+            return False
         try:
             return bool(self._client.exists(self._prefix + fingerprint))
         except self._errors as exc:

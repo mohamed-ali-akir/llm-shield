@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -9,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, get_args
 
@@ -479,6 +481,9 @@ class FirewallEngine:
         self._upstream: OrderedDict[str, None] = OrderedDict()
         self._upstream_lock = threading.Lock()
         self.provenance = provenance
+        self._provenance_writer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="llm-shield-provenance"
+        )
 
     # Provenance memory -------------------------------------------------------------------------
 
@@ -495,8 +500,16 @@ class FirewallEngine:
             return
         key = _fingerprint("upstream", text)
         self._remember_local(key)
-        if self.provenance is not None:
-            self.provenance.add(key)
+        if self.provenance is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.provenance.add(key)  # worker thread (non-streamed responses): write now
+        else:
+            # Called on the event loop (end of a stream): a slow database or Redis must not
+            # stall every request of the worker, so the write goes to a background thread.
+            self._provenance_writer.submit(self.provenance.add, key)
 
     def _remember_local(self, key: str) -> None:
         with self._upstream_lock:
