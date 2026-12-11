@@ -136,6 +136,10 @@ class Settings(BaseSettings):
     # Token windows (256 tokens) the classifier reads per text; a longer text is handled by the
     # policy's limits.long_text_action. Cost grows linearly (about 13 ms per window per core).
     max_windows_per_text: int = Field(default=32, ge=4, le=512)
+    # ONNX Runtime threads per worker (intra-op and inter-op). Left unset, the runtime starts one
+    # thread per core of the host, ignoring a container CPU quota (`cpus: 1.0`): the threads
+    # then fight over the quota. 1 matches one core per worker; raise it with the CPU quota.
+    onnx_threads: int = Field(default=1, ge=1, le=64)
     # Memory of the assistant replies released from the upstream, shared by the workers (SQLite
     # table of the audit database, or Redis when redis_url is set): a reply re-sent in the history
     # is not classified again for this long, whichever worker receives the next turn.

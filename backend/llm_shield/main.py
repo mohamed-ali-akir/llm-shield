@@ -185,6 +185,7 @@ def create_app(
             model_path=cfg.model_path,
             meta_path=cfg.model_meta_path,
             verify_sha256=cfg.verify_onnx_sha256,
+            intra_op_threads=cfg.onnx_threads,
             max_windows=cfg.max_windows_per_text,
         )
     else:
