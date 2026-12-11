@@ -259,6 +259,19 @@ class RateLimitPolicy:
         return self.default_per_minute
 
 
+def _too_large(scope: Scope) -> JSONResponse:
+    """413 for a body over the limit: OpenAI error format, Ollama shape on /api/chat."""
+    message = "Payload exceeds maximum allowed size."
+    if scope.get("path") == "/api/chat":
+        return JSONResponse(
+            status_code=413, content={"error": message, "type": "llm_shield_too_large"}
+        )
+    return JSONResponse(
+        status_code=413,
+        content={"error": {"message": message, "type": "llm_shield_too_large"}},
+    )
+
+
 class MaxBodySizeMiddleware:
     """Pure ASGI middleware enforcing max HTTP body size for both Content-Length and chunked."""
 
@@ -277,11 +290,7 @@ class MaxBodySizeMiddleware:
         if raw_cl is not None:
             try:
                 if int(raw_cl.decode("ascii")) > self._max_body_bytes:
-                    resp = JSONResponse(
-                        status_code=413,
-                        content={"error": "Payload exceeds maximum allowed size."},
-                    )
-                    await resp(scope, receive, send)
+                    await _too_large(scope)(scope, receive, send)
                     return
             except ValueError:
                 resp = JSONResponse(
@@ -302,11 +311,7 @@ class MaxBodySizeMiddleware:
             chunk = message.get("body", b"")
             received_bytes += len(chunk)
             if received_bytes > self._max_body_bytes:
-                resp = JSONResponse(
-                    status_code=413,
-                    content={"error": "Payload exceeds maximum allowed size."},
-                )
-                await resp(scope, receive, send)
+                await _too_large(scope)(scope, receive, send)
                 return
             body_chunks.append(chunk)
             more_body = bool(message.get("more_body", False))

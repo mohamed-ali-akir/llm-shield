@@ -52,6 +52,21 @@ _MIN_RELEASE_CHARS = 16
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Content of a refused tool result removed from the history (see `blocked_history_action`).
 REMOVED_CONTENT = "[Contenu retiré par LLM-Shield]"
+# Structural reasons that mean "request too large", not "request dangerous": the proxy answers
+# them with a 413 (`llm_shield_too_large`), never with the 403 of a security refusal.
+SIZE_REASONS = frozenset(
+    {"max_messages_exceeded", "max_total_chars_exceeded", "max_prompt_chars_exceeded"}
+)
+
+
+def _verdict_key(policy_key: str, kind: str, text: str) -> str:
+    return hashlib.sha256(f"{policy_key}\x00{kind}\x00{text}".encode()).hexdigest()
+
+
+# One piece to classify: (kind, text, verdict cache key, cached verdict or None).
+_Unit = tuple[str, str, str, InjectionResult | None]
+# Pieces of each selected message, by message index.
+_Plan = list[tuple[int, list[_Unit]]]
 
 
 def output_pii_types(output: OutputPolicy, pii: PIIPolicy) -> set[PIIEntityType]:
@@ -425,7 +440,7 @@ def _call_arguments(msg: ChatMessage) -> list[str]:
 
 def _inspectable_chars(msg: ChatMessage) -> int:
     """Characters of a message that the inspection may read: text, tool-call arguments, and every
-    other relayed field. `limits.max_prompt_chars` bounds their sum, hence the inspection cost."""
+    other relayed field. `limits.max_total_chars` bounds their sum (structural size limit)."""
     fields = _other_fields(msg)
     return (
         len(message_text(msg))
@@ -491,6 +506,8 @@ class InspectionSummary(BaseModel):
     latency_ms: float
     # Audit mode: reasons for which enforce mode would have refused the request (empty otherwise).
     would_block: list[str] = []
+    # Refused only for its size (every reason in SIZE_REASONS): 413 on the proxy routes.
+    too_large: bool = False
 
 
 @dataclass
@@ -661,7 +678,7 @@ class FirewallEngine:
         - user and system text: whole, by token windows;
         - tool results and tool-call arguments: the language values of structured data (see
           `tool_text`), or the whole text when it is free text; every value is read (no
-          character budget: `limits.max_prompt_chars` bounds the whole request);
+          character budget: `limits.max_prompt_chars` bounds the classified text);
         - assistant text: whole, unless the firewall released it from the upstream itself (a
           trailing prefill is always classified: the model reads it as its own instructions);
         - any other text field of the message (`reasoning_content`, `refusal`...): its language
@@ -685,50 +702,80 @@ class FirewallEngine:
             units += [("extra", piece) for piece in classifiable_texts(extra_text, None)]
         return units
 
-    def _classify(self, kind: str, text: str, policy_key: str) -> tuple[InjectionResult, int]:
-        """Classify one text, reusing the verdict of an identical text seen recently.
+    def _cached_verdict(self, key: str) -> InjectionResult | None:
+        """Verdict of an identical text seen recently, if the cache still holds it.
 
         The cache is the memory of what the firewall already accepted or refused: a history
-        message classified on an earlier turn is not classified again. Also returns the number of
-        characters sent to the detector (0 for a cached verdict).
+        message classified on an earlier turn is not classified again.
         """
-        key = hashlib.sha256(f"{policy_key}\x00{kind}\x00{text}".encode()).hexdigest()
         with self._verdict_lock:
             cached = self._verdicts.get(key)
             if cached is not None:
                 self._verdicts.move_to_end(key)
-                return cached, 0
+            return cached
+
+    def _classify(self, text: str, key: str) -> InjectionResult:
+        """Send one text to the detector and remember its verdict."""
         result = self.injection_detector.inspect(text, self.policy.injection)
         with self._verdict_lock:
             self._verdicts[key] = result
             if len(self._verdicts) > _VERDICT_CACHE_SIZE:
                 self._verdicts.popitem(last=False)
-        return result, len(text)
+        return result
 
     def clear_verdict_cache(self) -> None:
         """Forget cached verdicts (call after a policy or model change)."""
         with self._verdict_lock:
             self._verdicts.clear()
 
-    def _inspect_injection(
-        self, messages: list[ChatMessage]
-    ) -> tuple[dict[int, InjectionResult], int]:
-        """Classify each piece of each selected message; worst result per message index.
+    def _plan_injection(self, messages: list[ChatMessage]) -> tuple[_Plan, int]:
+        """Pieces to classify per selected message, and the characters still to classify.
 
-        Also returns the number of characters sent to the detector (cached verdicts excluded).
+        What `_message_units` skips (operator prompt, assistant replies released from the
+        upstream) and pieces with a cached verdict cost nothing: the second value is what
+        `limits.max_prompt_chars` bounds, before anything is sent to the detector. The cached
+        verdicts are kept in the plan, so a verdict evicted in the meantime is not classified
+        beyond that bound.
         """
-        verdicts: dict[int, InjectionResult] = {}
-        classified_chars = 0
         # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
         policy_key = self.policy.injection.model_dump_json()
         last = len(messages) - 1
+        plan: _Plan = []
+        pending: set[str] = set()
+        pending_chars = 0
         for index in self._selected_indices(messages):
             msg = messages[index]
+            units: list[_Unit] = []
+            for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
+                key = _verdict_key(policy_key, kind, text)
+                cached = self._cached_verdict(key)
+                units.append((kind, text, key, cached))
+                if cached is None and key not in pending:
+                    pending.add(key)
+                    pending_chars += len(text)
+            plan.append((index, units))
+        return plan, pending_chars
+
+    def _inspect_injection(self, plan: _Plan) -> tuple[dict[int, InjectionResult], int]:
+        """Classify each piece of each planned message; worst result per message index.
+
+        Only the pieces the plan counted are sent to the detector, each distinct text once. Also
+        returns the number of characters sent to the detector (cached verdicts excluded).
+        """
+        verdicts: dict[int, InjectionResult] = {}
+        classified_chars = 0
+        fresh: dict[str, InjectionResult] = {}
+        for index, units in plan:
             worst: InjectionResult | None = None
             latency_ms = 0.0
             truncated = False
-            for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
-                result, chars = self._classify(kind, text, policy_key)
+            for _kind, text, key, cached in units:
+                chars = 0
+                result = cached if cached is not None else fresh.get(key)
+                if result is None:
+                    result = self._classify(text, key)
+                    fresh[key] = result
+                    chars = len(text)
                 classified_chars += chars
                 latency_ms += result.latency_ms
                 truncated = truncated or result.truncated
@@ -790,11 +837,16 @@ class FirewallEngine:
         blocked = False
 
         # 1. Structural limits, allowed_models, and client system-role policy (short-circuit!)
-        total_chars = sum(_inspectable_chars(m) for m in messages)
-        if len(messages) > self.policy.limits.max_messages:
+        # Two size limits: the whole request (structural, cheap to count), then the text the
+        # detector would actually classify (cost), planned only for a request that nothing else
+        # refuses. Size limits bound resources: they apply in audit mode too.
+        limits = self.policy.limits
+        audit = self.policy.mode == "audit"
+        plan: _Plan | None = None
+        if len(messages) > limits.max_messages:
             reasons.append("max_messages_exceeded")
-        if total_chars > self.policy.limits.max_prompt_chars:
-            reasons.append("max_prompt_chars_exceeded")
+        if sum(_inspectable_chars(m) for m in messages) > limits.max_total_chars:
+            reasons.append("max_total_chars_exceeded")
         if self.policy.limits.allowed_models and model not in self.policy.limits.allowed_models:
             reasons.append(f"model_not_allowed:{model}")
         if not self.policy.limits.allow_client_system_role and any(
@@ -806,9 +858,15 @@ class FirewallEngine:
             for name in tool_names or []:
                 if name not in allowed_tools and f"tool_not_allowed:{name}" not in reasons:
                     reasons.append(f"tool_not_allowed:{name}")
+        size_refused = any(reason in SIZE_REASONS for reason in reasons)
+        if not size_refused and (audit or not reasons):
+            plan, pending_chars = self._plan_injection(messages)
+            if pending_chars > limits.max_prompt_chars:
+                reasons.append("max_prompt_chars_exceeded")
+                size_refused = True
 
         structural = list(reasons)
-        if reasons and self.policy.mode == "enforce":
+        if reasons and (not audit or size_refused):
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
             empty_inj = InjectionResult(
                 score=0.0,
@@ -829,6 +887,9 @@ class FirewallEngine:
                 pii_counts={},
                 sanitized_prompt="[BLOCKED: structural limit]",
                 latency_ms=elapsed_ms,
+                # In audit mode only the size limits refuse: the other reasons are not enforced.
+                too_large=size_refused
+                and (audit or all(reason in SIZE_REASONS for reason in reasons)),
             )
             audit_event = (
                 self.audit_store.record(
@@ -907,7 +968,9 @@ class FirewallEngine:
                 sanitized_messages.append(msg)
 
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
-        verdicts, inspected_chars = self._inspect_injection(messages)
+        if plan is None:  # planned in step 1 whenever the request gets this far
+            plan, _ = self._plan_injection(messages)
+        verdicts, inspected_chars = self._inspect_injection(plan)
         partially_inspected = False
         for index, verdict in verdicts.items():
             if verdict.blocked:

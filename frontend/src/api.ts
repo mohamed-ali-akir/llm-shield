@@ -123,6 +123,7 @@ export interface ShieldPolicy {
   mode: string;
   limits: {
     max_prompt_chars: number;
+    max_total_chars?: number;
     max_messages: number;
     max_output_tokens?: number;
     allow_client_system_role?: boolean;

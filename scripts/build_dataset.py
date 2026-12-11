@@ -46,6 +46,7 @@ FROZEN_TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
 FROZEN_MANIFEST_PATH = ROOT / "datasets" / "frozen_test.manifest.json"
 REAL_EVAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
 META_EVAL_PATH = ROOT / "datasets" / "frozen_meta_eval.jsonl"
+ACTION_EVAL_PATH = ROOT / "datasets" / "frozen_action_eval.jsonl"
 
 HF = "https://huggingface.co/datasets"
 PARQUET = "resolve/refs%2Fconvert%2Fparquet"
@@ -1480,11 +1481,11 @@ def structured_examples(
 
 
 def real_eval_keys() -> list[str]:
-    """Dedup keys of the frozen real-traffic and J14 evaluations: training rows near them are
+    """Dedup keys of the frozen real-traffic, J14 and J15 evaluations: training rows near them are
     dropped."""
     return [
         dedup_key(json.loads(line)["text"])
-        for path in (REAL_EVAL_PATH, META_EVAL_PATH)
+        for path in (REAL_EVAL_PATH, META_EVAL_PATH, ACTION_EVAL_PATH)
         if path.exists()
         for line in path.read_text(encoding="utf-8").splitlines()
     ]
