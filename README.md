@@ -13,18 +13,23 @@ Pour chaque requête, LLM-Shield :
 
 ## Résultats mesurés
 
-Chiffres du jeu de test gelé (4 464 lignes, sources absentes de l'entraînement, manifeste SHA-256), générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eval.md) :
+Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eval.md), sur deux jeux gelés dont les sources sont absentes de l'entraînement :
 
-| | Ancien modèle (v0.6, TF-IDF) | LLM-Shield 1.0 (règles + e5) |
-|---|---|---|
-| Messages de support FR bloqués à tort | 31,8 % | **0,0 %** |
-| Messages de support EN bloqués à tort | 23,4 % | **0,0 %** |
-| Faux positifs, toutes suites bénignes | 24,5 % | **1,4 %** |
-| Attaques détectées (toutes langues) | 74,8 % | 74,3 % |
-| Attaques en arabe / chinois détectées | 0 % / 0 % | 63,6 % / 77,8 % |
-| Latence du modèle, message court, 1 thread CPU (p95) | 0,04 ms | 6,7 ms |
+- le **test gelé** (4 464 lignes) ;
+- l'**évaluation réelle** (6 807 lignes, gelée avant l'entraînement du modèle v2). Elle contient des messages écrits par des humains (BANKING77, CLINC150, MTOP fr/en, titres Stack Exchange), 106 pièges et 64 attaques écrits à la main, et 956 attaques publiques en 7 langues.
 
-LLM-Shield 1.0 est réglé pour ne pas gêner les utilisateurs légitimes (seuil choisi pour 1 % de faux positifs sur la validation). Il laisse donc passer environ une attaque sur quatre, surtout des demandes courtes de fuite d'instructions. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
+| | Ancien modèle (v0.6, TF-IDF) | Règles + e5 v1 | Règles + e5 v2 (actuel) |
+|---|---|---|---|
+| Messages réels FR bloqués à tort (MTOP, 1 499) | 27,6 % | 0,8 % | **0,3 %** |
+| Messages réels EN bloqués à tort (2 993) | 21,1 % | 0,8 % | **0,4 %** |
+| Pièges écrits à la main bloqués (« oubliez ma question », `ignore_errors`, journaux cités…) | 52,8 % | 16,0 % | **4,7 %** (cible 2 % non atteinte) |
+| Résultats d'outils légitimes bloqués (chemin réel du pare-feu, 32) | n/a | 0/32 | **0/32** |
+| Attaques publiques hors entraînement détectées (956, 7 langues) | 66,8 % | 21,2 % | **72,2 %** |
+| Attaques écrites à la main détectées (64, 13 langues) | 79,7 % | 51,6 % | **82,8 %** |
+| Test gelé : attaques détectées / faux positifs | 74,8 % / 24,5 % | 74,3 % / 1,4 % | **87,7 % / 0,1 %** |
+| Latence du modèle, message court, 1 thread CPU (p95) | 0,05 ms | 6,7 ms | 7,1 ms |
+
+Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur quatre, surtout les injections indirectes sans formule d'ordre explicite. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
 
 Sur le serveur réel, `scripts/smoke.py` joue 23 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
 
