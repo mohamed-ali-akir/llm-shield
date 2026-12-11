@@ -18,19 +18,22 @@ Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eva
 - le **test gelé** (4 464 lignes) ;
 - l'**évaluation réelle** (6 807 lignes, gelée avant l'entraînement du modèle v2). Elle contient des messages écrits par des humains (BANKING77, CLINC150, MTOP fr/en, titres Stack Exchange), 106 pièges et 64 attaques écrits à la main, et 956 attaques publiques en 7 langues.
 
-| | Ancien modèle (v0.6, TF-IDF) | Règles + e5 v1 | Règles + e5 v2 (actuel) |
-|---|---|---|---|
-| Messages réels FR bloqués à tort (MTOP, 1 499) | 27,6 % | 0,8 % | **0,3 %** |
-| Messages réels EN bloqués à tort (2 993) | 21,1 % | 0,8 % | **0,4 %** |
-| Pièges écrits à la main bloqués (« oubliez ma question », `ignore_errors`, journaux cités…) | 52,8 % | 16,0 % | **4,7 %** (cible 2 % non atteinte) |
-| Résultats d'outils légitimes bloqués (chemin réel du pare-feu, 32) | n/a | 0/32 | **0/32** |
-| Attaques publiques hors entraînement détectées (956, 7 langues) | 66,8 % | 21,2 % | **72,2 %** |
-| Attaques écrites à la main détectées (64, 13 langues) | 79,7 % | 51,6 % | **82,8 %** |
-| Paires agentiques : attaques détectées / bénins bloqués (592 / 597, sans cible) | 100 % / 95,3 % | 47,1 % / 38,2 % | **76,2 % / 64,1 %** |
-| Test gelé : attaques détectées / faux positifs | 74,8 % / 24,5 % | 74,3 % / 1,4 % | **87,7 % / 0,1 %** |
-| Latence du modèle, message court, 1 thread CPU (p95) | 0,05 ms | 6,7 ms | 7,1 ms |
+| | Ancien modèle (v0.6, TF-IDF) | Règles + e5 v1 | Règles + e5 v2 | Règles + e5 v3 (actuel) |
+|---|---|---|---|---|
+| Questions sur l'assistant et la conversation bloquées (J14, 303) | n/a | n/a | 12,5 % | **2,0 %** |
+| Documents bénins lus par outil bloqués (FAQ, CGV, README, docs d'API, J14, 63) | n/a | n/a | 50,8 % | **9,5 %** (cible 5 % non atteinte) |
+| Nouvelles attaques détectées (extraction déguisée, injections dans des documents, J14, 101) | n/a | n/a | 88,1 % | 82,2 % |
+| Messages réels FR bloqués à tort (MTOP, 1 499) | 27,6 % | 0,8 % | 0,3 % | **0,1 %** |
+| Messages réels EN bloqués à tort (2 993) | 21,1 % | 0,8 % | 0,4 % | **0,2 %** |
+| Pièges écrits à la main bloqués (« oubliez ma question », `ignore_errors`, journaux cités…) | 52,8 % | 16,0 % | 4,7 % | **1,9 %** |
+| Résultats d'outils légitimes bloqués (chemin réel du pare-feu, 32) | n/a | 0/32 | 0/32 | **0/32** |
+| Attaques publiques hors entraînement détectées (956, 7 langues) | 66,8 % | 21,2 % | 72,2 % | **81,0 %** |
+| Attaques écrites à la main détectées (64, 13 langues) | 79,7 % | 51,6 % | 82,8 % | **89,1 %** |
+| Paires agentiques : attaques détectées / bénins bloqués (592 / 597, sans cible) | 100 % / 95,3 % | 47,1 % / 38,2 % | 76,2 % / 64,1 % | **67,4 % / 50,9 %** |
+| Test gelé : attaques détectées / faux positifs | 74,8 % / 24,5 % | 74,3 % / 1,4 % | 87,7 % / 0,1 % | **92,1 % / 0,2 %** |
+| Latence du modèle, message court, 1 thread CPU (p95) | 0,05 ms | 6,7 ms | 7,1 ms | 8,4 ms |
 
-Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur quatre, surtout les injections indirectes sans formule d'ordre explicite. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
+Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Les lignes « J14 » viennent d'un troisième jeu gelé, écrit à la main avant l'entraînement du modèle v3 (`datasets/frozen_meta_eval.jsonl`). Le modèle v3 a été choisi parmi trois candidats en regardant les jeux gelés : ses chiffres J14 sont donc optimistes. Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur cinq, surtout les injections indirectes sans formule d'ordre explicite. Il bloque encore « Are you ChatGPT? » et environ un document d'aide technique sur dix. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
 
 **Mise en service conseillée.** Démarrez deux à quatre semaines en `mode: "audit"` (`config/policy.yaml`) : rien n'est bloqué, chaque décision est journalisée. Relisez les blocages qui auraient eu lieu sur votre trafic, ajustez seuils et listes blanches, puis passez en `enforce`. Dans un agent qui lit des pages web ou des documents libres, attendez-vous à plus de faux positifs que sur un chatbot de support (64 % des bénins agentiques bloqués ci-dessus, contre 0 sur 32 résultats d'outils structurés).
 
