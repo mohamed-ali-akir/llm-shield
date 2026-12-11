@@ -21,6 +21,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from process_tree import TREE_POPEN_KWARGS, stop_process_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = ROOT / "config" / "policy.yaml"
@@ -80,6 +81,7 @@ def server(tmp_path: Path):  # type: ignore[no-untyped-def]
             env=env,
             stdout=out,
             stderr=subprocess.STDOUT,
+            **TREE_POPEN_KWARGS,
         )
         base = f"http://127.0.0.1:{port}"
         try:
@@ -104,11 +106,7 @@ def server(tmp_path: Path):  # type: ignore[no-untyped-def]
                 time.sleep(0.5)
             yield base, policy, metrics, log
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            stop_process_tree(proc)
 
 
 def _pids(metrics: Path) -> set[str]:

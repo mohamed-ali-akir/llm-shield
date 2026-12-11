@@ -21,6 +21,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from process_tree import TREE_POPEN_KWARGS, stop_process_tree
 from pydantic import SecretStr
 
 from llm_shield import workers
@@ -177,7 +178,7 @@ def test_real_uvicorn_two_workers_without_multiproc_dir_is_partial(tmp_path: Pat
                 sys.executable, "-m", "uvicorn", "--factory", "llm_shield.main:create_app",
                 "--host", "127.0.0.1", "--port", str(port), "--workers", "2",
             ],
-            cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
+            cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, **TREE_POPEN_KWARGS,
         )  # fmt: skip
     try:
         base = f"http://127.0.0.1:{port}"
@@ -199,6 +200,5 @@ def test_real_uvicorn_two_workers_without_multiproc_dir_is_partial(tmp_path: Pat
         metrics = httpx.get(f"{base}/metrics", headers=ADMIN, timeout=5).text
         assert "llm_shield_metrics_partial 1.0" in metrics
     finally:
-        proc.terminate()
-        proc.wait(timeout=30)
+        stop_process_tree(proc)
     assert "metrics_partial_multiworker" in log.read_text(errors="replace")
