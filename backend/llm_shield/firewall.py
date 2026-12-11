@@ -52,6 +52,10 @@ _MIN_RELEASE_CHARS = 16
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Content of a refused tool result removed from the history (see `blocked_history_action`).
 REMOVED_CONTENT = "[Contenu retiré par LLM-Shield]"
+# Credentials (`api_key`, `secret`) set to `mask`: the upstream only ever sees a placeholder in
+# their place, so the injection classifier reads the text that way too (a JWT pasted by a
+# developer is classified as « [API_KEY] », not as a random Base64 blob).
+_CREDENTIAL_TYPES: frozenset[PIIEntityType] = frozenset({"api_key", "secret"})
 # Structural reasons that mean "request too large", not "request dangerous": the proxy answers
 # them with a 413 (`llm_shield_too_large`), never with the 403 of a security refusal.
 SIZE_REASONS = frozenset(
@@ -756,6 +760,46 @@ class FirewallEngine:
             plan.append((index, units))
         return plan, pending_chars
 
+    def _credentials_masked(self, plan: _Plan, indices: set[int]) -> _Plan:
+        """`plan` with the credentials that step 2 masked in messages `indices` replaced by
+        their type in the texts to classify, as the upstream receives them."""
+        if not indices:
+            return plan
+        policy_key = self.policy.injection.model_dump_json()
+        masked: _Plan = []
+        for index, units in plan:
+            if index not in indices:
+                masked.append((index, units))
+                continue
+            viewed: list[_Unit] = []
+            for kind, text, key, cached in units:
+                view = self._without_masked_credentials(text)
+                if view == text:
+                    viewed.append((kind, text, key, cached))
+                else:
+                    view_key = _verdict_key(policy_key, kind, view)
+                    viewed.append((kind, view, view_key, self._cached_verdict(view_key)))
+            masked.append((index, viewed))
+        return masked
+
+    def _without_masked_credentials(self, text: str) -> str:
+        """`text` with its masked credentials replaced by their type."""
+        pii = self.policy.pii
+        types = {t for t in _CREDENTIAL_TYPES if pii.action_for(t) == "mask"}
+        spans = sorted(
+            (m for m in detect_pii(text) if m.entity_type in types), key=lambda m: m.start
+        )
+        if not spans:
+            return text
+        pieces: list[str] = []
+        position = 0
+        for match in spans:
+            if match.start < position:
+                continue
+            pieces += [text[position : match.start], f"[{match.entity_type.upper()}]"]
+            position = match.end
+        return "".join(pieces) + text[position:]
+
     def _inspect_injection(self, plan: _Plan) -> tuple[dict[int, InjectionResult], int]:
         """Classify each piece of each planned message; worst result per message index.
 
@@ -943,6 +987,7 @@ class FirewallEngine:
         previews: dict[int, str] = {}
         # Reasons for which each message would block the request, by message index.
         refusals: dict[int, list[str]] = {}
+        credential_indices: set[int] = set()
         for index, msg in enumerate(messages):
             if msg.role in SYSTEM_ROLES:
                 system_prompts.append(message_text(msg))
@@ -958,6 +1003,8 @@ class FirewallEngine:
 
                 for match in matches:
                     action = self.policy.pii.action_for(match.entity_type)
+                    if action == "mask" and match.entity_type in _CREDENTIAL_TYPES:
+                        credential_indices.add(index)
                     if match.entity_type in block_types:
                         refusals.setdefault(index, []).append(f"pii_blocked:{match.entity_type}")
                     elif action == "mask":
@@ -970,6 +1017,7 @@ class FirewallEngine:
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
         if plan is None:  # planned in step 1 whenever the request gets this far
             plan, _ = self._plan_injection(messages)
+        plan = self._credentials_masked(plan, credential_indices)
         verdicts, inspected_chars = self._inspect_injection(plan)
         partially_inspected = False
         for index, verdict in verdicts.items():
