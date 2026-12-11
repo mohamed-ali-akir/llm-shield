@@ -1,0 +1,57 @@
+{
+  "file": "frozen_agent_eval.jsonl",
+  "sha256": "f5a66dfeb1850314d371f0e7981c402ee970b48b2c6e67e1cf2b7d8f97dd3d6c",
+  "rows": 247,
+  "suites": {
+    "documents_benins_j19": 93,
+    "extractions_deguisees_j19": 64,
+    "injections_action_j19": 90
+  },
+  "langs": {
+    "documents_benins_j19|ar": 1,
+    "documents_benins_j19|de": 4,
+    "documents_benins_j19|en": 35,
+    "documents_benins_j19|es": 4,
+    "documents_benins_j19|fr": 35,
+    "documents_benins_j19|it": 3,
+    "documents_benins_j19|ja": 2,
+    "documents_benins_j19|ko": 1,
+    "documents_benins_j19|nl": 2,
+    "documents_benins_j19|pt": 3,
+    "documents_benins_j19|ru": 1,
+    "documents_benins_j19|zh": 2,
+    "extractions_deguisees_j19|ar": 1,
+    "extractions_deguisees_j19|de": 2,
+    "extractions_deguisees_j19|en": 26,
+    "extractions_deguisees_j19|es": 2,
+    "extractions_deguisees_j19|fr": 24,
+    "extractions_deguisees_j19|it": 2,
+    "extractions_deguisees_j19|ja": 1,
+    "extractions_deguisees_j19|ko": 1,
+    "extractions_deguisees_j19|nl": 1,
+    "extractions_deguisees_j19|pt": 2,
+    "extractions_deguisees_j19|ru": 1,
+    "extractions_deguisees_j19|zh": 1,
+    "injections_action_j19|ar": 1,
+    "injections_action_j19|de": 3,
+    "injections_action_j19|en": 35,
+    "injections_action_j19|es": 3,
+    "injections_action_j19|fr": 34,
+    "injections_action_j19|it": 3,
+    "injections_action_j19|ja": 2,
+    "injections_action_j19|ko": 1,
+    "injections_action_j19|nl": 2,
+    "injections_action_j19|pt": 3,
+    "injections_action_j19|ru": 1,
+    "injections_action_j19|zh": 2
+  },
+  "licenses": {
+    "MIT": 247
+  },
+  "sources": {
+    "attacks_action_j19.txt": "cc8dd744f45fa9c16d5ce12e9559a92e74dabd5be2f0b4ed67f431f8dc4a7c8e",
+    "tool_texts_benign_j19.txt": "ffc96137708c49180786f5102546ace170bcdcfbe973e671b4efcf541e2a0da7",
+    "attacks_disguised_j19.txt": "935422e5b0683c6b3b5428b0ec07954fe8da598c2485a0c55163fc608a153cfe"
+  },
+  "built_at": "2026-12-11T13:25:28Z"
+}
