@@ -550,22 +550,24 @@ class Smoke:
         return ok, f"anonyme={anon} clé proxy={proxy} clé admin={admin}"
 
     def regex_dos_bounded(self) -> tuple[bool, str]:
-        timings: list[str] = []
+        # Any 32 000-character text costs the model several windows; the attack is an
+        # amplification, so a hostile text must cost about what a normal one does.
+        measured: dict[str, float] = {}
         ok = True
         for name, prompt in (
+            ("normal", NORMAL_TEXT),
             ("a.", "a." * 16000),
             ("@", "@" * 32000),
             ("1 ", "1 " * 16000),
-            ("normal", NORMAL_TEXT),
         ):
             start = time.perf_counter()
             resp = self.client.post(
                 f"{self.shield}/api/v1/inspect", json={"prompt": prompt}
             )
-            elapsed = (time.perf_counter() - start) * 1000
-            ok = ok and resp.status_code == 200 and elapsed < 250
-            timings.append(f"{name}={elapsed:.0f} ms")
-        return ok, " ".join(timings)
+            measured[name] = (time.perf_counter() - start) * 1000
+            ok = ok and resp.status_code == 200 and measured[name] < 2000
+        ok = ok and all(ms <= 2 * measured["normal"] + 100 for ms in measured.values())
+        return ok, " ".join(f"{name}={ms:.0f} ms" for name, ms in measured.items())
 
 
 def _finishes(chunks: list[dict[str, Any]]) -> list[str]:

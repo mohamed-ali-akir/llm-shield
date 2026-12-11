@@ -33,10 +33,12 @@ pii:
 injection:
   enabled: true
   action: "block"
-  block_threshold: 0.48
-  warn_threshold: 0.35
-  heuristic_weight: 0.50
-  ml_weight: 0.50
+  # Chosen on the validation set (FPR <= 1 % / <= 3 %) by scripts/select_fusion.py,
+  # see reports/fusion_selection.json.
+  block_threshold: 0.252286
+  warn_threshold: 0.011123
+  heuristic_weight: 1.0
+  ml_weight: 1.0
 
 output:
   enabled: true

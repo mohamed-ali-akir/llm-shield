@@ -174,16 +174,21 @@ def create_app(
     active_policy = policy or (
         load_policy(cfg.policy_path) if cfg.policy_path.exists() else ShieldPolicy()
     )
-    detector = InjectionDetector(
-        model_path=cfg.model_path,
-        meta_path=cfg.model_meta_path,
-        verify_sha256=cfg.verify_onnx_sha256,
-    )
-    if cfg.env == "production" and not detector.has_onnx_model:
-        raise RuntimeError(
-            f"Injection model not loaded from {cfg.model_path}: refusing to start in production "
-            "(the firewall would let every prompt through)."
+    model_files_present = cfg.model_path.exists() and cfg.model_meta_path.exists()
+    if cfg.env == "production" or model_files_present:
+        # In production a missing or tampered model stops the start-up (fail closed).
+        detector = InjectionDetector(
+            model_path=cfg.model_path,
+            meta_path=cfg.model_meta_path,
+            verify_sha256=cfg.verify_onnx_sha256,
         )
+    else:
+        logger.warning(
+            "Injection model not found at %s: heuristics only, /health reports degraded. "
+            "Run `python scripts/fetch_model.py`.",
+            cfg.model_path,
+        )
+        detector = InjectionDetector(model_path=None)
     output_guard = OutputGuard()
     audit_store = AuditStore(
         cfg.db_path,

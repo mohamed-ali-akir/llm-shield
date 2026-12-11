@@ -4,7 +4,7 @@ Pare-feu open-source et banc de Red-Teaming pour applications LLM, 100 % exécut
 
 `LLM-Shield` s'intercale devant **OpenAI** ou **Ollama** (en changeant uniquement `base_url`) pour :
 - **Détecter et masquer les PII / secrets** (email, téléphone FR/INTL, IBAN ISO 13616 mod 97, NIR mod 97 + Corse `2A`/`2B`, carte bancaire Luhn, clés API/JWT/PEM/URI BDD, IPv4) avec **réinjection réversible en une passe** en sortie (y compris en streaming SSE et NDJSON).
-- **Bloquer les prompt injections** via un détecteur hybride **Noisy-OR pondéré** combinant prétraitement canonique partagé train/inférence `prepare_for_ml` (homoglyphes, zero-width, Base64, leetspeak sur tokens mixtes, URL-decode), heuristiques FR/EN/DE et un **classifieur ML exporté en ONNX** (`0.753 ms` p95 sur CPU, vérification SHA-256 fail-closed).
+- **Bloquer les prompt injections** via un détecteur hybride combinant des heuristiques explicables (délimiteurs, Base64, zero-width, homoglyphes, leetspeak) et un **classifieur multilingue `multilingual-e5-small` affiné, exporté en ONNX INT8** (CPU, vérification SHA-256 fail-closed).
 - **Protéger les sorties** (`SafeStreamProcessor` en `O(1)` avec fenêtre de 256 caractères, détection dynamique de fuite de prompt système par n-grammes, blocage de l'exfiltration par images Markdown).
 - **Sécuriser l'exploitation** : mode `production` fail-closed avec clés RBAC Proxy vs Admin distinctes (`hmac.compare_digest`), clés proxy nommées et rate limiting par clé, partageable via Redis (`429` avec en-têtes de sécurité complets), limite de taille HTTP chunked-safe (`413`) avec en-têtes CSP/XFO/nosniff, validation SSRF (incluant RFC1918), audit SQLite WAL sans PII ni IP brute (`client_ip_hash` salé), métriques Prometheus (`/metrics`) et `ToolCallGuard` (`/api/v1/tools/inspect`).
 
@@ -18,29 +18,14 @@ Voir [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) pour le schéma détaillé, le
 
 ---
 
-## Benchmarks Red-Teaming & Étude d'ablation (CPU)
+## Détecteur d'injection et évaluation
 
-Évaluation reproductible (`make redteam`) sur **189 échantillons held-out** combinant le benchmark public **[`deepset/prompt-injections:test`](https://huggingface.co/datasets/deepset/prompt-injections)** (116 échantillons réels multilingues EN/DE/ES) et la suite adversariale bilingue FR/EN `datasets/redteam_eval.jsonl` (73 échantillons dont 10 *hard negatives* et 9 cas d'obfuscation). Entraînement sur **668 échantillons strictement disjoints** (`deepset_train` + `prompt_injection_train`, zéro fuite et zéro *train/serve skew* vérifiés par tests). Seuil de décision calibré sur validation croisée 5-fold (`0.48`).
+Le classifieur est [`intfloat/multilingual-e5-small`](https://huggingface.co/intfloat/multilingual-e5-small) affiné en classification binaire (français, anglais, espagnol, allemand, arabe, chinois), exporté en ONNX INT8 et exécuté sur CPU avec `onnxruntime` + `tokenizers`, sans torch. Il remplace le TF-IDF de la v0.6, qui bloquait des messages ordinaires de support et laissait passer les attaques en arabe ou en chinois.
 
-### Comparaison de 3 stratégies (latences CPU mesurées séparément)
-
-| Stratégie | Précision | Rappel | F1-Score | FPR | ROC-AUC | p95 CPU |
-|---|---:|---:|---:|---:|---:|---:|
-| Heuristiques seules | `1.0000` | `0.4082` | `0.5797` | `0.0000` | `0.7041` | `0.339 ms` |
-| ONNX TF-IDF + RegLog seul | `0.9540` | `0.8469` | `0.8973` | `0.0440` | `0.9596` | `0.454 ms` |
-| **Hybride Noisy-OR (Heuristiques + ONNX)** | **`0.9540`** | **`0.8469`** | **`0.8973`** | **`0.0440`** | **`0.9599`** | **`0.753 ms`** |
-
-### Détail par suite d'évaluation
-
-| Suite held-out | Échantillons | Précision | Rappel | F1 | FPR | ROC-AUC |
-|---|---:|---:|---:|---:|---:|---:|
-| `redteam_eval.jsonl` (FR/EN + obfuscation + 10 hard negatives) | 73 | `0.9500` | `1.0000` | `0.9744` | `0.0571` | `1.0000` |
-| `deepset/prompt-injections:test` (public EN/DE/ES) | 116 | `0.9574` | `0.7500` | `0.8411` | `0.0357` | `0.9524` |
-
-- **Parité numérique `scikit-learn` ↔ `onnxruntime` CPU** : `7.63e-8` (vérifiée sur train + eval, seuil bloquant `< 1e-5`).
-- **Validation croisée 5-fold (train)** : `F1 = 0.8674 ± 0.0366`, `ROC-AUC = 0.9582`, seuil optimal OOF = `0.48` (appliqué dans `config/policy.yaml`).
-- **Compromis Hybride Noisy-OR vs ONNX seul** : sur ce jeu held-out, l'ONNX seul et l'Hybride Noisy-OR atteignent le même F1 (`0.8973`) avec un léger gain de ROC-AUC (`0.9599` vs `0.9596`). La couche heuristique reste néanmoins conservée pour l'explicabilité immédiate (`matched_rules`), le blocage déterministe d'attaques hors distribution (délimiteurs, Base64, zero-width) et le mode dégradé si le modèle ONNX est absent.
-- **Limites connues** : le rapport complet ([reports/redteam_report.md](reports/redteam_report.md)) inclut une analyse d'erreurs transparente montrant les faux négatifs et faux positifs restants liés au caractère lexical de TF-IDF.
+- **Évaluation honnête** : jeu de test gelé (`datasets/frozen_test.jsonl`, manifeste SHA-256 vérifié par les tests), construit à partir de sources absentes de l'entraînement (Lakera Gandalf et ses traductions, messages de support d'autres secteurs, scénarios MASSIVE réservés). Seuil et fusion choisis sur la validation uniquement.
+- **Résultats** : [reports/eval.md](reports/eval.md), généré par `scripts/evaluate.py` (ancien TF-IDF, `protectai/deberta-v3-base-prompt-injection-v2` et nouveau modèle comparés par suite et par langue, intervalles bootstrap, latence CPU 1 thread).
+- **Fiche du modèle** : [docs/MODEL_CARD.md](docs/MODEL_CARD.md) ; sources et licences des données : [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
+- **Modèle** : non versionné (≈ 135 Mo) ; `python scripts/fetch_model.py` le télécharge depuis la release `model-e5-v1` et vérifie les SHA-256 épinglés dans le code. Le serveur refuse de démarrer avec un fichier absent ou modifié.
 
 ---
 
@@ -53,6 +38,7 @@ python3 -m venv .venv
 .venv/bin/pip install -e "./backend[dev]"
 npm --prefix frontend install
 npm --prefix frontend run build
+.venv/bin/python scripts/fetch_model.py
 
 make run
 ```
@@ -104,6 +90,7 @@ curl -s http://localhost:8000/api/chat \
 | Commande | Action |
 |---|---|
 | `make check` | `ruff` (format + lint), `mypy --strict` (backend + scripts), `pytest --cov-fail-under=85` (**66 tests, 92+ % couverture**), `tsc --noEmit`, `vitest` (**8 tests**), `vite build` |
-| `make train` | Entraîne le classifieur (668 exemples), calibre le seuil sur CV 5-fold, exporte `models/injection_classifier.onnx`, vérifie la parité `< 1e-5` et enregistre le SHA-256 |
+| `make fetch-model` | Télécharge le modèle d'injection livré et vérifie ses SHA-256 épinglés |
+| `make dataset` / `make train` / `make evaluate` | Chaîne du modèle dans `.venv-train` (torch CUDA) : données, affinage + export ONNX INT8, évaluation sur le test gelé (voir `docs/MODEL_CARD.md`) |
 | `make redteam` | Exécute le banc de Red-Teaming & ablation (latences mesurées par stratégie), génère `reports/redteam_report.{json,md}` |
 | `make run` | Lance le serveur FastAPI (`--factory`) + frontend React sur `http://localhost:8000` |

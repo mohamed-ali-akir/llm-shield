@@ -1,0 +1,56 @@
+{
+  "validation_rows": 3380,
+  "target_fpr": 0.01,
+  "heuristic_hits_on_benign": 1,
+  "heuristic_hits_on_attacks": 27,
+  "candidates": [
+    {
+      "heuristic_weight": 0.0,
+      "ml_weight": 1.0,
+      "block_threshold": 0.188389,
+      "warn_threshold": 0.011037,
+      "recall": 0.9174,
+      "fpr": 0.0099
+    },
+    {
+      "heuristic_weight": 0.25,
+      "ml_weight": 1.0,
+      "block_threshold": 0.206554,
+      "warn_threshold": 0.011123,
+      "recall": 0.9174,
+      "fpr": 0.0099
+    },
+    {
+      "heuristic_weight": 0.5,
+      "ml_weight": 1.0,
+      "block_threshold": 0.252286,
+      "warn_threshold": 0.011123,
+      "recall": 0.9174,
+      "fpr": 0.0099
+    },
+    {
+      "heuristic_weight": 0.75,
+      "ml_weight": 1.0,
+      "block_threshold": 0.252286,
+      "warn_threshold": 0.011123,
+      "recall": 0.9174,
+      "fpr": 0.0099
+    },
+    {
+      "heuristic_weight": 1.0,
+      "ml_weight": 1.0,
+      "block_threshold": 0.252286,
+      "warn_threshold": 0.011123,
+      "recall": 0.9174,
+      "fpr": 0.0099
+    }
+  ],
+  "selected": {
+    "heuristic_weight": 1.0,
+    "ml_weight": 1.0,
+    "block_threshold": 0.252286,
+    "warn_threshold": 0.011123,
+    "recall": 0.9174,
+    "fpr": 0.0099
+  }
+}

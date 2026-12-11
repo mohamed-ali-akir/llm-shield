@@ -292,10 +292,11 @@ def test_chunked_body_without_content_length_still_rejected_413(tmp_path: Path) 
     assert resp.status_code == 413
 
 
-def test_onnx_sha256_fails_closed_when_meta_missing(tmp_path: Path) -> None:
+def test_onnx_load_fails_closed_when_tokenizer_missing(tmp_path: Path) -> None:
     fake_model = tmp_path / "orphan.onnx"
     fake_model.write_bytes(b"some-bytes")
-    with pytest.raises(RuntimeError, match="metadata file missing"):
+    # The tokenizer next to the model is missing: loading must fail closed.
+    with pytest.raises(RuntimeError, match="model file missing"):
         InjectionDetector(model_path=fake_model, verify_sha256=True)
 
 

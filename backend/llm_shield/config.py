@@ -91,8 +91,10 @@ class Settings(BaseSettings):
     verify_onnx_sha256: bool = True
 
     policy_path: Path = ROOT_DIR / "config" / "policy.yaml"
-    model_path: Path = ROOT_DIR / "models" / "injection_classifier.onnx"
-    model_meta_path: Path = ROOT_DIR / "models" / "injection_classifier.meta.json"
+    # Injection classifier (ONNX INT8) and its tokenizer, fetched by scripts/fetch_model.py.
+    # model_meta_path is the tokenizer file; the field keeps its historical name.
+    model_path: Path = ROOT_DIR / "models" / "injection_e5.onnx"
+    model_meta_path: Path = ROOT_DIR / "models" / "injection_e5.tokenizer.json"
     db_path: Path = ROOT_DIR / "data" / "audit.db"
     redteam_report_path: Path = ROOT_DIR / "reports" / "redteam_report.json"
     frontend_dist_dir: Path = ROOT_DIR / "frontend" / "dist"
