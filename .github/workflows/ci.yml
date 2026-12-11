@@ -42,6 +42,12 @@ jobs:
       - name: Fetch the shipped injection model (pinned SHA-256)
         run: .venv/bin/python scripts/fetch_model.py
 
+      - name: Evaluate the shipped model on the frozen sets
+        env:
+          LLM_SHIELD_GRILLE_NONCE: ci-${{ github.run_id }}-${{ github.run_attempt }}
+          PYTHONPATH: backend
+        run: .venv/bin/python -P scripts/evaluer.py
+
       - name: Run full verification (lint, typecheck, tests, build)
         run: .venv/bin/python scripts/check.py
 
