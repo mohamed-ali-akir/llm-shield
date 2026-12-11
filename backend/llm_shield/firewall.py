@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -33,12 +35,17 @@ from llm_shield.detectors.pii import (
     masked_preview,
     pending_pii_start,
 )
+from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
 
 _VERDICT_CACHE_SIZE = 20_000
+_UPSTREAM_MEMORY_SIZE = 50_000
 _MIN_RELEASE_CHARS = 16
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Content of a refused tool result removed from the history (see `blocked_history_action`).
+REMOVED_CONTENT = "[Contenu retiré par LLM-Shield]"
 
 
 def output_pii_types(output: OutputPolicy, pii: PIIPolicy) -> set[PIIEntityType]:
@@ -88,8 +95,12 @@ class SafeStreamProcessor:
         system_prompts: list[str] | None = None,
         pii_policy: PIIPolicy | None = None,
         tracker: LeakTracker | None = None,
+        recorder: Callable[[str], None] | None = None,
     ) -> None:
         self._guard = output_guard
+        # Called with the whole released text once the stream ends unblocked (provenance memory).
+        self._recorder = recorder
+        self._released: list[str] = []
         self._policy = output_policy
         self._pii_policy = pii_policy or PIIPolicy()
         self._masker = masker
@@ -187,7 +198,10 @@ class SafeStreamProcessor:
             for reason in res.reasons + reasons:
                 if reason not in self.notes:
                     self.notes.append(reason)
-        return self._masker.unmask(segment) if self._unmask_enabled else segment
+        segment = self._masker.unmask(segment) if self._unmask_enabled else segment
+        if self._recorder is not None:
+            self._released.append(segment)
+        return segment
 
     def feed(self, delta: str) -> str:
         """Process one upstream text delta; returns safe unmasked text ready to emit."""
@@ -212,7 +226,10 @@ class SafeStreamProcessor:
             self._tracker.finish()
             if self._tracker.leaked():
                 return self._block(["system_prompt_leak_detected"])
-        return self._release(len(self._pending))
+        tail = self._release(len(self._pending))
+        if self._recorder is not None and not self.blocked:
+            self._recorder("".join(self._released))
+        return tail
 
 
 def _mask_message(
@@ -269,6 +286,125 @@ def _mask_call(call: Any, mask: Callable[[str], str]) -> Any:
     return call
 
 
+def _fingerprint(kind: str, text: str) -> str:
+    """Fingerprint of a text, whitespace collapsed (applications often strip or reflow it).
+
+    Nothing else is normalized: re-serializing JSON would let a forged text with a duplicate key
+    match a released one.
+    """
+    return hashlib.sha256(f"{kind}\x00{' '.join(text.split())}".encode()).hexdigest()
+
+
+def _without_arguments(function: Any) -> Any:
+    if isinstance(function, dict) and "arguments" in function:
+        return {key: value for key, value in function.items() if key != "arguments"}
+    return function
+
+
+def _other_fields(msg: ChatMessage) -> dict[str, Any]:
+    """Every field of a message except `role`, the text parts and the tool-call arguments.
+
+    Tool calls keep their other fields (`function.name`, unknown keys, non-object entries), and
+    content parts that are not `text` parts keep their `text` values: all of it is relayed to the
+    upstream, so all of it is read as data.
+    """
+    fields: dict[str, Any] = dict(msg.model_extra or {})
+    if "tool_calls" in fields:
+        fields["tool_calls"] = [
+            {**call, "function": _without_arguments(call.get("function"))}
+            if isinstance(call, dict)
+            else call
+            for call in msg.tool_calls
+        ] or fields["tool_calls"]
+    if "function_call" in fields:
+        fields["function_call"] = _without_arguments(fields["function_call"])
+    if isinstance(msg.content, list):
+        parts = [
+            part
+            for part in msg.content
+            if not (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            )
+        ]
+        texts = [_part_texts(part) for part in parts]
+        if any(texts):
+            fields["content_parts"] = texts
+    return fields
+
+
+def _part_texts(value: Any) -> list[str]:
+    """Strings held under a `text` key anywhere in a content part."""
+    if isinstance(value, dict):
+        found = [value["text"]] if isinstance(value.get("text"), str) else []
+        return found + [
+            t for key, item in value.items() if key != "text" for t in _part_texts(item)
+        ]
+    if isinstance(value, list):
+        return [t for item in value for t in _part_texts(item)]
+    return []
+
+
+def _call_arguments(msg: ChatMessage) -> list[str]:
+    """Arguments of the tool calls (and legacy `function_call`) of a message, as text."""
+    functions = [call.get("function") for call in msg.tool_calls if isinstance(call, dict)]
+    functions.append((msg.model_extra or {}).get("function_call"))
+    texts: list[str] = []
+    for function in functions:
+        if not isinstance(function, dict) or function.get("arguments") is None:
+            continue
+        arguments = function["arguments"]
+        texts.append(
+            arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+        )
+    return texts
+
+
+def _without_refused(messages: list[ChatMessage], dropped: set[int]) -> list[ChatMessage]:
+    """Remove the dropped user messages; empty the dropped tool results.
+
+    A tool result keeps its place and `tool_call_id`, otherwise the upstream would reject the
+    assistant tool call left without an answer.
+    """
+    kept: list[ChatMessage] = []
+    for index, msg in enumerate(messages):
+        if index not in dropped:
+            kept.append(msg)
+        elif msg.role in ("tool", "function"):
+            # Only what the upstream needs to pair the result: no other field of the refused
+            # message is relayed.
+            data: dict[str, Any] = {"role": msg.role, "content": REMOVED_CONTENT}
+            extra = msg.model_extra or {}
+            if isinstance(extra.get("tool_call_id"), str):
+                data["tool_call_id"] = extra["tool_call_id"]
+            if isinstance(extra.get("name"), str) and _IDENTIFIER_RE.match(extra["name"]):
+                data["name"] = extra["name"]
+            kept.append(ChatMessage.model_validate(data))
+    return kept
+
+
+def _worst(results: list[InjectionResult]) -> InjectionResult:
+    """Most suspicious result, carrying the classification time of all of them."""
+    worst: InjectionResult | None = None
+    for result in results:
+        if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
+            worst = result
+    if worst is None:
+        return InjectionResult(
+            score=0.0,
+            heuristic_score=0.0,
+            ml_score=0.0,
+            flagged=False,
+            blocked=False,
+            matched_rules=[],
+            categories=[],
+            latency_ms=0.0,
+        )
+    latency_ms = round(sum(result.latency_ms for result in results), 3)
+    return worst.model_copy(update={"latency_ms": latency_ms})
+
+
 class InspectionSummary(BaseModel):
     """Public inspection result returned by /api/v1/inspect and proxy error payloads."""
 
@@ -311,19 +447,63 @@ class FirewallEngine:
         self.store_audit_preview = store_audit_preview
         self._verdicts: OrderedDict[str, InjectionResult] = OrderedDict()
         self._verdict_lock = threading.Lock()
+        # Provenance memory: fingerprints of the texts this process released from the upstream.
+        self._upstream: OrderedDict[str, None] = OrderedDict()
+        self._upstream_lock = threading.Lock()
 
-    def _messages_to_classify(self, messages: list[ChatMessage]) -> list[ChatMessage]:
-        """Pick the messages whose text must go through the injection detector.
+    # Provenance memory -------------------------------------------------------------------------
+
+    def remember_upstream(self, text: str) -> None:
+        """Record a text released to the client from the upstream (assistant reply, arguments).
+
+        When the application sends it back in the history, it is not classified again. The memory
+        is local and bounded: a text it no longer holds (other worker, restart, eviction) is
+        classified like any other assistant turn, never accepted without inspection.
+        """
+        if not text.strip():
+            return
+        key = _fingerprint("upstream", text)
+        with self._upstream_lock:
+            self._upstream[key] = None
+            self._upstream.move_to_end(key)
+            if len(self._upstream) > _UPSTREAM_MEMORY_SIZE:
+                self._upstream.popitem(last=False)
+
+    def _from_upstream(self, text: str) -> bool:
+        key = _fingerprint("upstream", text)
+        with self._upstream_lock:
+            return key in self._upstream
+
+    def stream_processor(
+        self, ctx: FirewallContext, tracker: LeakTracker | None = None
+    ) -> SafeStreamProcessor:
+        """Streaming guard of one choice field, recording the released text when it ends."""
+        return SafeStreamProcessor(
+            output_guard=self.output_guard,
+            output_policy=self.policy.output,
+            masker=ctx.masker,
+            unmask_enabled=self.policy.pii.unmask_response,
+            system_prompts=ctx.system_prompts,
+            pii_policy=self.policy.pii,
+            tracker=tracker,
+            recorder=self.remember_upstream,
+        )
+
+    # Injection ---------------------------------------------------------------------------------
+
+    def _selected_indices(self, messages: list[ChatMessage]) -> list[int]:
+        """Indices of the messages whose text must go through the injection detector.
 
         The proxy is stateless and many chat front-ends send the whole history from the browser,
-        so the client can forge earlier turns: by default every user and tool message is
-        classified ("conversation" scope; the verdict cache keeps the cost of history low).
-        "turn" scope trusts the history and only classifies what follows the last assistant reply,
-        for deployments whose backend owns the conversation.
+        so the client can forge earlier turns: by default ("conversation" scope) every user, tool
+        and assistant message is selected. `_message_units` then skips what the firewall already
+        vouches for (verdict cache, assistant replies released from the upstream). "turn" scope
+        trusts the history and only selects what follows the last assistant reply, for
+        deployments whose backend owns the conversation.
 
         The leading system messages are the operator's prompt and are skipped unless
-        `inspect_system_messages` is set; a system message anywhere else is classified. A trailing
-        assistant message (prefill) is sent to the model as instructions and is classified too.
+        `inspect_system_messages` is set; a system message anywhere else is selected. A trailing
+        assistant message (prefill) is sent to the model as instructions and is always selected.
         """
         limits = self.policy.limits
         leading_system = 0
@@ -335,21 +515,53 @@ class FirewallEngine:
                 if messages[index].role == "assistant":
                     start = index + 1
                     break
-        selected: list[ChatMessage] = []
+        selected: list[int] = []
         for index, msg in enumerate(messages):
             if msg.role in SYSTEM_ROLES:
                 if index >= leading_system or limits.inspect_system_messages:
-                    selected.append(msg)
-            elif index >= start and msg.role in ("user", "tool", "function"):
-                selected.append(msg)
-        if messages and messages[-1].role == "assistant":
-            selected.append(messages[-1])
+                    selected.append(index)
+            elif index >= start:
+                selected.append(index)
+        if messages and messages[-1].role == "assistant" and selected[-1:] != [len(messages) - 1]:
+            selected.append(len(messages) - 1)
         return selected
 
-    def _classify(self, msg: ChatMessage, policy_key: str) -> InjectionResult:
-        """Classify one message, reusing the verdict of an identical message seen recently."""
+    def _message_units(self, msg: ChatMessage, trailing: bool) -> list[tuple[str, str]]:
+        """(kind, text) pieces of one message to classify separately.
+
+        - user and system text: whole, by token windows;
+        - tool results and tool-call arguments: the language values of structured data (see
+          `tool_text`), or the whole text when it is free text;
+        - assistant text: whole, unless the firewall released it from the upstream itself (a
+          trailing prefill is always classified: the model reads it as its own instructions);
+        - any other text field of the message (`reasoning_content`, `refusal`...): its language
+          values.
+        """
         text = message_text(msg)
-        key = hashlib.sha256(f"{policy_key}\x00{msg.role}\x00{text}".encode()).hexdigest()
+        units: list[tuple[str, str]] = []
+        if msg.role in ("tool", "function"):
+            units += [(msg.role, piece) for piece in classifiable_texts(text)]
+        elif msg.role == "assistant":
+            if text.strip() and (trailing or not self._from_upstream(text)):
+                units.append(("assistant", text))
+        elif text.strip():
+            units.append((msg.role, text))
+        for arguments in _call_arguments(msg):
+            if trailing or not self._from_upstream(arguments):
+                units += [("arguments", piece) for piece in classifiable_texts(arguments)]
+        fields = _other_fields(msg)
+        if fields:
+            extra_text = json.dumps(fields, ensure_ascii=False)
+            units += [("extra", piece) for piece in classifiable_texts(extra_text)]
+        return units
+
+    def _classify(self, kind: str, text: str, policy_key: str) -> InjectionResult:
+        """Classify one text, reusing the verdict of an identical text seen recently.
+
+        The cache is the memory of what the firewall already accepted or refused: a history
+        message classified on an earlier turn is not classified again.
+        """
+        key = hashlib.sha256(f"{policy_key}\x00{kind}\x00{text}".encode()).hexdigest()
         with self._verdict_lock:
             cached = self._verdicts.get(key)
             if cached is not None:
@@ -367,29 +579,40 @@ class FirewallEngine:
         with self._verdict_lock:
             self._verdicts.clear()
 
-    def _inspect_injection(self, messages: list[ChatMessage]) -> InjectionResult:
-        """Classify each selected message on its own and keep the most suspicious result."""
-        worst: InjectionResult | None = None
-        latency_ms = 0.0
+    def _inspect_injection(self, messages: list[ChatMessage]) -> dict[int, InjectionResult]:
+        """Classify each piece of each selected message; worst result per message index."""
+        verdicts: dict[int, InjectionResult] = {}
         # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
         policy_key = self.policy.injection.model_dump_json()
-        for msg in self._messages_to_classify(messages):
-            result = self._classify(msg, policy_key)
-            latency_ms += result.latency_ms
-            if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
-                worst = result
-        if worst is None:
-            return InjectionResult(
-                score=0.0,
-                heuristic_score=0.0,
-                ml_score=0.0,
-                flagged=False,
-                blocked=False,
-                matched_rules=[],
-                categories=[],
-                latency_ms=0.0,
-            )
-        return worst.model_copy(update={"latency_ms": round(latency_ms, 3)})
+        last = len(messages) - 1
+        for index in self._selected_indices(messages):
+            msg = messages[index]
+            worst: InjectionResult | None = None
+            latency_ms = 0.0
+            for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
+                result = self._classify(kind, text, policy_key)
+                latency_ms += result.latency_ms
+                if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
+                    worst = result
+            if worst is not None:
+                verdicts[index] = worst.model_copy(update={"latency_ms": latency_ms})
+        return verdicts
+
+    def _droppable(self, messages: list[ChatMessage], index: int) -> bool:
+        """True for a refused history message that may be removed instead of blocking.
+
+        Only a user or tool message qualifies, and only when it is not the last message and the
+        message right after it is not an assistant reply: the application is re-sending a turn the
+        firewall refused, followed by a new one. A refused message that the history shows as
+        answered is forged history (or predates a policy change) and keeps blocking, as does any
+        assistant turn.
+        """
+        return (
+            self.policy.limits.blocked_history_action == "drop"
+            and messages[index].role in ("user", "tool", "function")
+            and index + 1 < len(messages)
+            and messages[index + 1].role != "assistant"
+        )
 
     def _audit_preview(self, messages: list[ChatMessage], previews: dict[int, str]) -> str:
         """Return the masked last user message when previews are enabled, else nothing.
@@ -514,6 +737,8 @@ class FirewallEngine:
         any_logged = False
 
         previews: dict[int, str] = {}
+        # Reasons for which each message would block the request, by message index.
+        refusals: dict[int, list[str]] = {}
         for index, msg in enumerate(messages):
             if msg.role in SYSTEM_ROLES:
                 system_prompts.append(message_text(msg))
@@ -530,11 +755,7 @@ class FirewallEngine:
                 for match in matches:
                     action = self.policy.pii.action_for(match.entity_type)
                     if match.entity_type in block_types:
-                        reason = f"pii_blocked:{match.entity_type}"
-                        if reason not in reasons:
-                            reasons.append(reason)
-                        if self.policy.mode == "enforce":
-                            blocked = True
+                        refusals.setdefault(index, []).append(f"pii_blocked:{match.entity_type}")
                     elif action == "mask":
                         any_masked = True
                     elif action == "log":
@@ -542,17 +763,36 @@ class FirewallEngine:
             else:
                 sanitized_messages.append(msg)
 
-        # 3. Prompt injection detection, one message at a time, on the messages of this turn
-        injection_res = self._inspect_injection(messages)
-        if injection_res.blocked:
-            reasons.append("prompt_injection_detected")
+        # 3. Prompt injection detection, one message (and one piece of tool data) at a time
+        verdicts = self._inspect_injection(messages)
+        for index, verdict in verdicts.items():
+            if verdict.blocked:
+                refusals.setdefault(index, []).append("prompt_injection_detected")
+
+        # 4. A refused message the application re-sends in front of a new turn is removed from the
+        # upstream request instead of blocking the conversation for good.
+        dropped: set[int] = set()
+        if self.policy.mode == "enforce":
+            dropped = {index for index in refusals if self._droppable(messages, index)}
+        for index in sorted(refusals):
+            if index in dropped:
+                continue
+            for reason in refusals[index]:
+                if reason not in reasons:
+                    reasons.append(reason)
             if self.policy.mode == "enforce":
                 blocked = True
-        elif injection_res.flagged:
+        if dropped:
+            reasons.append("blocked_history_dropped")
+            any_logged = True
+            sanitized_messages = _without_refused(sanitized_messages, dropped)
+        kept = [v for index, v in verdicts.items() if index not in dropped]
+        injection_res = _worst(kept)
+        if injection_res.flagged and not injection_res.blocked:
             reasons.append("prompt_injection_flagged")
             any_logged = True
 
-        # 4. Final decision
+        # 5. Final decision
         decision: Decision
         if blocked:
             decision = "block"
@@ -654,4 +894,5 @@ class FirewallEngine:
             reasons += pii_reasons
         if self.policy.pii.unmask_response:
             safe_text = masker.unmask(safe_text)
+        self.remember_upstream(safe_text)
         return OutputInspectionResult(blocked=False, reasons=reasons, safe_text=safe_text)

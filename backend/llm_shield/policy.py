@@ -10,6 +10,7 @@ Action = Literal["block", "mask", "log", "allow"]
 ExfiltrationAction = Literal["sanitize", "block", "log"]
 Mode = Literal["enforce", "audit"]
 InspectionScope = Literal["turn", "conversation"]
+BlockedHistoryAction = Literal["drop", "block"]
 PIIEntityType = Literal[
     "api_key",
     "credit_card",
@@ -39,6 +40,10 @@ class LimitsPolicy(BaseModel):
     # "conversation": classify every user and tool message (the client may forge history).
     # "turn": trust the history and classify only what follows the last assistant reply.
     inspection_scope: InspectionScope = "conversation"
+    # A refused user or tool message that the application re-sends in front of a new turn (no
+    # assistant reply right after it): "drop" removes it from the upstream request (a tool result
+    # keeps its place with an emptied content), "block" refuses the request again.
+    blocked_history_action: BlockedHistoryAction = "drop"
     allowed_models: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
 
