@@ -37,7 +37,7 @@ Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](repor
 
 **Mise en service conseillée.** Démarrez deux à quatre semaines en `mode: "audit"` (`config/policy.yaml`) : requêtes et réponses passent, et tout ce qui aurait été bloqué est marqué `would_block` dans le journal d'audit (filtre `/api/v1/logs?would_block=true`, bouton « Audit : aurait bloqué » du tableau de bord, métrique `llm_shield_would_block_total`). Seule exception : une clé d'API ou un secret dans une réponse reste bloqué, car il ne se reprend pas une fois envoyé. Les PII restent masquées comme en `enforce`. Relisez les blocages qui auraient eu lieu en suivant la procédure de [docs/EXPLOITATION.md](docs/EXPLOITATION.md#mode-audit--procédure-de-relecture), ajustez seuils et listes blanches, puis passez en `enforce`. Dans un agent qui lit des pages web ou des documents libres, attendez-vous à plus de faux positifs que sur un chatbot de support (50,9 % des bénins agentiques bloqués ci-dessus, contre 0 sur 32 résultats d'outils structurés).
 
-Sur le serveur réel, `scripts/smoke.py` joue 34 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
+Sur le serveur réel, `scripts/smoke.py` joue 41 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
 
 ## Démarrage rapide
 
@@ -46,7 +46,7 @@ Sur le serveur réel, `scripts/smoke.py` joue 34 scénarios (OpenAI, Azure, Olla
 ```bash
 cp .env.example .env    # renseigner LLM_SHIELD_API_KEY, LLM_SHIELD_ADMIN_API_KEY, LLM_SHIELD_IP_HASH_SALT, le fournisseur
 docker compose up --build -d
-curl -s http://localhost:8000/health   # {"status": "ok", "onnx_loaded": true, ...}
+curl -s http://localhost:8000/health   # {"status": "ok"} ; détails (version, politique, modèle) : GET /api/v1/health/details avec la clé admin
 ```
 
 L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel ou sans modèle valide. Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
@@ -71,7 +71,7 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "
 ```
 
 - Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON).
-- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une requête trop grande pour être inspectée, un `413` (`type: llm_shield_too_large`) ; une erreur du fournisseur garde son statut (4xx relayé, 502, 504).
+- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une requête trop grande pour être inspectée, un `413` (`type: llm_shield_too_large`) ; une erreur du fournisseur garde son statut (4xx et 5xx relayés tels quels, sans le corps d'un 5xx) ; amont injoignable ou réponse hors format : `502` ; délai dépassé : `504` ; coupure en cours de flux : un chunk d'erreur `upstream_stream_error` avant `[DONE]`.
 - Politique (seuils, actions par type de PII, domaines autorisés, outils autorisés) : [config/policy.yaml](config/policy.yaml), rechargée à chaud sur tous les workers.
 
 ## Données personnelles
@@ -91,7 +91,7 @@ Ce que LLM-Shield transmet, conserve et pendant combien de temps, et ce que l'en
 | Commande | Action |
 |---|---|
 | `make check` (Windows : `python scripts/check.py`) | `ruff`, `mypy --strict`, `pytest` (couverture ≥ 85 %), typecheck, tests et build du front |
-| `make smoke` (Windows : `python scripts/smoke.py`) | Lance le vrai serveur en production devant un faux fournisseur et joue les 34 scénarios |
+| `make smoke` (Windows : `python scripts/smoke.py`) | Lance le vrai serveur en production devant un faux fournisseur et joue les 41 scénarios |
 | `make fetch-model` | Télécharge le modèle livré et vérifie ses SHA-256 |
 | `make dataset` / `make train` / `make evaluate` | Reconstruit les données, réentraîne et réévalue le modèle (`.venv-train`, torch CUDA) |
 | `make redteam` | Banc red-team et étude d'ablation, rapport dans `reports/` |

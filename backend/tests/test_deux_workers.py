@@ -37,7 +37,7 @@ def _versions(base: str, count: int) -> list[str]:
     for _ in range(count):
         # Nouvelle connexion à chaque fois : le noyau répartit entre les workers.
         with httpx.Client(timeout=10.0) as client:
-            seen.append(str(client.get(f"{base}/health").json()["policy_version"]))
+            seen.append(str(client.get(f"{base}/api/v1/health/details").json()["policy_version"]))
     return seen
 
 

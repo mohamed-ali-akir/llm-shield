@@ -80,10 +80,12 @@ class UpstreamError(Exception):
 class UpstreamStatusError(UpstreamError):
     """The upstream answered with a non-2xx status."""
 
-    def __init__(self, status_code: int, body: Any) -> None:
+    def __init__(self, status_code: int, body: Any, retry_after: str | None = None) -> None:
         super().__init__(f"upstream returned HTTP {status_code}")
         self.status_code = status_code
         self.body = body
+        # Raw `Retry-After` header of the upstream answer, if any.
+        self.retry_after = retry_after
 
 
 class UpstreamProtocolError(UpstreamError):
@@ -177,7 +179,9 @@ class OpenAICompatibleUpstream:
     async def _json_object(response: httpx.Response) -> JSON:
         body = _decode_body(await response.aread())
         if response.status_code >= 400:
-            raise UpstreamStatusError(response.status_code, body)
+            raise UpstreamStatusError(
+                response.status_code, body, response.headers.get("retry-after")
+            )
         if not isinstance(body, dict):
             raise UpstreamProtocolError("upstream response is not a JSON object")
         return body
@@ -206,7 +210,9 @@ class OpenAICompatibleUpstream:
                 body = _decode_body(await response.aread())
             finally:
                 await response.aclose()
-            raise UpstreamStatusError(response.status_code, body)
+            raise UpstreamStatusError(
+                response.status_code, body, response.headers.get("retry-after")
+            )
         return UpstreamStream(response)
 
     async def list_models(self) -> JSON:

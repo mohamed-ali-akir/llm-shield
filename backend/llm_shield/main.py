@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, TypeVar
 
 import httpx
@@ -144,9 +145,17 @@ def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) ->
 def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     """Map an upstream failure to the status and OpenAI error object returned to the client.
 
-    A 4xx from the upstream is the client's fault and is relayed with its status; a 5xx, a broken
-    connection or an unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
+    An error status from the upstream is relayed as is: a 4xx with the upstream's OpenAI error
+    fields, a 5xx with a generic message (its body may be an HTML page). A broken connection or an
+    unexpected body is a bad gateway (502); a timeout is a gateway timeout (504).
     """
+    if isinstance(exc, UpstreamStatusError) and 500 <= exc.status_code < 600:
+        return exc.status_code, {
+            "error": {
+                "message": f"Upstream LLM error (HTTP {exc.status_code}).",
+                "type": "upstream_error",
+            }
+        }
     if isinstance(exc, UpstreamStatusError) and 400 <= exc.status_code < 500:
         error: JSON = {
             "message": f"Upstream LLM rejected the request (HTTP {exc.status_code}).",
@@ -166,6 +175,44 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
             "error": {"message": "Upstream LLM request timed out", "type": "upstream_timeout"}
         }
     return 502, {"error": {"message": "Upstream LLM error", "type": "bad_gateway"}}
+
+
+UPSTREAM_STATUS_HEADER = "X-LLM-Shield-Upstream-Status"
+_RETRY_AFTER_STATUSES = frozenset({429, 503})
+
+
+def _valid_retry_after(value: str | None) -> str | None:
+    """The upstream `Retry-After` value if it is a delay in seconds or an HTTP date."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit() and len(value) <= 9:
+        return value
+    if len(value) <= 64 and value.isascii() and value.isprintable():
+        try:
+            parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+        return value
+    return None
+
+
+def upstream_failure_headers(exc: Exception) -> dict[str, str]:
+    """Headers of an error response caused by the upstream.
+
+    `X-LLM-Shield-Upstream-Status` tells an upstream failure from a refusal of the shield itself:
+    the upstream HTTP status, `timeout`, or `error` (unreachable, broken or invalid answer). The
+    upstream `Retry-After` is relayed on 429 and 503.
+    """
+    if isinstance(exc, UpstreamStatusError):
+        headers = {UPSTREAM_STATUS_HEADER: str(exc.status_code)}
+        retry_after = _valid_retry_after(exc.retry_after)
+        if exc.status_code in _RETRY_AFTER_STATUSES and retry_after:
+            headers["Retry-After"] = retry_after
+        return headers
+    if isinstance(exc, httpx.TimeoutException):
+        return {UPSTREAM_STATUS_HEADER: "timeout"}
+    return {UPSTREAM_STATUS_HEADER: "error"}
 
 
 def create_app(
@@ -365,7 +412,7 @@ def create_app(
         )
         if not openai_format:
             body = {"error": body["error"]["message"]}
-        return JSONResponse(status_code=status, content=body)
+        return JSONResponse(status_code=status, content=body, headers=upstream_failure_headers(exc))
 
     async def _mark_output_blocked(ctx: FirewallContext, guard: ResponseGuard) -> None:
         """Record a blocked output in the audit log; log the findings that did not block."""
@@ -513,18 +560,27 @@ def create_app(
         finally:
             await stream.aclose()
 
+    def _status() -> str:
+        return "ok" if detector.has_onnx_model else "degraded"
+
     @application.get("/health")
     async def health() -> JSONResponse:
-        # Public endpoint: no environment, provider or version details.
-        loaded = detector.has_onnx_model
-        return JSONResponse(
-            {
-                "status": "ok" if loaded else "degraded",
-                "onnx_loaded": loaded,
-                "policy_version": engine.policy.version,
-            },
-            status_code=200 if loaded else 503,
-        )
+        # Public endpoint: the service state only (503 without the injection model).
+        status = _status()
+        return JSONResponse({"status": status}, status_code=200 if status == "ok" else 503)
+
+    @application.get("/api/v1/health/details", dependencies=[Depends(verify_admin_key)])
+    async def health_details() -> JSON:
+        # Deployment details stay behind the admin key (GRILLE.md, C1).
+        return {
+            "status": _status(),
+            "version": __version__,
+            "env": cfg.env,
+            "provider": cfg.provider,
+            "policy_version": engine.policy.version,
+            "policy_mode": engine.policy.mode,
+            "onnx_loaded": detector.has_onnx_model,
+        }
 
     @application.get("/v1/models", dependencies=[Depends(verify_proxy_key)], response_model=None)
     async def list_models() -> JSONResponse | JSON:
@@ -694,7 +750,11 @@ def create_app(
             data, guard = await _guarded_completion(ctx, payload)
         except (UpstreamError, httpx.HTTPError) as exc:
             status, body = upstream_failure(exc)
-            raise HTTPException(status_code=status, detail=body["error"]["message"]) from exc
+            raise HTTPException(
+                status_code=status,
+                detail=body["error"]["message"],
+                headers=upstream_failure_headers(exc),
+            ) from exc
         choices = data.get("choices") or [{}]
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         text = content_text(message.get("content")) if isinstance(message, dict) else ""

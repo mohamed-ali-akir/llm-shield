@@ -237,7 +237,7 @@ def test_expired_rows_are_purged_on_write_after_the_interval(tmp_path: Path) -> 
 
 def test_health_does_not_reveal_version(tmp_path: Path) -> None:
     body = _client(tmp_path).get("/health").json()
-    assert set(body) == {"status", "onnx_loaded", "policy_version"}
+    assert body == {"status": "ok"}
 
 
 def test_package_version_comes_from_the_module() -> None:
