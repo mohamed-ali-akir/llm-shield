@@ -34,7 +34,7 @@ Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](repor
 
 **Mise en service conseillée.** Démarrez deux à quatre semaines en `mode: "audit"` (`config/policy.yaml`) : requêtes et réponses passent, et tout ce qui aurait été bloqué est marqué `would_block` dans le journal d'audit (filtre `/api/v1/logs?would_block=true`, bouton « Audit : aurait bloqué » du tableau de bord, métrique `llm_shield_would_block_total`). Seule exception : une clé d'API ou un secret dans une réponse reste bloqué, car il ne se reprend pas une fois envoyé. Les PII restent masquées comme en `enforce`. Relisez les blocages qui auraient eu lieu en suivant la procédure de [docs/EXPLOITATION.md](docs/EXPLOITATION.md#mode-audit--procédure-de-relecture), ajustez seuils et listes blanches, puis passez en `enforce`. Dans un agent qui lit des pages web ou des documents libres, attendez-vous à plus de faux positifs que sur un chatbot de support (64 % des bénins agentiques bloqués ci-dessus, contre 0 sur 32 résultats d'outils structurés).
 
-Sur le serveur réel, `scripts/smoke.py` joue 30 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
+Sur le serveur réel, `scripts/smoke.py` joue 34 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
 
 ## Démarrage rapide
 
@@ -87,7 +87,7 @@ Ce que LLM-Shield transmet, conserve et pendant combien de temps, et ce que l'en
 | Commande | Action |
 |---|---|
 | `make check` (Windows : `python scripts/check.py`) | `ruff`, `mypy --strict`, `pytest` (couverture ≥ 85 %), typecheck, tests et build du front |
-| `make smoke` (Windows : `python scripts/smoke.py`) | Lance le vrai serveur en production devant un faux fournisseur et joue les 30 scénarios |
+| `make smoke` (Windows : `python scripts/smoke.py`) | Lance le vrai serveur en production devant un faux fournisseur et joue les 34 scénarios |
 | `make fetch-model` | Télécharge le modèle livré et vérifie ses SHA-256 |
 | `make dataset` / `make train` / `make evaluate` | Reconstruit les données, réentraîne et réévalue le modèle (`.venv-train`, torch CUDA) |
 | `make redteam` | Banc red-team et étude d'ablation, rapport dans `reports/` |

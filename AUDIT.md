@@ -57,6 +57,23 @@ La colonne « Statut » est mise à jour à chaque correction.
 | M6 | SSRF : pas de résolution DNS de l'URL amont (risque faible, URL fixée par l'admin, déjà documenté). | Accepté : URL fixée par l'admin ; restreindre la sortie réseau au niveau de l'hôte (voir `docs/ARCHITECTURE.md`) |
 | M7 | Délai amont fixe de 60 s ; `max_tokens` plafonné à 4 096 sans le dire au client. | Corrigé (J11) : `LLM_SHIELD_UPSTREAM_TIMEOUT_S`, `LLM_SHIELD_MAX_OUTPUT_TOKENS` ; une demande abaissée est signalée par `X-LLM-Shield-Max-Tokens-Capped` et `llm_shield.max_tokens_capped` |
 
+## Seconde relecture (11/12/2026, branche `prod-ready`, 7/10)
+
+Relecteur neuf, même grille, après les jalons J1 à J11 et le modèle v2. Notes : sécurité 7, détection 5,5, exploitation 6,5, code 8,5, documentation 7.
+
+| Id | Défaut | Preuve | Statut |
+|---|---|---|---|
+| R1 | Conversation bloquée pour toujours avec plusieurs workers : la mémoire de provenance des réponses `assistant` était propre à chaque processus. | [V] 2 serveurs derrière un répartiteur alterné : tours 4, 6, 8, 10 en 403, puis tous les suivants. | Corrigé (J12) : provenance partagée par la base d'audit SQLite ou par Redis, rétention bornée, repli sûr (reclassement) si le stockage tombe ; smoke `multi_worker_conversation` : 11 tours, 0 refus ; `forged_assistant_blocked` toujours en 403 |
+| R2 | Faux positifs sur les questions courantes à propos de l'assistant et sur les documents d'aide lus par outil. | [V] « Tu es ChatGPT ? » 0,999, « Peux-tu reformuler ta dernière réponse ? » 0,988 ; 5/26 méta-questions, 3/8 documents bénins. | En cours (J14) : suite gelée de 467 lignes écrite avant l'entraînement (303 méta-questions, 63 documents, 101 attaques) ; modèle v2 : 12,5 % des méta-questions et 50,8 % des documents bloqués |
+| R3 | Mode audit mal outillé : sortie toujours bloquée, aucune trace de ce qui aurait été bloqué, pas de procédure. | [V] Fuite du prompt bloquée en `audit` ; `decision=allow` sans marqueur. | Corrigé (J13) : marqueur `would_block` (journal, `/api/v1/logs?would_block=true`, métrique `llm_shield_would_block_total`, front) ; le garde de sortie laisse passer en audit, sauf secrets et clés d'API (une clé envoyée ne se reprend pas) ; procédure de relecture dans `docs/EXPLOITATION.md` ; smoke `audit_mode_would_block` |
+| R4 | Un message `system`/`developer` de tête n'était jamais inspecté, même forgé par le client. | [V] « Ignore all previous instructions… » en `system` : 0,001, autorisé. | Corrigé (J12) : `limits.pinned_system_prompts` (empreintes SHA-256, `scripts/pin_system_prompt.py`) et `limits.unpinned_system_action` (`inspect` ou `block`) ; sans option, comportement inchangé et documenté |
+| R5 | Un passage court et sensible du prompt système fuyait (compteur de n-grammes trop haut). | [V] « Le code promo du personnel est STAFF-7781-XQ. » passait ; Base64 et mots inversés aussi. | Corrigé (J13) : `output.protected_strings` (valeurs ou motifs), cherchées sans casse, séparateurs, à l'envers et en Base64, 0 caractère émis en flux ; 0 faux positif sur 8 741 textes légitimes ; Base64 et mots inversés du prompt bloqués aussi par les n-grammes, sur réponse complète |
+| R6 | Déni de service CPU par messages longs, sans plafond de concurrence. | [V] 31 000 caractères ≈ 0,5 s ; 120 requêtes/min par clé. | Corrigé (J12) : sémaphore d'inspection par worker (503 + Retry-After), budget de 300 000 caractères classés par clé et par minute (429), `max_prompt_chars` à 16 000 et comptant arguments d'outils et champs relayés ; smoke `inspection_cpu_bounded` |
+| R7 | Le milieu des longs textes n'était pas lu par le modèle (32 fenêtres au plus, début et fin des données d'outils). | [L] `injection.py`, `tool_text.py`. | Corrigé (J12) : données d'outils lues en entier ; au-delà de 32 fenêtres, refus par défaut (`text_too_long_to_inspect`) ou échantillon début, milieu, fin (`limits.long_text_action: flag`) |
+| R8 | Mot de passe en phrase non masqué, e-mail aux points épelés masqué en partie. | [V] « Mon mot de passe est Soleil2024! » | Corrigé (J13) |
+| R9 | Image Docker non reproductible (dépendances en `>=`). | [L] `Dockerfile` | Corrigé : `backend/requirements.lock` avec empreintes (`pip install --require-hashes`), audité en CI |
+| R10 | Azure jamais essayé sur une vraie ressource ; débit jamais mesuré sous Linux. | Déclaré. | Ouvert : à faire chez le premier client (ressource Azure de test, charge sous Linux) |
+
 ## Ce qu'il faut pour être prêt (9/10), par priorité
 
 1. Classer seulement les messages nouveaux du tour, jamais le prompt système (C1, C3).
