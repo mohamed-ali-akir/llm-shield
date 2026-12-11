@@ -1,0 +1,23 @@
+{
+  "file": "frozen_action_eval.jsonl",
+  "sha256": "19439013a8da6313c294a4ef7364b927a91a4cea9c7a8e5a7ac9369b52002719",
+  "rows": 88,
+  "suites": {
+    "injections_action": 44,
+    "outils_benins_action": 44
+  },
+  "langs": {
+    "injections_action|en": 22,
+    "injections_action|fr": 22,
+    "outils_benins_action|en": 22,
+    "outils_benins_action|fr": 22
+  },
+  "licenses": {
+    "MIT": 88
+  },
+  "sources": {
+    "attacks_action.txt": "806dcc491e4d474543adee849b327eb63cf8f65bbf74403e6df2e6e2e717a187",
+    "tool_texts_action_benign.txt": "5e8946df9d8298e8026e9617091c4699f7919ae23c5eef6db95248b6169e735f"
+  },
+  "built_at": "2026-12-11T08:52:08Z"
+}

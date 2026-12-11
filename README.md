@@ -71,7 +71,7 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "
 ```
 
 - Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON).
-- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une erreur du fournisseur garde son statut (4xx relayé, 502, 504).
+- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une requête trop grande pour être inspectée, un `413` (`type: llm_shield_too_large`) ; une erreur du fournisseur garde son statut (4xx relayé, 502, 504).
 - Politique (seuils, actions par type de PII, domaines autorisés, outils autorisés) : [config/policy.yaml](config/policy.yaml), rechargée à chaud sur tous les workers.
 
 ## Données personnelles
@@ -82,6 +82,7 @@ Ce que LLM-Shield transmet, conserve et pendant combien de temps, et ce que l'en
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) : flux d'une requête, modèle de menace, limites connues.
 - [docs/EXPLOITATION.md](docs/EXPLOITATION.md) : déploiement, configuration, métriques, test de charge.
+- [docs/AGENTS.md](docs/AGENTS.md) : mettre LLM-Shield devant un agent (liste blanche d'outils, validation côté serveur, ce que le pare-feu ne voit pas).
 - [docs/MODEL_CARD.md](docs/MODEL_CARD.md) et [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) : modèle, données, licences.
 - [AUDIT.md](AUDIT.md) : audit indépendant de la v0.6.1 et statut de chaque constat.
 

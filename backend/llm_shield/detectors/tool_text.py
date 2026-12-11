@@ -17,7 +17,7 @@ dates, identifiers, codes, paths and URLs without words are dropped.
 The kept values are deduplicated and each one is classified on its own; the message is blocked
 when one of them is. At most MAX_UNITS classifier calls are made (past it, whole values are packed
 into MAX_UNITS groups). The firewall reads every value: its request size limit
-(`limits.max_prompt_chars`, which counts tool results and arguments) bounds the cost. Other
+(`limits.max_prompt_chars`, which counts every text sent to the classifier) bounds the cost. Other
 callers get a MAX_TOTAL_CHARS budget by default (past it, values from the start and from the end
 are read and the middle is not).
 
@@ -210,7 +210,7 @@ def classifiable_texts(text: str, max_total_chars: int | None = MAX_TOTAL_CHARS)
 
     Structured data yields groups of its language values (possibly none: an object of ids and
     numbers has nothing to classify); free text is returned whole. `max_total_chars=None` reads
-    every value: the firewall passes it, its request size limit (`limits.max_prompt_chars`)
+    every value: the firewall passes it, its cost limit (`limits.max_prompt_chars`)
     already bounds the cost, and a budget would leave the middle of long data unread.
     """
     values = structured_values(text)
