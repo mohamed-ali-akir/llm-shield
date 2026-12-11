@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -228,7 +229,7 @@ def test_expired_rows_are_purged_on_write_after_the_interval(tmp_path: Path) -> 
         "sanitized_prompt_preview": "",
     }
     store.record(AuditEvent(created_at=old, **base))
-    store._last_purge = 0.0  # pretend the last purge happened long ago
+    store._last_purge = time.monotonic() - 3601  # last purge more than an hour ago
     store.record(AuditEvent(**base))
     assert len(store.list_events(limit=10)) == 1
     store.close()

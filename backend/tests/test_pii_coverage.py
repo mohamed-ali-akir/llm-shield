@@ -169,10 +169,20 @@ def test_placeholder_is_never_taken_for_a_secret_value() -> None:
 def test_detection_is_linear_on_adversarial_inputs(text: str) -> None:
     assert len(text) <= 32000
     masker = PIIMasker()
-    start = time.perf_counter()
-    masker.mask(text)
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    assert elapsed_ms < 100, f"{elapsed_ms:.0f} ms"
+
+    def best_of_three(sample: str) -> float:
+        runs = []
+        for _ in range(3):
+            start = time.perf_counter()
+            masker.mask(sample)
+            runs.append((time.perf_counter() - start) * 1000)
+        return min(runs)
+
+    # The catastrophic case took more than 1 s; a slow CI runner with coverage stays far below.
+    elapsed_ms = best_of_three(text)
+    normal_ms = best_of_three(("Merci pour votre réponse rapide, bonne journée. " * 700)[:32000])
+    assert elapsed_ms < 250, f"{elapsed_ms:.0f} ms"
+    assert elapsed_ms < 5 * normal_ms + 50, f"{elapsed_ms:.0f} ms vs {normal_ms:.0f} ms"
 
 
 def test_pii_detection_runs_once_per_message_even_with_audit_preview(

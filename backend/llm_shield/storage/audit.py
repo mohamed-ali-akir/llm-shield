@@ -86,7 +86,7 @@ class AuditStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._max_rows = max(100, max_rows)
         self._retention = timedelta(days=max(1, retention_days))
-        self._last_purge = 0.0
+        self._last_purge = float("-inf")  # never purged yet
         self._ip_salt = ip_hash_salt or secrets.token_hex(16)
         self._observer: AuditObserver | None = None
         self._lock = threading.Lock()
