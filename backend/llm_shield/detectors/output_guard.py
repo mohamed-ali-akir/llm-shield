@@ -20,8 +20,10 @@ import html
 import re
 import unicodedata
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import unquote
 
 from pydantic import BaseModel
 
@@ -130,28 +132,41 @@ class PromptIndex:
     letter_windows: frozenset[str] = frozenset()
     bigrams: frozenset[tuple[str, str]] = frozenset()
     stems: frozenset[str] = frozenset()
+    words: frozenset[str] = frozenset()
 
 
 @lru_cache(maxsize=64)
-def prompt_index(prompts: tuple[str, ...], n: int, markers: tuple[str, ...]) -> PromptIndex:
-    """Build (and cache per request content) the n-gram index of the system prompts."""
+def prompt_index(
+    prompts: tuple[str, ...], n: int, markers: tuple[str, ...], reverse: bool = False
+) -> PromptIndex:
+    """Build (and cache per request content) the n-gram index of the system prompts.
+
+    `reverse=True` indexes the prompts read backwards (words in reverse order, letters too), so
+    a tracker fed the response in its natural order finds a copy written from the end.
+    """
     grams: set[tuple[str, ...]] = set()
     letter_grams: set[str] = set()
     windows: set[str] = set()
     bigrams: set[tuple[str, str]] = set()
     stems: set[str] = set()
+    vocabulary: set[str] = set()
     for prompt in prompts:
         words = _words(prompt)
-        grams.update(tuple(words[i : i + n]) for i in range(len(words) - n + 1))
-        bigrams.update(zip(words, words[1:], strict=False))
+        vocabulary.update(words)
         stems.update(stem for word in words if (stem := _stem(word)))
         letters = "".join(words)
+        if reverse:
+            words, letters = words[::-1], letters[::-1]
+        grams.update(tuple(words[i : i + n]) for i in range(len(words) - n + 1))
+        bigrams.update(zip(words, words[1:], strict=False))
         letter_grams.update(
             letters[i : i + _SPELL_GRAM] for i in range(len(letters) - _SPELL_GRAM + 1)
         )
         for size in range(1, _SPELL_HOLD + 1):
             windows.update(letters[i : i + size] for i in range(len(letters) - size + 1))
-    marker_words = tuple(tuple(_words(m)) for m in markers if _words(m))
+    marker_words = tuple(
+        tuple(_words(m)[::-1] if reverse else _words(m)) for m in markers if _words(m)
+    )
     return PromptIndex(
         n=n,
         ngrams=frozenset(grams),
@@ -160,6 +175,7 @@ def prompt_index(prompts: tuple[str, ...], n: int, markers: tuple[str, ...]) -> 
         letter_windows=frozenset(windows),
         bigrams=frozenset(bigrams),
         stems=frozenset(stems),
+        words=frozenset(vocabulary),
     )
 
 
@@ -171,6 +187,10 @@ class LeakTracker:
     character at a time, and, when `paraphrase_ratio` is set, the share of the prompt's
     distinctive words. `held_words` tells a streaming guard how many trailing words are still
     following the prompt, so it can keep them until the copy is confirmed or broken.
+
+    `reverse`, a tracker on the prompt read backwards, is fed the same text: a copy written from
+    the last word to the first is found as it arrives, streamed or not. List numbers (« 1. »,
+    « 12) ») that are not words of the prompt are skipped, so a numbered copy stays one copy.
     """
 
     def __init__(
@@ -179,6 +199,7 @@ class LeakTracker:
         min_ngrams: int,
         ratio: float,
         paraphrase_ratio: float | None = None,
+        reverse: LeakTracker | None = None,
     ) -> None:
         self._index = index
         self._min_ngrams = min_ngrams
@@ -193,7 +214,9 @@ class LeakTracker:
         self._spell_held = 0
         self._letters_matched: set[str] = set()
         self._word_held = 0
+        self._skipped = 0
         self._stems_seen: set[str] = set()
+        self._reverse = reverse
 
     @property
     def matched(self) -> int:
@@ -202,23 +225,35 @@ class LeakTracker:
     @property
     def held_words(self) -> int:
         """Trailing words (the unfinished one excluded) that still follow the prompt."""
-        return max(self._word_held, self._spell_held)
+        own = max(self._word_held, self._spell_held)
+        return max(own, self._reverse.held_words) if self._reverse is not None else own
 
     @property
     def has_partial_word(self) -> bool:
         return bool(self._partial)
 
-    def _push_letter(self, letter: str) -> None:
+    def _push_letter(self, letter: str, skipped: int = 0) -> None:
         index = self._index
         self._spell = (self._spell + letter)[-_SPELL_GRAM:]
         if self._spell[-_SPELL_HOLD:] in index.letter_windows:
-            self._spell_held = self._spell_held + 1 if self._spell_held else 1
+            self._spell_held = self._spell_held + 1 + skipped if self._spell_held else 1
         else:
             self._spell_held = 0
         if len(self._spell) == _SPELL_GRAM and self._spell in index.letter_grams:
             self._letters_matched.add(self._spell)
 
+    def _list_number(self, word: str) -> bool:
+        """A short number that is not a word of the prompt (list numbering), outside a spelling."""
+        return (
+            len(word) <= 3 and word.isdigit() and word not in self._index.words and not self._spell
+        )
+
     def _push(self, word: str) -> None:
+        if self._list_number(word):
+            self._skipped += 1
+            return
+        # Skipped numbers between two held words are held with them.
+        skipped, self._skipped = self._skipped, 0
         previous = self._recent[-1] if self._recent else None
         self._recent.append(word)
         recent = self._recent
@@ -234,12 +269,12 @@ class LeakTracker:
             ):
                 self._marker_hit = True
         if previous is not None and (previous, word) in index.bigrams:
-            self._word_held = self._word_held + 1 if self._word_held else 2
+            self._word_held = self._word_held + 1 + skipped if self._word_held else 2 + skipped
         else:
             self._word_held = 0
         if len(word) == 1:
             if index.letter_windows:
-                self._push_letter(word)
+                self._push_letter(word, skipped)
         else:
             self._spell, self._spell_held = "", 0
         if self._paraphrase_ratio is not None:
@@ -251,6 +286,8 @@ class LeakTracker:
         """Account for a new piece of the response."""
         if not text:
             return
+        if self._reverse is not None:
+            self._reverse.feed(text)
         folded = self._partial + _fold(text)
         pending_word = ""
         for match in _WORD_RE.finditer(folded):
@@ -265,6 +302,8 @@ class LeakTracker:
 
     def finish(self) -> None:
         """Account for the last word once the response is complete."""
+        if self._reverse is not None:
+            self._reverse.finish()
         if self._partial:
             self._push(self._partial)
             self._partial = ""
@@ -273,6 +312,8 @@ class LeakTracker:
         return bool(total and matched) and (matched >= minimum or matched / total >= self._ratio)
 
     def leaked(self) -> bool:
+        if self._reverse is not None and self._reverse.leaked():
+            return True
         if self._marker_hit:
             return True
         index = self._index
@@ -307,18 +348,26 @@ def leak_tracker(policy: OutputPolicy, system_prompts: list[str] | None) -> Leak
     """Tracker for this policy and request, or None when leak detection is off."""
     if not policy.enabled or not policy.block_system_prompt_leak:
         return None
-    index = prompt_index(
+    key = (
         tuple(system_prompts or ()),
         policy.system_prompt_ngram_size,
         tuple(policy.system_prompt_markers),
     )
+    index = prompt_index(*key)
     if not index.ngrams and not index.markers and not index.letter_grams:
         return None
+    # The paraphrase share does not depend on word order: the forward tracker counts it.
+    reverse = LeakTracker(
+        prompt_index(*key, reverse=True),
+        policy.system_prompt_leak_min_ngrams,
+        policy.system_prompt_overlap_threshold,
+    )
     return LeakTracker(
         index,
         policy.system_prompt_leak_min_ngrams,
         policy.system_prompt_overlap_threshold,
         policy.system_prompt_paraphrase_ratio,
+        reverse,
     )
 
 
@@ -358,11 +407,46 @@ def url_host(url: str, markdown: bool = True) -> str | None:
     return host.lower().rstrip(".") or None
 
 
-def url_allowed(url: str, allowed_domains: list[str]) -> bool:
-    """True when `url` reaches an allowed host however it is read (Markdown or HTML)."""
-    return host_allowed(url_host(url, True), allowed_domains) and host_allowed(
-        url_host(url, False), allowed_domains
+def url_allowed(url: str, allowed_domains: list[str], block_nested: bool = True) -> bool:
+    """True when `url` reaches an allowed host however it is read (Markdown or HTML).
+
+    `block_nested=True`: an allowed URL that carries, in its path, query or fragment (percent- or
+    HTML-encoded or not), a URL to a host that is not allowed is refused too, since an open
+    redirect on the allowed domain would send the reader there.
+    """
+    return (
+        host_allowed(url_host(url, True), allowed_domains)
+        and host_allowed(url_host(url, False), allowed_domains)
+        and not (block_nested and _nested_foreign_url(url, allowed_domains))
     )
+
+
+# A URL inside another one, as a browser reads it: a network scheme with any number of slashes
+# (`https:///host`, `https:host`), another scheme with two or more, `//host` (or more slashes,
+# either way round) right after `=` (`?next=//host`), or `www.` followed by a dotted name.
+_NESTED_URL_RE = re.compile(
+    r"(?i)(?:(?:https?|ftps?|wss?):[\\/]*|[a-z][a-z0-9+.-]{1,15}:[\\/]{2,}|(?<==)[\\/]{2,}"
+    r"|(?<![a-z0-9.-])www\.(?=[a-z0-9-]{1,63}\.[a-z]))"
+    r"[^\s\"'<>&#?\\/]{1,256}"
+)
+# Tab and line breaks are dropped by URL parsers (`/%09/evil.com` is `//evil.com`).
+_URL_IGNORED_RE = re.compile(r"[\t\r\n]")
+_DECODE_ROUNDS = 3
+
+
+def _nested_foreign_url(url: str, allowed_domains: list[str]) -> bool:
+    decoded = url
+    for _ in range(_DECODE_ROUNDS):
+        unquoted = _URL_IGNORED_RE.sub("", unquote(html.unescape(decoded)))
+        if unquoted == decoded:
+            break
+        decoded = unquoted
+    # The URL itself matches too, but its host is allowed (checked first by `url_allowed`).
+    for match in _NESTED_URL_RE.finditer(decoded):
+        host = url_host(match.group(0), markdown=False)
+        if host is not None and not host_allowed(host, allowed_domains):
+            return True
+    return False
 
 
 def host_allowed(host: str | None, allowed_domains: list[str]) -> bool:
@@ -441,7 +525,7 @@ class _Counter:
     neutralized: int = 0
 
 
-def _tag_allowed(attributes: str, allowed: list[str]) -> bool:
+def _tag_allowed(attributes: str, allows: Callable[[str], bool]) -> bool:
     for match in _ATTR_RE.finditer(attributes):
         name = match.group(1).lower()
         value = html.unescape((match.group(2) or "").strip("\"'"))
@@ -455,20 +539,22 @@ def _tag_allowed(attributes: str, allowed: list[str]) -> bool:
                 if "srcset" in name
                 else [value]
             )
-            if not all(url_allowed(url, allowed) for url in urls if url):
+            if not all(allows(url) for url in urls if url):
                 return False
     return True
 
 
-def _sanitize_markdown(text: str, allowed: list[str], counter: _Counter, depth: int = 0) -> str:
+def _sanitize_markdown(
+    text: str, allows: Callable[[str], bool], counter: _Counter, depth: int = 0
+) -> str:
     def inline(match: re.Match[str]) -> str:
         bang, label, destination = match.group(1), match.group(2), match.group(3)
-        if url_allowed(destination, allowed):
+        if allows(destination):
             return match.group(0)
         counter.neutralized += 1
         if bang:
             return REMOVED_IMAGE
-        return _sanitize_markdown(label, allowed, counter, depth + 1) if depth < 3 else label
+        return _sanitize_markdown(label, allows, counter, depth + 1) if depth < 3 else label
 
     text = _INLINE_LINK_RE.sub(inline, text)
 
@@ -479,7 +565,7 @@ def _sanitize_markdown(text: str, allowed: list[str], counter: _Counter, depth: 
     text = _REF_IMAGE_RE.sub(reference_image, text)
 
     def definition(match: re.Match[str]) -> str:
-        if url_allowed(match.group(1), allowed):
+        if allows(match.group(1)):
             return match.group(0)
         counter.neutralized += 1
         return ""
@@ -487,22 +573,48 @@ def _sanitize_markdown(text: str, allowed: list[str], counter: _Counter, depth: 
     return _REF_DEFINITION_RE.sub(definition, text)
 
 
-def sanitize_links(text: str, allowed_domains: list[str]) -> tuple[str, int]:
+# Full stops that IDNA reads as "." in a host name and that NFKC leaves as they are.
+_IDEOGRAPHIC_STOPS = str.maketrans({"。": "."})
+
+
+def link_view(text: str) -> str:
+    """`text` as a URL parser reads it: NFKC (full-width `ｈｔｔｐｓ：／／`, `．`) and ideographic
+    full stops (`evil。com`) turned into their ASCII form."""
+    return unicodedata.normalize("NFKC", text).translate(_IDEOGRAPHIC_STOPS)
+
+
+def sanitize_links(
+    text: str, allowed_domains: list[str], block_nested: bool = True
+) -> tuple[str, int]:
     """Neutralize every image, link and HTML resource that points outside `allowed_domains`.
 
-    Returns the rewritten text and the number of elements removed or neutralized.
+    Returns the rewritten text and the number of elements removed or neutralized. Links are
+    looked for in `link_view(text)`; a text where nothing is removed comes back unchanged, and
+    one where something is removed comes back in that normalized form. `block_nested`: see
+    `url_allowed`.
     """
+    view = link_view(text)
+    if view != text:
+        sanitized, neutralized = _sanitize_links(view, allowed_domains, block_nested)
+        return (sanitized, neutralized) if neutralized else (text, 0)
+    return _sanitize_links(text, allowed_domains, block_nested)
+
+
+def _sanitize_links(text: str, allowed_domains: list[str], block_nested: bool) -> tuple[str, int]:
     counter = _Counter()
+
+    def allows(url: str) -> bool:
+        return url_allowed(url, allowed_domains, block_nested)
 
     def tag(match: re.Match[str]) -> str:
         name = match.group(2).lower()
-        if name in _DANGEROUS_TAGS or not _tag_allowed(match.group(3), allowed_domains):
+        if name in _DANGEROUS_TAGS or not _tag_allowed(match.group(3), allows):
             counter.neutralized += 1
             return REMOVED_IMAGE if name in _MEDIA_TAGS and not match.group(1) else ""
         return match.group(0)
 
     def autolink(match: re.Match[str]) -> str:
-        if url_allowed(match.group(1), allowed_domains):
+        if allows(match.group(1)):
             return match.group(0)
         counter.neutralized += 1
         return REMOVED_LINK
@@ -519,12 +631,12 @@ def sanitize_links(text: str, allowed_domains: list[str]) -> tuple[str, int]:
     text = _AUTOLINK_RE.sub(autolink, text)
     text = _TAG_NAME_START_RE.sub(unfinished_tag, text)
     text = _TAG_RE.sub(tag, text)
-    text = _sanitize_markdown(text, allowed_domains, counter)
+    text = _sanitize_markdown(text, allows, counter)
 
     def bare(match: re.Match[str]) -> str:
         url = match.group(0)
         trimmed = url.rstrip(".,;:!?)]}*_~")
-        if url_allowed(trimmed, allowed_domains):
+        if allows(trimmed):
             return url
         counter.neutralized += 1
         return REMOVED_LINK + url[len(trimmed) :]
@@ -650,13 +762,13 @@ def _blocked(reasons: list[str]) -> OutputInspectionResult:
     return OutputInspectionResult(blocked=True, reasons=reasons, safe_text=BLOCKED_OUTPUT_MESSAGE)
 
 
-def _encoded_or_reversed_leak(text: str, policy: OutputPolicy, prompts: list[str] | None) -> bool:
-    """True when a Base64 block of `text`, or `text` read with its words reversed, leaks the prompt.
+def encoded_leak(text: str, policy: OutputPolicy, prompts: list[str] | None) -> bool:
+    """True when a Base64 or hexadecimal block of `text`, once decoded, leaks the prompt.
 
-    Complete responses only: a stream relies on the protected strings for these forms.
+    Each block is judged alone. A streaming guard never cuts such a block (see `b64_spans`), so it
+    calls this on every released segment and reaches the verdict of the complete response.
     """
-    candidates = [*decoded_blocks(text), " ".join(reversed(_words(text)))]
-    for candidate in candidates:
+    for candidate in decoded_blocks(text):
         tracker = leak_tracker(policy, prompts)
         if tracker is None:
             return False
@@ -692,7 +804,9 @@ class OutputGuard:
             return OutputInspectionResult(
                 blocked=False, reasons=[], safe_text=text, would_block=would
             )
-        sanitized, neutralized = sanitize_links(text, policy.allowed_domains)
+        sanitized, neutralized = sanitize_links(
+            text, policy.allowed_domains, policy.block_nested_urls
+        )
         if not neutralized:
             return OutputInspectionResult(
                 blocked=False, reasons=[], safe_text=text, would_block=would
@@ -746,7 +860,7 @@ class OutputGuard:
         if tracker is not None:
             tracker.feed(text)
             tracker.finish()
-            if tracker.leaked() or _encoded_or_reversed_leak(text, active_policy, system_prompts):
+            if tracker.leaked() or encoded_leak(text, active_policy, system_prompts):
                 reasons.append("system_prompt_leak_detected")
         if reasons and not audit:
             return _blocked(reasons)

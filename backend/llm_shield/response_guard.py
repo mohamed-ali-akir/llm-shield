@@ -21,10 +21,14 @@ from llm_shield.detectors.output_guard import (
     BLOCKED_OUTPUT_MESSAGE,
     PROTECTED_LEAK,
     LeakTracker,
+    OutputGuard,
+    encoded_leak,
     leak_hold_start,
     leak_tracker,
 )
+from llm_shield.detectors.pii import PIIMasker
 from llm_shield.firewall import FirewallContext, FirewallEngine, SafeStreamProcessor
+from llm_shield.policy import OutputPolicy
 
 JSON = dict[str, Any]
 # Fields handled explicitly; every other field holding text is inspected generically.
@@ -57,22 +61,48 @@ class _ChoiceState:
 
 
 class GuardedStreamProcessor(SafeStreamProcessor):
-    """`SafeStreamProcessor` that also holds back text copying the system prompt, and blocks on
-    PII whose output action is "block".
+    """`SafeStreamProcessor` with the leak checks of a complete response, and blocking PII.
 
-    While the last words keep following the prompt (`leak_hold_start`), they stay in the buffer:
-    a copy is cut before it starts to be emitted instead of after the leak threshold. A value of
-    a "block" type is masked by the response masker, and the choice then ends blocked.
+    While the last words keep following the prompt, forwards or backwards (`leak_hold_start`),
+    they stay in the buffer: a copy is cut before it starts to be emitted instead of after the
+    leak threshold. A Base64 or hexadecimal block is never cut and is decoded before its segment
+    is released (`encoded_leak`), as for a complete response. A value of a "block" type is masked
+    by the response masker, and the choice then ends blocked.
     """
 
-    def __init__(self, *args: Any, blocking_reasons: frozenset[str] = frozenset(), **kwargs: Any):
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        output_guard: OutputGuard,
+        output_policy: OutputPolicy,
+        masker: PIIMasker,
+        unmask_enabled: bool = True,
+        system_prompts: list[str] | None = None,
+        *,
+        blocking_reasons: frozenset[str] = frozenset(),
+        **kwargs: Any,
+    ):
+        super().__init__(
+            output_guard,
+            output_policy,
+            masker,
+            unmask_enabled=unmask_enabled,
+            system_prompts=system_prompts,
+            **kwargs,
+        )
         self._blocking_reasons = blocking_reasons
+        self._system_prompts = system_prompts
 
     def _hold_start(self) -> int:
         return min(super()._hold_start(), leak_hold_start(self._pending, self._tracker))
 
     def _emit(self, segment: str) -> str:
+        if (
+            segment
+            and self._tracker is not None
+            and encoded_leak(segment, self._policy, self._system_prompts)
+            and self._violation(["system_prompt_leak_detected"])
+        ):
+            return ""
         text = super()._emit(segment)
         blocking = [note for note in self.notes if note in self._blocking_reasons]
         if blocking and not self.blocked and self._violation(blocking):

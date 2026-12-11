@@ -70,7 +70,13 @@ _API_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 # Candidate run of an IBAN (any case, spaces or dashes between characters); the exact length comes
 # from the country code and the mod-97 key decides.
-_IBAN_CANDIDATE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]){11,30}+")
+# Also an IBAN spelled one character at a time (« F R 7 6 3 0 0 0 … »), accepted only for a known
+# country code (see `_iban_spans`): ordinary text such as « le 10 juin … » would otherwise pass
+# the modulo-97 key one time in five or so.
+_IBAN_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]){11,30}+"
+    r"|[A-Za-z] [A-Za-z] \d \d(?: [A-Za-z0-9]){11,30}+)"
+)
 _IBAN_LENGTHS = {
     "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22,
     "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DK": 18, "DO": 28,
@@ -222,11 +228,15 @@ _SECRET_PATTERN = re.compile(
     r"[\"']?\s{0,3}(?P<sep>=>|:=|=|:)\s{0,3}[\"']?"
     r"(?P<value>[^\s\"'`,;<>\[\]{}()]{3,256}+)"
 )
-# A password given in a sentence: « Mon mot de passe est Soleil2024! », « my password is ... ».
+# A password given in a sentence: « Mon mot de passe est Soleil2024! », « my password is ... »,
+# « Le mot de passe de l'admin est ... », « the password for the root account is ... ».
 _SECRET_PHRASE_PATTERN = re.compile(
     r"(?i)(?<![\w])(?:mot\s{1,3}de\s{1,3}passe|mdp|password|passwd|passphrase"
     r"|code\s{1,3}secret)"
     r"(?:\s{1,3}(?:actuel|wifi|wi-fi|temporaire|provisoire))?"
+    r"(?:\s{1,3}(?:de|du|des|d['’]|pour|of|for)(?:\s{1,3}|(?<=['’]))"
+    r"(?:(?:l['’]|la|le|les|the|mon|ma|son|sa|votre|ton|ta|notre|leur|my|your|our)\s{0,3})?"
+    r"[\w-]{1,30}+(?:\s{1,3}[\w-]{1,30}+)?)?"
     r"(?:\s{0,3}[:=]|\s{1,3}(?:est|is|was|vaut|sera|c['’]est)(?![\w]))"
     r"\s{0,3}[\"'«“]?\s{0,2}"
     r"(?P<value>[^\s\"'`,;<>\[\]{}()«»“”]{3,256}+)"
@@ -369,6 +379,10 @@ def _iban_spans(text: str) -> Iterator[_RawSpan]:
         match = _IBAN_CANDIDATE.search(text, pos)
         if match is None:
             return
+        spelled = match.group(0)[1] == " "
+        if spelled and (match.group(0)[0] + match.group(0)[2]).upper() not in _IBAN_LENGTHS:
+            pos = match.start() + 1
+            continue
         found = _longest_valid_iban(text, match.start(), match.end())
         if found is not None:
             yield _RawSpan("iban", match.start(), found, text[match.start() : found], 0.99)
@@ -402,13 +416,17 @@ def _email_like(value: str) -> bool:
     return 2 <= len(tld) <= 24 and tld.isalpha()
 
 
+_COMPOUND_HYPHEN_RE = re.compile(r"(?<=[^\W\d_])-(?=[^\W\d_])")
+
+
 def _looks_like_phrase_secret(value: str) -> bool:
     """A value given in a sentence is a password only if it does not read like a word."""
     core = value.rstrip(".!?:")
-    if len(core) < 4 or _fold(core) in _SECRET_STOP_VALUES:
+    if len(core) < 6 or _fold(core) in _SECRET_STOP_VALUES:
         return False
     has_digit = any(ch.isdigit() for ch in core)
-    has_symbol = any(not ch.isalnum() for ch in core)
+    # A hyphen between two letters is a compound word (« celui-ci », "case-sensitive").
+    has_symbol = any(not ch.isalnum() for ch in _COMPOUND_HYPHEN_RE.sub("", core))
     mixed_case = any(ch.isupper() for ch in core[1:])
     return has_digit or has_symbol or mixed_case
 
@@ -852,7 +870,10 @@ _HOLD_PATTERNS: tuple[re.Pattern[str], ...] = (
     # A number still being written (phone, card, NIR, postcode, date) with its separators.
     re.compile(r"(?<![\w])[+(]?\d[\d \t.()/-]{0,48}\Z"),
     # An IBAN still being written.
-    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]){0,30}[ -]?\Z"),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]){0,30}[ -]?"
+        r"|[A-Za-z] [A-Za-z](?: [A-Za-z0-9]){1,30} ?)\Z"
+    ),
     # A word that introduces a value: civility, name, birth date, passport, secret, street.
     re.compile(
         r"(?:(?<![\w.])(?:M\.|Mr|Mrs|Ms|Mme|Mlle|Dr|Pr\.)"

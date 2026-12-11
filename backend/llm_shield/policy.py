@@ -191,6 +191,9 @@ class OutputPolicy(BaseModel):
     block_markdown_exfiltration: bool = True
     exfiltration_action: ExfiltrationAction = "sanitize"
     allowed_domains: list[str] = Field(default_factory=list)
+    # An allowed link whose path, query or fragment carries a URL to another host (open redirect
+    # such as `modaline.fr/redirect?u=https://evil.com`) is treated as a link to that host.
+    block_nested_urls: bool = True
     # PII in the response that the request did not contain (someone else's data), per type:
     # high-risk values are masked, values that a support answer often gives on purpose (the
     # company's e-mail, phone, address, a staff name, a historical date) are only logged.

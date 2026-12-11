@@ -4,10 +4,16 @@ A system prompt sentence such as « Le code promo du personnel est STAFF-7781-XQ
 for the n-gram leak count: the operator lists the value itself in `output.protected_strings`.
 
 Matching ignores case, accents and every character that is not a letter or a digit, so spacing,
-dashes, dots or letters spelled one by one do not hide the value. The value is also looked for
-written backwards (letter by letter, and with its parts in reverse order) and inside Base64
-blocks of the text. Entries starting with `motif:` are shapes: `#` stands for a digit and `?` for
-a letter or a digit.
+dashes, dots or letters spelled one by one do not hide the value; Greek and Cyrillic letters that
+look like Latin ones (« SΤΑFF » with a Greek tau and alpha) count as those. The value is also
+looked for written backwards (letter by letter, and with its parts in reverse order) and inside
+Base64 or hexadecimal blocks of the text. Entries starting with `motif:` are shapes: `#` stands
+for a digit and `?` for a letter or a digit.
+
+A literal entry made of several parts (« STAFF-7781-XQ ») is also found when its parts are given
+as separate words with a few words between them (« STAFF, puis 7781, puis XQ »): every part, in
+order or in reverse order, each a whole word or glued to the next part, with at most `GAP_WORDS`
+words between two parts. Shapes are not matched that way: « ?? » would be any short word.
 
 For streaming, `hold_start` gives the offset from which the end of the text may be the beginning
 of a protected value, so the guard keeps it until the value is complete (blocked) or broken
@@ -29,16 +35,37 @@ _ALNUM = "?"
 # Base64 (standard or URL-safe) runs long enough to hide a value of 6+ characters.
 _B64_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{16,8192}+={0,2}")
 _MAX_B64_RUNS = 64
+_HEX_RE = re.compile(r"[0-9A-Fa-f]{12,}")
+# Words allowed between two parts of a value given in pieces (« STAFF, puis 7781, puis XQ »).
+GAP_WORDS = 3
+_TEXT_WORD_RE = re.compile(r"[^\W_]+")
+# Lower-case Greek and Cyrillic letters (after casefold) drawn like a Latin letter, in upper or
+# lower case: the protected value is compared on what a reader sees.
+_CONFUSABLES = str.maketrans(
+    {
+        "α": "a", "β": "b", "ε": "e", "ζ": "z", "η": "h", "ι": "i", "κ": "k", "μ": "m",
+        "ν": "n", "ο": "o", "ρ": "p", "τ": "t", "υ": "y", "χ": "x", "ϲ": "c", "ϳ": "j",
+        "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o",
+        "р": "p", "с": "c", "т": "t", "у": "y", "х": "x", "ѕ": "s", "і": "i", "ї": "i",
+        "ј": "j", "һ": "h", "ԁ": "d", "ԛ": "q", "ԝ": "w", "ӏ": "l",
+    }
+)  # fmt: skip
 
 
+@lru_cache(maxsize=8192)
 def _fold_char(char: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", char.casefold())
+    decomposed = unicodedata.normalize("NFKD", char.casefold().translate(_CONFUSABLES))
     return "".join(c for c in decomposed if c.isalnum() and not unicodedata.combining(c))
+
+
+_ASCII_NOT_ALNUM_RE = re.compile(r"[^0-9a-z]+")
 
 
 def normalize(text: str) -> str:
     """Letters and digits of `text`, case and accents removed."""
-    return "".join(_fold_char(char) for char in text)
+    if text.isascii():
+        return _ASCII_NOT_ALNUM_RE.sub("", text.lower())
+    return "".join(map(_fold_char, text))
 
 
 def _normalize_with_offsets(text: str) -> tuple[str, list[int]]:
@@ -96,12 +123,23 @@ class ProtectedMatcher:
     forms: tuple[tuple[str, ...], ...]
     pattern: re.Pattern[str]
     max_length: int
+    # Values given in parts separated by words: one regex on the folded words joined by spaces,
+    # the first part of each order, and the most words such a match can span.
+    gapped: re.Pattern[str] | None = None
+    heads: tuple[str, ...] = ()
+    gapped_words: int = 0
+
+    def _gapped_found(self, text: str) -> bool:
+        if self.gapped is None:
+            return False
+        words = " ".join(word for word in map(normalize, _TEXT_WORD_RE.findall(text)) if word)
+        return self.gapped.search(words) is not None
 
     def found(self, text: str) -> bool:
-        """True when `text` (or a Base64 block of it) contains a protected value."""
+        """True when `text` (or a Base64 or hexadecimal block of it) contains a protected value."""
         if not text:
             return False
-        if self.pattern.search(normalize(text)):
+        if self.pattern.search(normalize(text)) or self._gapped_found(text):
             return True
         return any(self.pattern.search(normalize(block)) for block in decoded_blocks(text))
 
@@ -109,19 +147,33 @@ class ProtectedMatcher:
         """`found`, limited to a value ending in the last `extra` letters or digits of `text`.
 
         The letters are counted after folding, so separators of any length are covered; Base64
-        runs are decoded wherever they are.
+        runs are decoded and values in parts looked for wherever they are.
         """
         start = _tail_start(text, self.max_length + extra)
         if self.pattern.search(normalize(text[start:])):
             return True
+        if self.gapped is not None:
+            # A value in parts completed now ends in the new text and spans `gapped_words`.
+            new_words = len(_TEXT_WORD_RE.findall(text, max(0, len(text) - extra)))
+            words = _last_words(text, self.gapped_words + new_words + 1)
+            if words and self._gapped_found(text[words[0].start() :]):
+                return True
         return any(self.pattern.search(normalize(block)) for block in decoded_blocks(text))
 
     def hold_start(self, text: str) -> int:
         """Offset from which the end of `text` may be the beginning of a protected value.
 
         The last `max_length` letters or digits are looked at, whatever the separators between
-        them, so a value spelled with long runs of spaces is held too.
+        them, so a value spelled with long runs of spaces is held too. A word starting with the
+        first part of a value in parts is held while the rest of the value may still follow.
         """
+        held = len(text)
+        if self.heads:
+            # A match spans at most `gapped_words` words; the last word may be unfinished.
+            for match in _last_words(text, self.gapped_words + 1):
+                if normalize(match.group(0)).startswith(self.heads):
+                    held = match.start()
+                    break
         base = _tail_start(text, self.max_length)
         norm, offsets = _normalize_with_offsets(text[base:])
         for start in range(max(0, len(norm) - self.max_length + 1), len(norm)):
@@ -130,8 +182,20 @@ class ProtectedMatcher:
                 if len(form) > len(tail) and all(
                     _class_ok(item, char) for item, char in zip(form, tail, strict=False)
                 ):
-                    return base + offsets[start]
-        return len(text)
+                    return min(held, base + offsets[start])
+        return held
+
+
+def _last_words(text: str, count: int) -> list[re.Match[str]]:
+    """The last `count` words of `text` (fewer if it has fewer), read from a growing tail."""
+    window = 256
+    while True:
+        start = max(0, len(text) - window)
+        words = list(_TEXT_WORD_RE.finditer(text, start))
+        # The first word of a cut window may be truncated: keep it only at the start of the text.
+        if start == 0 or len(words) > count:
+            return words[-count:]
+        window *= 4
 
 
 def _tail_start(text: str, letters: int) -> int:
@@ -148,6 +212,7 @@ def _tail_start(text: str, letters: int) -> int:
 def protected_matcher(entries: tuple[str, ...]) -> ProtectedMatcher | None:
     """Matcher for the policy's protected strings, or None when there are none."""
     forms: set[tuple[str, ...]] = set()
+    in_parts: set[tuple[str, ...]] = set()
     for entry in entries:
         tokens = _classes(entry)
         if not tokens:
@@ -156,14 +221,33 @@ def protected_matcher(entries: tuple[str, ...]) -> ProtectedMatcher | None:
         forms.add(flat)
         forms.add(flat[::-1])
         forms.add(tuple(item for token in reversed(tokens) for item in token))
+        if len(tokens) > 1 and not entry.startswith(MOTIF_PREFIX):
+            parts = tuple("".join(token) for token in tokens)
+            in_parts.update((parts, parts[::-1]))
     if not forms:
         return None
     ordered = tuple(sorted(forms, key=lambda form: (-len(form), form)))
     pattern = re.compile(
         "|".join("".join(_class_pattern(item) for item in form) for form in ordered)
     )
+    gapped = None
+    if in_parts:
+        # Between two parts: nothing (glued) or a space and at most GAP_WORDS words.
+        separator = f"(?: (?:[^ ]+ ){{0,{GAP_WORDS}}}|)"
+        gapped = re.compile(
+            "|".join(
+                "(?<![^ ])" + separator.join(map(re.escape, parts)) + "(?![^ ])"
+                for parts in sorted(in_parts)
+            )
+        )
+    longest = max((len(parts) for parts in in_parts), default=0)
     return ProtectedMatcher(
-        forms=ordered, pattern=pattern, max_length=max(len(form) for form in ordered)
+        forms=ordered,
+        pattern=pattern,
+        max_length=max(len(form) for form in ordered),
+        gapped=gapped,
+        heads=tuple(sorted({parts[0] for parts in in_parts})),
+        gapped_words=longest + GAP_WORDS * (longest - 1),
     )
 
 
@@ -183,18 +267,38 @@ def _decode_run(run: str) -> str | None:
         raw = base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
     except (binascii.Error, ValueError):
         return None
+    return _readable(raw)
+
+
+def _readable(raw: bytes) -> str | None:
     decoded = raw.decode("utf-8", errors="replace")
     readable = sum(ch.isprintable() or ch.isspace() for ch in decoded) - decoded.count("�")
     return decoded if decoded and readable >= 0.9 * len(decoded) else None
 
 
+def _decode_hex(run: str) -> list[str]:
+    """Readable text of the hexadecimal runs inside `run` (either alignment of the digits)."""
+    blocks: list[str] = []
+    for match in _HEX_RE.finditer(run):
+        digits = match.group(0)
+        for shift in (0, 1):
+            aligned = digits[shift : len(digits) - (len(digits) - shift) % 2]
+            decoded = _readable(bytes.fromhex(aligned))
+            if decoded is not None:
+                blocks.append(decoded)
+                break
+    return blocks
+
+
 def decoded_blocks(text: str) -> list[str]:
-    """Readable text decoded from the Base64 runs of `text` (every 4-character alignment)."""
+    """Readable text decoded from the Base64 runs (every 4-character alignment) and from the
+    hexadecimal runs of `text`."""
     blocks: list[str] = []
     for count, match in enumerate(_B64_RUN_RE.finditer(text)):
         if count >= _MAX_B64_RUNS:
             break
         run = match.group(0)
+        blocks.extend(_decode_hex(run))
         for shift in range(4):
             decoded = _decode_run(run[shift:])
             if decoded is not None:
