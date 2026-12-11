@@ -29,7 +29,7 @@ COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /app/data \
     && chown -R root:root /app \
-    && chmod -R a-w /app/backend /app/config /app/models /app/frontend \
+    && chmod -R a+rX,a-w /app/backend /app/config /app/models /app/frontend /app/reports \
     && chown -R appuser:appuser /app/data
 
 USER appuser

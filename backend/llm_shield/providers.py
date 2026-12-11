@@ -1,8 +1,9 @@
-"""OpenAI-format chat schema and the single upstream client (OpenAI, Azure, Ollama /v1, mock).
+"""OpenAI-format chat schema and the upstream clients (OpenAI, Azure OpenAI, Ollama /v1, mock).
 
 Every provider is reached through the same OpenAI `/chat/completions` wire format: `openai` uses
-`openai_base_url`, `ollama` uses Ollama's OpenAI-compatible API (`<ollama_base_url>/v1`) and `mock`
-is a local fake upstream (an httpx transport) that produces the same responses, streams and usage.
+`openai_base_url`, `azure` an Azure OpenAI resource (deployments API or v1 API, `api-key` header),
+`ollama` uses Ollama's OpenAI-compatible API (`<ollama_base_url>/v1`) and `mock` is a local fake
+upstream (an httpx transport) that produces the same responses, streams and usage.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -165,6 +167,12 @@ class OpenAICompatibleUpstream:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    def _chat_url(self, payload: JSON) -> str:
+        return f"{self.base_url}/chat/completions"
+
+    def _body(self, payload: JSON, stream: bool) -> JSON:
+        return {**payload, "stream": stream}
+
     @staticmethod
     async def _json_object(response: httpx.Response) -> JSON:
         body = _decode_body(await response.aread())
@@ -176,9 +184,9 @@ class OpenAICompatibleUpstream:
 
     async def complete(self, payload: JSON) -> JSON:
         response = await self._client.post(
-            f"{self.base_url}/chat/completions",
+            self._chat_url(payload),
             headers=self._headers(),
-            json={**payload, "stream": False},
+            json=self._body(payload, stream=False),
         )
         data = await self._json_object(response)
         if not isinstance(data.get("choices"), list):
@@ -188,9 +196,9 @@ class OpenAICompatibleUpstream:
     async def open_stream(self, payload: JSON) -> UpstreamStream:
         request = self._client.build_request(
             "POST",
-            f"{self.base_url}/chat/completions",
+            self._chat_url(payload),
             headers=self._headers(),
-            json={**payload, "stream": True},
+            json=self._body(payload, stream=True),
         )
         response = await self._client.send(request, stream=True)
         if response.status_code >= 400:
@@ -207,6 +215,68 @@ class OpenAICompatibleUpstream:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+class AzureOpenAIUpstream(OpenAICompatibleUpstream):
+    """Azure OpenAI: `api-key` header, deployment chosen from the request model.
+
+    Deployments API (endpoint `https://<resource>.openai.azure.com`):
+    `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=...`.
+    v1 API (endpoint ending in `/openai/v1`): `{endpoint}/chat/completions`, the deployment name
+    sent as `model`, no api-version.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        api_key: str,
+        api_version: str,
+        deployments: dict[str, str],
+        client: httpx.AsyncClient,
+    ) -> None:
+        super().__init__(endpoint, api_key=api_key, client=client)
+        self._api_version = api_version
+        self._deployments = deployments
+        self.v1 = self.base_url.endswith("/openai/v1")
+
+    def _headers(self) -> dict[str, str]:
+        return {"Content-Type": "application/json", "api-key": self._api_key}
+
+    def _deployment(self, payload: JSON) -> str:
+        model = str(payload.get("model", ""))
+        return self._deployments.get(model, model)
+
+    def _chat_url(self, payload: JSON) -> str:
+        if self.v1:
+            return f"{self.base_url}/chat/completions"
+        deployment = quote(self._deployment(payload), safe="")
+        return (
+            f"{self.base_url}/openai/deployments/{deployment}/chat/completions"
+            f"?api-version={quote(self._api_version, safe='')}"
+        )
+
+    def _body(self, payload: JSON, stream: bool) -> JSON:
+        body = super()._body(payload, stream)
+        if self.v1:
+            body["model"] = self._deployment(payload)
+        return body
+
+    async def list_models(self) -> JSON:
+        if self._deployments:
+            return {
+                "object": "list",
+                "data": [
+                    {"id": model, "object": "model", "created": 0, "owned_by": "azure"}
+                    for model in self._deployments
+                ],
+            }
+        url = (
+            f"{self.base_url}/models"
+            if self.v1
+            else f"{self.base_url}/openai/models?api-version={quote(self._api_version, safe='')}"
+        )
+        response = await self._client.get(url, headers=self._headers())
+        return await self._json_object(response)
 
 
 def _mock_reply(model: str, messages: list[JSON]) -> str:
@@ -302,9 +372,19 @@ def build_upstream(
     if settings.provider == "mock":
         client = httpx.AsyncClient(transport=transport or MockUpstreamTransport())
         return OpenAICompatibleUpstream(MOCK_BASE_URL, client=client)
-    client = httpx.AsyncClient(timeout=60.0, follow_redirects=False, transport=transport)
+    client = httpx.AsyncClient(
+        timeout=settings.upstream_timeout_s, follow_redirects=False, transport=transport
+    )
     if settings.provider == "ollama":
         return OpenAICompatibleUpstream(f"{settings.ollama_base_url.rstrip('/')}/v1", client=client)
+    if settings.provider == "azure":
+        return AzureOpenAIUpstream(
+            settings.azure_endpoint,
+            api_key=settings.azure_api_key.get_secret_value(),
+            api_version=settings.azure_api_version,
+            deployments=settings.azure_deployment_map(),
+            client=client,
+        )
     return OpenAICompatibleUpstream(
         settings.openai_base_url,
         api_key=settings.openai_api_key.get_secret_value(),

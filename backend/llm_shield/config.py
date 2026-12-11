@@ -8,13 +8,15 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 _LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 _KEY_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 DEFAULT_KEY_NAME = "default"
+_AZURE_DEPLOYMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_AZURE_API_VERSION_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:-preview)?")
 
 
 def _validate_upstream_url(url: str, allow_private: bool = False) -> str:
@@ -57,11 +59,24 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LLM_SHIELD_", extra="ignore")
 
     env: Literal["development", "production"] = "development"
-    provider: Literal["mock", "openai", "ollama"] = "mock"
+    provider: Literal["mock", "openai", "azure", "ollama"] = "mock"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_api_key: SecretStr = SecretStr("")
     ollama_base_url: str = "http://localhost:11434"
+    # Azure OpenAI: resource endpoint (https://<resource>.openai.azure.com) for the deployments
+    # API, or the same endpoint ending in /openai/v1 for the v1 API (no api-version). The key goes
+    # in the `api-key` header. `azure_deployments` maps request models to deployment names
+    # ("gpt-4o:prod-gpt4o,gpt-4o-mini:mini"); a model left out is used as the deployment name.
+    azure_endpoint: str = ""
+    azure_api_key: SecretStr = SecretStr("")
+    azure_api_version: str = "2024-10-21"
+    azure_deployments: str = ""
     allow_private_upstream: bool = False
+    # Timeout of every upstream call (connect, read, write, pool), in seconds.
+    upstream_timeout_s: float = Field(default=60.0, ge=1.0, le=600.0)
+    # Ceiling on max_tokens / max_completion_tokens sent upstream, lower of this and the policy
+    # limits.max_output_tokens. A lowered request is reported to the client.
+    max_output_tokens: int | None = Field(default=None, ge=16, le=128_000)
 
     # RBAC keys: proxy keys for LLM endpoints, admin key for logs/stats/policy/metrics.
     # `api_key` stays valid under the name "default"; `proxy_keys` adds named keys
@@ -102,10 +117,17 @@ class Settings(BaseSettings):
         "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5173,http://127.0.0.1:5173"
     )
 
+    @field_validator("max_output_tokens", mode="before")
+    @classmethod
+    def _empty_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
     @model_validator(mode="after")
     def validate_security_settings(self) -> Settings:
         _validate_upstream_url(self.openai_base_url, allow_private=self.allow_private_upstream)
         _validate_upstream_url(self.ollama_base_url, allow_private=self.allow_private_upstream)
+        if self.provider == "azure":
+            self._validate_azure()
 
         proxy_keys = self.named_proxy_keys()
         unknown = sorted(set(self.rate_limit_overrides()) - set(proxy_keys))
@@ -135,6 +157,35 @@ class Settings(BaseSettings):
                     "LLM_SHIELD_IP_HASH_SALT must be customized when LLM_SHIELD_ENV=production."
                 )
         return self
+
+    def _validate_azure(self) -> None:
+        if not self.azure_endpoint.strip():
+            raise ValueError(
+                "LLM_SHIELD_AZURE_ENDPOINT must be set when LLM_SHIELD_PROVIDER=azure."
+            )
+        _validate_upstream_url(self.azure_endpoint, allow_private=self.allow_private_upstream)
+        if not self.azure_api_key.get_secret_value().strip():
+            raise ValueError("LLM_SHIELD_AZURE_API_KEY must be set when LLM_SHIELD_PROVIDER=azure.")
+        if not _AZURE_API_VERSION_RE.fullmatch(self.azure_api_version):
+            raise ValueError(
+                "LLM_SHIELD_AZURE_API_VERSION must look like 2024-10-21 or 2025-01-01-preview."
+            )
+        self.azure_deployment_map()
+
+    def azure_deployment_map(self) -> dict[str, str]:
+        """Parse `azure_deployments` ("model:deployment,...") into a model -> deployment table."""
+        table: dict[str, str] = {}
+        for position, entry in enumerate(
+            (part.strip() for part in self.azure_deployments.split(",") if part.strip()), start=1
+        ):
+            model, sep, deployment = (part.strip() for part in entry.partition(":"))
+            if not sep or not model or not _AZURE_DEPLOYMENT_RE.fullmatch(deployment):
+                raise ValueError(
+                    f"LLM_SHIELD_AZURE_DEPLOYMENTS entry #{position} must look like "
+                    "model:deployment (deployment: letters, digits, '.', '_' or '-')."
+                )
+            table[model] = deployment
+        return table
 
     def named_proxy_keys(self) -> dict[str, str]:
         """Return proxy keys by name: `api_key` as "default", plus every `proxy_keys` entry.

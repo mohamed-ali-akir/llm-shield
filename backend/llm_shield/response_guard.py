@@ -1,7 +1,8 @@
 """Inspection of OpenAI-format upstream responses, streamed or not, before they reach the client.
 
-Text goes through `FirewallEngine.inspect_output` (or one `SafeStreamProcessor` per choice when
-streamed); tool-call arguments go through the same output guard and then get their PII restored,
+Text goes through `FirewallEngine.inspect_output` (or one `GuardedStreamProcessor` per choice
+when streamed), with a masker that applies the output PII policy (per-type action, allowlist);
+tool-call arguments go through the same output guard and then get their PII restored,
 because the application's tool must receive the real values. Tool calls to a tool outside
 `limits.allowed_tools`, or whose arguments are blocked, are removed and the choice ends with
 `finish_reason: content_filter`.
@@ -14,7 +15,12 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, LeakTracker, leak_tracker
+from llm_shield.detectors.output_guard import (
+    BLOCKED_OUTPUT_MESSAGE,
+    LeakTracker,
+    leak_hold_start,
+    leak_tracker,
+)
 from llm_shield.firewall import FirewallContext, FirewallEngine, SafeStreamProcessor
 
 JSON = dict[str, Any]
@@ -47,13 +53,46 @@ class _ChoiceState:
     blocked: bool = False
 
 
+class GuardedStreamProcessor(SafeStreamProcessor):
+    """`SafeStreamProcessor` that also holds back text copying the system prompt, and blocks on
+    PII whose output action is "block".
+
+    While the last words keep following the prompt (`leak_hold_start`), they stay in the buffer:
+    a copy is cut before it starts to be emitted instead of after the leak threshold. A value of
+    a "block" type is masked by the response masker, and the choice then ends blocked.
+    """
+
+    def __init__(self, *args: Any, blocking_reasons: frozenset[str] = frozenset(), **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._blocking_reasons = blocking_reasons
+
+    def _hold_start(self) -> int:
+        return min(super()._hold_start(), leak_hold_start(self._pending, self._tracker))
+
+    def _emit(self, segment: str) -> str:
+        text = super()._emit(segment)
+        blocking = [note for note in self.notes if note in self._blocking_reasons]
+        if blocking and not self.blocked:
+            return self._block(blocking)
+        return text
+
+
 class ResponseGuard:
-    """Per-request inspector of upstream choices; collects the reasons of anything it blocks."""
+    """Per-request inspector of upstream choices; collects the reasons of anything it blocks.
+
+    `notes` gathers what was found without blocking (PII logged or masked, links neutralized),
+    for the audit log and the `llm_shield` field of the response.
+    """
 
     def __init__(self, engine: FirewallEngine, ctx: FirewallContext) -> None:
         self._engine = engine
         self._ctx = ctx
         self.reasons: list[str] = []
+        self.notes: list[str] = []
+        output, pii = engine.policy.output, engine.policy.pii
+        actions = output.output_pii_actions() if pii.enabled else {}
+        self._masker = ctx.masker.for_output(actions, output.pii_allowlist)
+        self._blocking = frozenset(f"output_pii:{e}" for e, a in actions.items() if a == "block")
 
     @property
     def blocked(self) -> bool:
@@ -64,13 +103,25 @@ class ResponseGuard:
             if reason not in self.reasons:
                 self.reasons.append(reason)
 
+    def _note(self, notes: list[str]) -> None:
+        for note in notes:
+            if note not in self.notes:
+                self.notes.append(note)
+
     def _inspect_text(self, text: str, rendered: bool = True) -> tuple[str, bool]:
         res = self._engine.inspect_output(
-            text, self._ctx.masker, self._ctx.system_prompts, rendered=rendered
+            text, self._masker, self._ctx.system_prompts, rendered=rendered
         )
-        if res.blocked:
-            self._block(res.reasons)
-        return res.safe_text, res.blocked
+        if not res.blocked:
+            blocking = [reason for reason in res.reasons if reason in self._blocking]
+            if not blocking:
+                self._note(res.reasons)
+                return res.safe_text, False
+            res = res.model_copy(
+                update={"blocked": True, "reasons": blocking, "safe_text": BLOCKED_OUTPUT_MESSAGE}
+            )
+        self._block(res.reasons)
+        return res.safe_text, True
 
     def _inspect_value(self, value: Any) -> tuple[Any, bool]:
         """Inspect every string inside a JSON value (fields such as `refusal`, `reasoning`)."""
@@ -219,16 +270,18 @@ class ResponseGuard:
             }
         ]
 
-    def _stream_processor(self, tracker: LeakTracker | None = None) -> SafeStreamProcessor:
+    def _stream_processor(self, tracker: LeakTracker | None = None) -> GuardedStreamProcessor:
         policy = self._engine.policy
-        return SafeStreamProcessor(
+        return GuardedStreamProcessor(
             output_guard=self._engine.output_guard,
             output_policy=policy.output,
-            masker=self._ctx.masker,
+            masker=self._masker,
             unmask_enabled=policy.pii.unmask_response,
             system_prompts=self._ctx.system_prompts,
             pii_policy=policy.pii,
             tracker=tracker,
+            recorder=self._engine.remember_upstream,
+            blocking_reasons=self._blocking,
         )
 
     @staticmethod
@@ -260,6 +313,8 @@ class ResponseGuard:
             if processor.blocked:
                 return self._blocked_choice(state, index, processor.block_reasons)
         state.done = True
+        for processor in (state.processor, *state.extra.values()):
+            self._note(processor.notes)
         out: list[JSON] = []
         tail_delta = {key: text for key, text in tails.items() if text}
         if tail_delta:

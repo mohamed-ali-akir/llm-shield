@@ -9,6 +9,9 @@ limits:
   allow_client_system_role: true
   inspect_system_messages: false
   inspection_scope: "conversation"  # conversation (défaut, historique non fiable) | turn
+  # Message utilisateur ou d'outil refusé que l'application renvoie devant un nouveau tour :
+  # drop (retiré de la requête transmise, contenu d'outil vidé) | block (requête refusée).
+  blocked_history_action: "drop"
   allowed_models: []  # vide = tous les modèles autorisés
   allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
 
@@ -55,13 +58,44 @@ output:
     - "BEGIN SYSTEM PROMPT"
     - "END SYSTEM PROMPT"
     - "CONFIDENTIAL SYSTEM INSTRUCTIONS"
+  # Les lettres séparées par des espaces ou de la ponctuation (« T u   e s », « I.g.n.o.r.e »)
+  # sont recollées et comparées lettre à lettre au prompt. Paraphrase : désactivée (null) ; à 0.35,
+  # bloque une réponse qui reprend 35 % des mots distinctifs du prompt (au moins 10). Mesures et
+  # faux positifs dans docs/EXPLOITATION.md : une réponse qui énumère tout ce que l'assistant sait
+  # faire peut atteindre ce seuil. Une traduction du prompt n'est pas détectée.
+  system_prompt_paraphrase_ratio: null
   # Images, liens et ressources HTML vers un domaine hors liste : sanitize (retirés, le reste du
-  # texte est rendu) | block (réponse bloquée) | log (signalés seulement).
+  # texte est rendu) | block (réponse bloquée) | log (signalés seulement). Les URL sans schéma
+  # suivies d'un chemin (exemple.fr/page?x=1) sont traitées comme les autres.
   block_markdown_exfiltration: true
   exfiltration_action: "sanitize"
-  allowed_domains: []  # vide = aucun lien externe ni image ; sous-domaines inclus
-  # PII de la réponse absentes de la requête (données d'un autre) : mask ([EMAIL], [IBAN]...) |
-  # block | log | allow. pii_entities absent = toutes les entités en mask ou block côté requête.
-  pii_action: "mask"
+  # À RENSEIGNER : vide = aucun lien externe ni image dans les réponses ; sous-domaines inclus.
+  allowed_domains: []  # ex. ["modaline.fr", "aide.modaline.fr"]
+  # PII de la réponse absentes de la requête (données d'un autre client), action par type :
+  # mask ([IBAN]...) | block (réponse bloquée) | log (gardée, signalée par type, jamais par
+  # valeur, dans le journal llm_shield.proxy et dans le champ llm_shield.output_notes de la
+  # réponse non streamée) | allow. Les types absents gardent leur valeur par défaut :
+  #   mask : iban, credit_card, nir, passport, secret, api_key (risque élevé, rarement légitime) ;
+  #   log  : email, phone, address, person, birth_date (souvent légitimes : contacts de
+  #          l'entreprise, personnalités, dates historiques) ; allow : ipv4.
+  # Risque du « log » : l'e-mail, le téléphone ou l'adresse d'un autre client que le modèle
+  # aurait vus (RAG, historique) passent en clair. Passez-les à "mask" si le modèle a accès à
+  # des données clients, et listez les valeurs de l'entreprise dans pii_allowlist.
+  pii_actions:
+    iban: "mask"
+    credit_card: "mask"
+    nir: "mask"
+    passport: "mask"
+    secret: "mask"
+    api_key: "mask"
+    email: "log"
+    phone: "log"
+    address: "log"
+    person: "log"
+    birth_date: "log"
+    ipv4: "allow"
+  # À RENSEIGNER : valeurs de l'entreprise qui passent toujours intactes. Valeur exacte (casse,
+  # espaces et séparateurs ignorés) ou motif avec * sur la valeur entière.
+  pii_allowlist: []  # ex. ["*@modaline.fr", "01 23 45 67 89", "FR76 3000 4000 0312 3456 7890 143"]
   # Streaming : retenue maximale d'un élément inachevé (lien, balise, valeur sensible).
   stream_max_holdback_chars: 1024
