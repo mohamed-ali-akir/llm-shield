@@ -9,6 +9,7 @@ upstream (an httpx transport) that produces the same responses, streams and usag
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from collections.abc import AsyncIterator
@@ -99,13 +100,24 @@ MAX_RETRY_AFTER_S = 86_400
 _MAX_RATE_LIMIT_HEADERS = 12
 
 
-def _valid_retry_after(value: str) -> bool:
+def retry_after_seconds(value: str, now: float | None = None) -> str | None:
+    """`Retry-After` as a number of seconds (0 to `MAX_RETRY_AFTER_S`), or None if invalid.
+
+    An HTTP date is turned into the delay from `now` (a date already past gives 0), so the client
+    never receives a date the proxy did not check.
+    """
     if value.isdigit():
-        return int(value) <= MAX_RETRY_AFTER_S
+        return str(int(value)) if int(value) <= MAX_RETRY_AFTER_S else None
     try:
-        return parsedate_to_datetime(value) is not None
-    except (TypeError, ValueError, IndexError):
-        return False
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        return None
+    delay = when.timestamp() - (time.time() if now is None else now)
+    if delay > MAX_RETRY_AFTER_S:
+        return None
+    return str(max(0, math.ceil(delay)))
 
 
 def retry_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
@@ -116,8 +128,9 @@ def retry_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
         if not _HEADER_VALUE_RE.fullmatch(value):
             continue
         if lowered == "retry-after":
-            if _valid_retry_after(value):
-                relayed["Retry-After"] = value
+            seconds = retry_after_seconds(value)
+            if seconds is not None:
+                relayed["Retry-After"] = seconds
         elif _RATE_LIMIT_HEADER_RE.fullmatch(lowered) and len(relayed) < _MAX_RATE_LIMIT_HEADERS:
             relayed[lowered] = value
     return relayed
