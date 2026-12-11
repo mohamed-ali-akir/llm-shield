@@ -6,7 +6,7 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Minimal Python 3.12 runtime (no scikit-learn, datasets, or training scripts)
+# Stage 2: Minimal Python 3.12 runtime (no torch, datasets, or training scripts)
 FROM python:3.12-slim AS runtime
 WORKDIR /app
 
@@ -19,8 +19,10 @@ COPY backend/llm_shield ./backend/llm_shield
 RUN pip install --no-cache-dir ./backend
 
 COPY config ./config
-COPY models ./models
 COPY reports ./reports
+# The injection classifier is a release asset: download it and check its pinned SHA-256.
+COPY scripts/fetch_model.py ./scripts/fetch_model.py
+RUN python scripts/fetch_model.py --dest /app/models
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 # Keep code, config, and models read-only for appuser; only /app/data is writable.

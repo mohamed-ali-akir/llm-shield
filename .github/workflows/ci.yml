@@ -34,13 +34,13 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix frontend ci
 
-      - name: Train ONNX classifier and verify parity + SHA-256
-        run: make train
+      - name: Fetch the shipped injection model (pinned SHA-256)
+        run: .venv/bin/python scripts/fetch_model.py
 
       - name: Run full verification (lint, typecheck, tests, build)
         run: .venv/bin/python scripts/check.py
 
-      - name: Run Red-Teaming regression gates (bilingual + deepset)
+      - name: Run Red-Teaming regression gates (frozen test set)
         run: make redteam
 
       - name: Verify production Docker image builds
