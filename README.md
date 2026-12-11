@@ -32,7 +32,9 @@ Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eva
 
 Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur quatre, surtout les injections indirectes sans formule d'ordre explicite. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
 
-Sur le serveur réel, `scripts/smoke.py` joue 23 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
+**Mise en service conseillée.** Démarrez deux à quatre semaines en `mode: "audit"` (`config/policy.yaml`) : rien n'est bloqué, chaque décision est journalisée. Relisez les blocages qui auraient eu lieu sur votre trafic, ajustez seuils et listes blanches, puis passez en `enforce`. Dans un agent qui lit des pages web ou des documents libres, attendez-vous à plus de faux positifs que sur un chatbot de support (64 % des bénins agentiques bloqués ci-dessus, contre 0 sur 32 résultats d'outils structurés).
+
+Sur le serveur réel, `scripts/smoke.py` joue 30 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
 
 ## Démarrage rapide
 
@@ -84,8 +86,8 @@ Ce que LLM-Shield transmet, conserve et pendant combien de temps, et ce que l'en
 
 | Commande | Action |
 |---|---|
-| `make check` | `ruff`, `mypy --strict`, `pytest` (couverture ≥ 85 %), typecheck, tests et build du front |
-| `make smoke` | Lance le vrai serveur en production devant un faux fournisseur et joue les 23 scénarios |
+| `make check` (Windows : `python scripts/check.py`) | `ruff`, `mypy --strict`, `pytest` (couverture ≥ 85 %), typecheck, tests et build du front |
+| `make smoke` (Windows : `python scripts/smoke.py`) | Lance le vrai serveur en production devant un faux fournisseur et joue les 30 scénarios |
 | `make fetch-model` | Télécharge le modèle livré et vérifie ses SHA-256 |
 | `make dataset` / `make train` / `make evaluate` | Reconstruit les données, réentraîne et réévalue le modèle (`.venv-train`, torch CUDA) |
 | `make redteam` | Banc red-team et étude d'ablation, rapport dans `reports/` |
