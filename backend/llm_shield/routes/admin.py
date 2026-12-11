@@ -7,11 +7,11 @@ import json
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from llm_shield.config import Settings
 from llm_shield.firewall import FirewallEngine
+from llm_shield.metrics import ShieldMetrics
 from llm_shield.policy import ShieldPolicy, load_policy
 from llm_shield.storage.audit import AuditEvent, AuditStats, AuditStore, Decision
 
@@ -31,8 +31,13 @@ def build_admin_router(
         offset: Annotated[int, Query(ge=0)] = 0,
         decision: Annotated[Decision | None, Query()] = None,
         search: Annotated[str | None, Query(max_length=120)] = None,
+        would_block: Annotated[bool | None, Query()] = None,
     ) -> list[AuditEvent]:
-        return await asyncio.to_thread(audit_store.list_events, limit, offset, decision, search)
+        # would_block=true: what enforce mode would have blocked (requests or responses let
+        # through in audit mode).
+        return await asyncio.to_thread(
+            audit_store.list_events, limit, offset, decision, search, would_block
+        )
 
     @router.get("/api/v1/stats")
     async def get_stats() -> AuditStats:
@@ -51,6 +56,7 @@ def build_admin_router(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid policy file: {exc}") from exc
         engine.policy = reloaded
+        engine.clear_verdict_cache()
         return {"reloaded": True, "version": reloaded.version, "mode": reloaded.mode}
 
     @router.get("/api/v1/redteam/latest")
@@ -61,23 +67,11 @@ def build_admin_router(
         return {"available": True, **data}
 
     @router.get("/metrics")
-    async def prometheus_metrics() -> PlainTextResponse:
-        stats = await asyncio.to_thread(audit_store.stats)
-        lines = [
-            "# HELP llm_shield_requests_total Total requests inspected by LLM-Shield",
-            "# TYPE llm_shield_requests_total counter",
-            f'llm_shield_requests_total{{decision="allow"}} {stats.allowed_requests}',
-            f'llm_shield_requests_total{{decision="mask"}} {stats.masked_requests}',
-            f'llm_shield_requests_total{{decision="block"}} {stats.blocked_requests}',
-            f'llm_shield_requests_total{{decision="log"}} {stats.logged_requests}',
-            "# HELP llm_shield_output_blocked_total Total upstream outputs blocked by OutputGuard",
-            "# TYPE llm_shield_output_blocked_total counter",
-            f"llm_shield_output_blocked_total {stats.output_blocked_requests}",
-            "# HELP llm_shield_latency_p95_ms 95th percentile firewall inspection latency in ms",
-            "# TYPE llm_shield_latency_p95_ms gauge",
-            f"llm_shield_latency_p95_ms {stats.p95_latency_ms}",
-            "",
-        ]
-        return PlainTextResponse("\n".join(lines), media_type="text/plain; version=0.0.4")
+    async def prometheus_metrics(request: Request) -> Response:
+        # Counters are kept by ShieldMetrics (see llm_shield.metrics), not rebuilt from the
+        # audit table: the table is purged, the counters must never decrease.
+        metrics: ShieldMetrics = request.app.state.metrics
+        body, content_type = await asyncio.to_thread(metrics.render)
+        return Response(content=body, media_type=content_type)
 
     return router

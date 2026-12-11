@@ -4,71 +4,55 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from upstream_fakes import FakeUpstream, fixed_reply, stream_of_text
 
 from llm_shield.config import Settings
-from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE
+from llm_shield.detectors.output_guard import BLOCKED_OUTPUT_MESSAGE, OutputGuard
 from llm_shield.detectors.pii import PIIMasker
-from llm_shield.firewall import StreamingUnmasker
+from llm_shield.firewall import SafeStreamProcessor
 from llm_shield.main import create_app
-from llm_shield.providers import ChatMessage
+from llm_shield.policy import OutputPolicy
 
 VALID_IBAN = "FR76 3000 6000 0112 3456 7890 189"
 SYNTHETIC_API_KEY = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
 
 
-class _CapturingProvider:
-    """Test double that records the exact sanitized messages sent upstream."""
+class _CapturingProvider(FakeUpstream):
+    """OpenAI-format fake upstream that records the exact sanitized messages sent upstream."""
 
     def __init__(self, reply_override: str | None = None) -> None:
-        self.received_messages: list[list[ChatMessage]] = []
-        self._reply_override = reply_override
+        if reply_override is None:
+            super().__init__()
+        else:
+            super().__init__(
+                completion=fixed_reply(reply_override), stream=stream_of_text(reply_override)
+            )
 
-    async def complete(
-        self,
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> str:
-        _ = (max_tokens, temperature, top_p)
-        self.received_messages.append(messages)
-        if self._reply_override is not None:
-            return self._reply_override
-        return f"OK ({model}) reçu : {messages[-1].content}"
-
-    async def stream(
-        self,
-        model: str,
-        messages: list[ChatMessage],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> AsyncIterator[str]:
-        _ = (max_tokens, temperature, top_p)
-        self.received_messages.append(messages)
-        text = self._reply_override or f"Stream reçu : {messages[-1].content}"
-        for idx in range(0, len(text), 4):
-            yield text[idx : idx + 4]
+    @property
+    def received_messages(self) -> list[list[dict[str, Any]]]:
+        return [body["messages"] for body in self.requests]
 
 
-def _make_settings(tmp_path: Path, api_key: str = "") -> Settings:
+def _make_settings(
+    tmp_path: Path, api_key: str = "", audit_store_preview: bool = False
+) -> Settings:
     return Settings(
         provider="mock",
         db_path=tmp_path / "audit.db",
         api_key=SecretStr(api_key),
+        audit_store_preview=audit_store_preview,
     )
 
 
 def test_streaming_unmasker_handles_split_placeholders() -> None:
     masker = PIIMasker()
     masker.mask("Contact alice@example.fr")
-    unmasker = StreamingUnmasker(masker, enabled=True)
+    unmasker = SafeStreamProcessor(OutputGuard(), OutputPolicy(), masker)
 
     chunks = ["Bonjour ", "[EMA", "IL_1]", " bienvenue !"]
     emitted = "".join(unmasker.feed(c) for c in chunks) + unmasker.flush()
@@ -79,8 +63,8 @@ def test_openai_proxy_masks_upstream_unmasks_response_and_never_logs_raw_pii(
     tmp_path: Path,
 ) -> None:
     capture = _CapturingProvider()
-    cfg = _make_settings(tmp_path)
-    client = TestClient(create_app(settings=cfg, provider=capture))
+    cfg = _make_settings(tmp_path, audit_store_preview=True)
+    client = TestClient(create_app(settings=cfg, provider=capture.provider()))
 
     response = client.post(
         "/v1/chat/completions",
@@ -98,7 +82,7 @@ def test_openai_proxy_masks_upstream_unmasks_response_and_never_logs_raw_pii(
     body = response.json()
 
     # Upstream never received raw email or IBAN.
-    upstream_text = capture.received_messages[0][0].content
+    upstream_text = capture.received_messages[0][0]["content"]
     assert "alice@example.fr" not in upstream_text
     assert VALID_IBAN not in upstream_text
     assert "[EMAIL_1]" in upstream_text
@@ -122,7 +106,7 @@ def test_openai_proxy_masks_upstream_unmasks_response_and_never_logs_raw_pii(
 
 def test_openai_proxy_sse_streaming_unmasks_split_chunks(tmp_path: Path) -> None:
     capture = _CapturingProvider()
-    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=capture))
+    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=capture.provider()))
 
     with client.stream(
         "POST",
@@ -157,7 +141,7 @@ def test_openai_proxy_sse_streaming_unmasks_split_chunks(tmp_path: Path) -> None
 def test_openai_proxy_blocks_prompt_injection_and_api_key_without_logging_secret(
     tmp_path: Path,
 ) -> None:
-    cfg = _make_settings(tmp_path)
+    cfg = _make_settings(tmp_path, audit_store_preview=True)
     client = TestClient(create_app(settings=cfg))
 
     inj_resp = client.post(
@@ -197,7 +181,7 @@ def test_openai_proxy_blocks_prompt_injection_and_api_key_without_logging_secret
 
 def test_output_guard_blocks_leaked_secret_from_upstream(tmp_path: Path) -> None:
     leaky = _CapturingProvider(reply_override=f"Voici le secret : {SYNTHETIC_API_KEY}")
-    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=leaky))
+    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=leaky.provider()))
 
     resp = client.post(
         "/v1/chat/completions",
@@ -262,7 +246,7 @@ def test_output_guard_persists_output_blocked_and_prevents_partial_sse_secret_le
 ) -> None:
     leaky = _CapturingProvider(reply_override=f"Voici le secret interne : {SYNTHETIC_API_KEY}")
     cfg = _make_settings(tmp_path)
-    client = TestClient(create_app(settings=cfg, provider=leaky))
+    client = TestClient(create_app(settings=cfg, provider=leaky.provider()))
 
     # 1. Non-streaming marks output_blocked=True in SQLite.
     resp = client.post(
@@ -304,7 +288,7 @@ def test_output_guard_persists_output_blocked_and_prevents_partial_sse_secret_le
 
 def test_ollama_chat_ndjson_streaming_unmasks_pii(tmp_path: Path) -> None:
     capture = _CapturingProvider()
-    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=capture))
+    client = TestClient(create_app(settings=_make_settings(tmp_path), provider=capture.provider()))
 
     with client.stream(
         "POST",

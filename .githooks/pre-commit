@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-echo "[pre-commit] Running make check..."
-make check
+PY=.venv/bin/python; [ -x "$PY" ] || PY=.venv/Scripts/python
+echo "[pre-commit] scripts/check.py --backend-only"
+"$PY" scripts/check.py --backend-only

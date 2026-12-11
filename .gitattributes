@@ -1,0 +1,6 @@
+# The frozen test set is checked byte for byte against its SHA-256 manifest:
+# never convert its line endings.
+datasets/frozen_test.jsonl -text
+datasets/frozen_real_eval.jsonl -text
+# The hand-written suites are parsed line by line; keep them identical on every OS.
+datasets/manual/*.txt -text

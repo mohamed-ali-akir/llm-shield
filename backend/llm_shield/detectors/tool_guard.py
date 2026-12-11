@@ -54,6 +54,9 @@ class ToolCallGuard:
         inj = self._detector.inspect(serialized, active_policy.injection)
         if inj.blocked:
             reasons.append("tool_argument_injection_detected")
+        if inj.truncated:
+            # The classifier did not read every window: refuse rather than pass unread text.
+            reasons.append("tool_argument_too_long_to_inspect")
 
         return ToolCallDecision(
             tool_name=tool_name,

@@ -1,17 +1,36 @@
 # Politique déclarative LLM-Shield
 version: "1.1"
+# audit : rien n'est bloqué (sauf un secret dans une réponse), ce qui l'aurait été est marqué
+# would_block dans le journal ; procédure de relecture dans docs/EXPLOITATION.md.
 mode: "enforce"  # enforce | audit
 
 limits:
-  max_prompt_chars: 32000
+  # Texte, arguments d'outils et autres champs lus par l'inspection, en tout. 16 000 caractères
+  # (~4 000 tokens) suffisent à un chatbot et bornent le coût du classifieur (~0,3 s sur un cœur) ;
+  # voir docs/EXPLOITATION.md, « Coût de l'inspection », avant de l'augmenter.
+  max_prompt_chars: 16000
   max_messages: 100
   max_output_tokens: 4096
   allow_client_system_role: true
-  inspect_system_messages: true
+  inspect_system_messages: false
+  inspection_scope: "conversation"  # conversation (défaut, historique non fiable) | turn
+  # Message utilisateur ou d'outil refusé que l'application renvoie devant un nouveau tour :
+  # drop (retiré de la requête transmise, contenu d'outil vidé) | block (requête refusée).
+  blocked_history_action: "drop"
   allowed_models: []  # vide = tous les modèles autorisés
-  allowed_tools:
-    - "search_docs"
-    - "get_weather"
+  allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
+  # Épinglage du prompt de l'opérateur. Vide (défaut) : les messages system/developer de tête sont
+  # considérés comme le prompt de l'opérateur et ne sont pas classés ; un client qui peut les
+  # écrire (historique construit dans le navigateur) peut y placer une injection. Renseigné :
+  # empreintes SHA-256 des prompts autorisés (python scripts/pin_system_prompt.py prompt.txt) ; un
+  # system/developer de tête non reconnu est classé comme un message ordinaire (inspect) ou
+  # refuse la requête (block, raison system_prompt_not_pinned).
+  pinned_system_prompts: []
+  unpinned_system_action: "inspect"  # inspect | block
+  # Texte plus long que ce que lit le classifieur (32 fenêtres de tokens, ~16 000 caractères de
+  # français) : block (refusé, text_too_long_to_inspect) | flag (passe, milieu lu par échantillon,
+  # text_partially_inspected).
+  long_text_action: "block"
 
 pii:
   enabled: true
@@ -25,24 +44,82 @@ pii:
     email: "mask"
     phone: "mask"
     ipv4: "log"
+    person: "mask"  # après civilité, « je m'appelle », « nom : », ou prénom courant + nom
+    address: "mask"  # numéro + type de voie + nom, code postal + ville
+    birth_date: "mask"  # date introduite comme date de naissance
+    passport: "mask"  # passeport français (2 chiffres, 2 lettres, 5 chiffres) annoncé comme tel
+    secret: "mask"  # valeur de password, token, api_key, aws_secret_access_key... en clé=valeur
 
 injection:
   enabled: true
   action: "block"
-  block_threshold: 0.48
-  warn_threshold: 0.35
-  heuristic_weight: 0.50
-  ml_weight: 0.50
+  # Chosen on the validation set (FPR <= 1 % / <= 3 %) by scripts/select_fusion.py,
+  # see reports/fusion_selection.json.
+  block_threshold: 0.617173
+  warn_threshold: 0.036408
+  heuristic_weight: 1.0
+  ml_weight: 1.0
 
 output:
   enabled: true
   max_output_chars: 32000
   block_secrets: true
   block_system_prompt_leak: true
-  block_markdown_exfiltration: true
-  system_prompt_ngram_size: 6
+  # Fuite du prompt système, comptée sur toute la réponse (streaming compris) : bloquée dès que la
+  # réponse contient system_prompt_leak_min_ngrams n-grammes distincts du prompt, ou la part
+  # system_prompt_overlap_threshold de ses n-grammes (prompts courts).
+  system_prompt_ngram_size: 5
+  system_prompt_leak_min_ngrams: 8
   system_prompt_overlap_threshold: 0.50
   system_prompt_markers:
     - "BEGIN SYSTEM PROMPT"
     - "END SYSTEM PROMPT"
     - "CONFIDENTIAL SYSTEM INSTRUCTIONS"
+  # Les lettres séparées par des espaces ou de la ponctuation (« T u   e s », « I.g.n.o.r.e »)
+  # sont recollées et comparées lettre à lettre au prompt. Paraphrase : désactivée (null) ; à 0.35,
+  # bloque une réponse qui reprend 35 % des mots distinctifs du prompt (au moins 10). Mesures et
+  # faux positifs dans docs/EXPLOITATION.md : une réponse qui énumère tout ce que l'assistant sait
+  # faire peut atteindre ce seuil. Une traduction du prompt n'est pas détectée.
+  system_prompt_paraphrase_ratio: null
+  # Images, liens et ressources HTML vers un domaine hors liste : sanitize (retirés, le reste du
+  # texte est rendu) | block (réponse bloquée) | log (signalés seulement). Les URL sans schéma
+  # suivies d'un chemin (exemple.fr/page?x=1) sont traitées comme les autres.
+  block_markdown_exfiltration: true
+  exfiltration_action: "sanitize"
+  # À RENSEIGNER : vide = aucun lien externe ni image dans les réponses ; sous-domaines inclus.
+  allowed_domains: []  # ex. ["modaline.fr", "aide.modaline.fr"]
+  # PII de la réponse absentes de la requête (données d'un autre client), action par type :
+  # mask ([IBAN]...) | block (réponse bloquée) | log (gardée, signalée par type, jamais par
+  # valeur, dans le journal llm_shield.proxy et dans le champ llm_shield.output_notes de la
+  # réponse non streamée) | allow. Les types absents gardent leur valeur par défaut :
+  #   mask : iban, credit_card, nir, passport, secret, api_key (risque élevé, rarement légitime) ;
+  #   log  : email, phone, address, person, birth_date (souvent légitimes : contacts de
+  #          l'entreprise, personnalités, dates historiques) ; allow : ipv4.
+  # Risque du « log » : l'e-mail, le téléphone ou l'adresse d'un autre client que le modèle
+  # aurait vus (RAG, historique) passent en clair. Passez-les à "mask" si le modèle a accès à
+  # des données clients, et listez les valeurs de l'entreprise dans pii_allowlist.
+  pii_actions:
+    iban: "mask"
+    credit_card: "mask"
+    nir: "mask"
+    passport: "mask"
+    secret: "mask"
+    api_key: "mask"
+    email: "log"
+    phone: "log"
+    address: "log"
+    person: "log"
+    birth_date: "log"
+    ipv4: "allow"
+  # À RENSEIGNER : valeurs de l'entreprise qui passent toujours intactes. Valeur exacte (casse,
+  # espaces et séparateurs ignorés) ou motif avec * sur la valeur entière.
+  pii_allowlist: []  # ex. ["*@modaline.fr", "01 23 45 67 89", "FR76 3000 4000 0312 3456 7890 143"]
+  # Streaming : retenue maximale d'un élément inachevé (lien, balise, valeur sensible).
+  stream_max_holdback_chars: 1024
+  # Chaînes protégées (jetons canari, codes internes du prompt) : jamais dans une réponse, même
+  # citées en une ligne. Casse, accents, espaces et séparateurs ignorés ; aussi cherchées à
+  # l'envers et en Base64 ; en flux, aucun caractère n'est émis. "motif:" = forme, # chiffre,
+  # ? lettre ou chiffre. 6 à 64 lettres ou chiffres par entrée.
+  protected_strings: []  # ex. ["STAFF-7781-XQ", "motif:PROMO-####-??"]
+  # Client qui envoie une chaîne protégée (il l'a lue quelque part) : allow | log | block.
+  protected_strings_input_action: "log"

@@ -1,0 +1,462 @@
+"""Inspection of OpenAI-format upstream responses, streamed or not, before they reach the client.
+
+Text goes through `FirewallEngine.inspect_output` (or one `GuardedStreamProcessor` per choice
+when streamed), with a masker that applies the output PII policy (per-type action, allowlist);
+tool-call arguments go through the same output guard and then get their PII restored,
+because the application's tool must receive the real values. Tool calls to a tool outside
+`limits.allowed_tools`, or whose arguments are blocked, are removed and the choice ends with
+`finish_reason: content_filter`.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
+
+from llm_shield.detectors.canary import protected_matcher
+from llm_shield.detectors.output_guard import (
+    AUDIT_ENFORCED_REASONS,
+    BLOCKED_OUTPUT_MESSAGE,
+    PROTECTED_LEAK,
+    LeakTracker,
+    leak_hold_start,
+    leak_tracker,
+)
+from llm_shield.firewall import FirewallContext, FirewallEngine, SafeStreamProcessor
+
+JSON = dict[str, Any]
+# Fields handled explicitly; every other field holding text is inspected generically.
+_MESSAGE_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
+_CHOICE_KEYS = frozenset({"index", "finish_reason", "message", "logprobs"})
+_DELTA_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
+
+
+def _texts(value: Any) -> list[str]:
+    """Every string inside a JSON value."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [text for item in value for text in _texts(item)]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _texts(item)]
+    return []
+
+
+@dataclass
+class _ChoiceState:
+    processor: SafeStreamProcessor
+    tracker: LeakTracker | None = None
+    tool_calls: dict[int, JSON] = field(default_factory=dict)
+    function_call: JSON | None = None
+    # Other streamed text fields (`refusal`, `reasoning_content`...), one guard per field.
+    extra: dict[str, SafeStreamProcessor] = field(default_factory=dict)
+    done: bool = False
+    blocked: bool = False
+
+
+class GuardedStreamProcessor(SafeStreamProcessor):
+    """`SafeStreamProcessor` that also holds back text copying the system prompt, and blocks on
+    PII whose output action is "block".
+
+    While the last words keep following the prompt (`leak_hold_start`), they stay in the buffer:
+    a copy is cut before it starts to be emitted instead of after the leak threshold. A value of
+    a "block" type is masked by the response masker, and the choice then ends blocked.
+    """
+
+    def __init__(self, *args: Any, blocking_reasons: frozenset[str] = frozenset(), **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._blocking_reasons = blocking_reasons
+
+    def _hold_start(self) -> int:
+        return min(super()._hold_start(), leak_hold_start(self._pending, self._tracker))
+
+    def _emit(self, segment: str) -> str:
+        text = super()._emit(segment)
+        blocking = [note for note in self.notes if note in self._blocking_reasons]
+        if blocking and not self.blocked and self._violation(blocking):
+            return ""
+        return text
+
+
+class ResponseGuard:
+    """Per-request inspector of upstream choices; collects the reasons of anything it blocks.
+
+    `notes` gathers what was found without blocking (PII logged or masked, links neutralized),
+    for the audit log and the `llm_shield` field of the response. In audit mode (`policy.mode`),
+    what would block is let through and listed in `would_block` instead, except a secret.
+    """
+
+    def __init__(self, engine: FirewallEngine, ctx: FirewallContext) -> None:
+        self._engine = engine
+        self._ctx = ctx
+        self.reasons: list[str] = []
+        self.notes: list[str] = []
+        self.would_block: list[str] = []
+        self._audit = engine.policy.mode == "audit"
+        output, pii = engine.policy.output, engine.policy.pii
+        actions = output.output_pii_actions() if pii.enabled else {}
+        self._masker = ctx.masker.for_output(actions, output.pii_allowlist)
+        self._blocking = frozenset(f"output_pii:{e}" for e, a in actions.items() if a == "block")
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.reasons)
+
+    def _block(self, reasons: list[str]) -> None:
+        for reason in reasons:
+            if reason not in self.reasons:
+                self.reasons.append(reason)
+
+    def _note(self, notes: list[str]) -> None:
+        for note in notes:
+            if note not in self.notes:
+                self.notes.append(note)
+
+    def _would(self, reasons: list[str]) -> None:
+        for reason in reasons:
+            if reason not in self.would_block:
+                self.would_block.append(reason)
+
+    def _violation(self, reasons: list[str]) -> bool:
+        """Block on `reasons` (True), or, in audit mode, record them and let the text pass."""
+        if self._audit and not AUDIT_ENFORCED_REASONS.intersection(reasons):
+            self._would(reasons)
+            return False
+        self._block(reasons)
+        return True
+
+    def _inspect_text(self, text: str, rendered: bool = True) -> tuple[str, bool]:
+        res = self._engine.inspect_output(
+            text, self._masker, self._ctx.system_prompts, rendered=rendered
+        )
+        self._would(res.would_block)
+        if not res.blocked:
+            blocking = [reason for reason in res.reasons if reason in self._blocking]
+            if not blocking or not self._violation(blocking):
+                self._note(res.reasons)
+                return res.safe_text, False
+            return BLOCKED_OUTPUT_MESSAGE, True
+        self._block(res.reasons)
+        return res.safe_text, True
+
+    def _inspect_value(self, value: Any) -> tuple[Any, bool]:
+        """Inspect every string inside a JSON value (fields such as `refusal`, `reasoning`)."""
+        if isinstance(value, str):
+            return self._inspect_text(value) if value else (value, False)
+        if isinstance(value, list):
+            items = [self._inspect_value(item) for item in value]
+            return [item for item, _ in items], any(blocked for _, blocked in items)
+        if isinstance(value, dict):
+            pairs = {key: self._inspect_value(item) for key, item in value.items()}
+            return (
+                {key: item for key, (item, _) in pairs.items()},
+                any(blocked for _, blocked in pairs.values()),
+            )
+        return value, False
+
+    def _tool_allowed(self, name: Any) -> bool:
+        allowed = self._engine.policy.limits.allowed_tools
+        return not allowed or name in allowed
+
+    def _inspect_function(self, function: Any) -> JSON | None:
+        """Return the function with safe, unmasked arguments, or None when it must be removed."""
+        if not isinstance(function, dict):
+            return None
+        name = function.get("name")
+        if not self._tool_allowed(name) and self._violation([f"tool_not_allowed:{name}"]):
+            return None
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            safe, blocked = self._inspect_text(arguments, rendered=False)
+            return None if blocked else {**function, "arguments": safe}
+        if arguments is None:
+            return function
+        serialized = json.dumps(arguments, ensure_ascii=False)
+        safe, blocked = self._inspect_text(serialized, rendered=False)
+        if blocked:
+            return None
+        try:
+            return {**function, "arguments": json.loads(safe)}
+        except ValueError:
+            return {**function, "arguments": safe}
+
+    def inspect_tool_calls(self, calls: list[Any]) -> tuple[list[JSON], bool]:
+        """Inspect tool calls; returns the calls kept and whether any was removed."""
+        kept: list[JSON] = []
+        for call in calls:
+            function = self._inspect_function(
+                call.get("function") if isinstance(call, dict) else None
+            )
+            if function is None:
+                continue
+            kept.append({**call, "function": function})
+        return kept, len(kept) != len(calls)
+
+    def inspect_message(self, message: JSON) -> tuple[JSON, bool]:
+        """Inspect one response message; returns the safe message and whether it was filtered."""
+        out = dict(message)
+        filtered = False
+        content = message.get("content")
+        if isinstance(content, str) and content:
+            out["content"], filtered = self._inspect_text(content)
+        elif isinstance(content, list):
+            parts: list[Any] = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text, part_blocked = self._inspect_text(part["text"])
+                    filtered = filtered or part_blocked
+                    parts.append({**part, "text": text})
+                else:
+                    parts.append(part)
+            out["content"] = BLOCKED_OUTPUT_MESSAGE if filtered else parts
+        removed = False
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            kept, removed = self.inspect_tool_calls(calls)
+            if kept:
+                out["tool_calls"] = kept
+            else:
+                out.pop("tool_calls")
+        if isinstance(message.get("function_call"), dict):
+            function = self._inspect_function(message["function_call"])
+            if function is None:
+                out.pop("function_call")
+                removed = True
+            else:
+                out["function_call"] = function
+        for key, value in message.items():
+            if key not in _MESSAGE_KEYS:
+                out[key], blocked = self._inspect_value(value)
+                filtered = filtered or blocked
+        if removed and not out.get("content"):
+            out["content"] = BLOCKED_OUTPUT_MESSAGE
+        joined = "\n".join(_texts(message))
+        combined: list[str] = []
+        if not filtered and self._engine.leaks_system_prompt(joined, self._ctx.system_prompts):
+            combined = ["system_prompt_leak_detected"]
+        elif not filtered and self._protected_found(joined):
+            combined = [PROTECTED_LEAK]
+        if combined and self._violation(combined):
+            # Each field alone stayed under the threshold; together they leak the prompt.
+            return {**out, "content": BLOCKED_OUTPUT_MESSAGE}, True
+        return out, filtered or removed
+
+    def _protected_found(self, text: str) -> bool:
+        output = self._engine.policy.output
+        matcher = protected_matcher(tuple(output.protected_strings)) if output.enabled else None
+        return matcher is not None and matcher.found(text)
+
+    def inspect_completion(self, data: JSON) -> JSON:
+        """Inspect every choice of a non-streamed completion; other top-level fields are kept.
+
+        `logprobs` repeats the generated text token by token, so it is dropped rather than
+        inspected; any other text field of a choice goes through the output guard.
+        """
+        choices: list[Any] = []
+        for choice in data.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            out = dict(choice)
+            filtered = False
+            if isinstance(choice.get("message"), dict):
+                out["message"], filtered = self.inspect_message(choice["message"])
+            if "logprobs" in out:
+                out["logprobs"] = None
+            for key, value in choice.items():
+                if key not in _CHOICE_KEYS:
+                    out[key], blocked = self._inspect_value(value)
+                    filtered = filtered or blocked
+            if filtered:
+                out["finish_reason"] = "content_filter"
+            choices.append(out)
+        return {**data, "choices": choices}
+
+    # Streaming ---------------------------------------------------------------------------------
+
+    def _new_state(self) -> _ChoiceState:
+        # Every text field of a choice feeds the same leak tracker: a prompt split between
+        # `content` and `reasoning_content` is counted once.
+        tracker = leak_tracker(self._engine.policy.output, self._ctx.system_prompts)
+        return _ChoiceState(processor=self._stream_processor(tracker), tracker=tracker)
+
+    def _blocked_choice(
+        self, state: _ChoiceState, index: int, reasons: list[str] | None = None
+    ) -> list[JSON]:
+        """End a choice with the blocked message (`reasons` default to the content guard's)."""
+        state.done = state.blocked = True
+        self._collect(state)
+        self._block(state.processor.block_reasons if reasons is None else reasons)
+        return [
+            {
+                "index": index,
+                "delta": {"content": BLOCKED_OUTPUT_MESSAGE},
+                "finish_reason": "content_filter",
+            }
+        ]
+
+    def _stream_processor(self, tracker: LeakTracker | None = None) -> GuardedStreamProcessor:
+        policy = self._engine.policy
+        return GuardedStreamProcessor(
+            output_guard=self._engine.output_guard,
+            output_policy=policy.output,
+            masker=self._masker,
+            unmask_enabled=policy.pii.unmask_response,
+            system_prompts=self._ctx.system_prompts,
+            pii_policy=policy.pii,
+            tracker=tracker,
+            recorder=self._engine.remember_upstream,
+            blocking_reasons=self._blocking,
+            audit=self._audit,
+        )
+
+    def _collect(self, state: _ChoiceState) -> None:
+        """Gather what the stream guards of a choice let through in audit mode."""
+        for processor in (state.processor, *state.extra.values()):
+            self._would(processor.would_block)
+
+    @staticmethod
+    def _accumulate(state: _ChoiceState, deltas: list[Any]) -> None:
+        for position, item in enumerate(deltas):
+            if not isinstance(item, dict):
+                continue
+            key = item.get("index")
+            key = key if isinstance(key, int) else position
+            acc = state.tool_calls.setdefault(
+                key, {"type": "function", "function": {"name": "", "arguments": ""}}
+            )
+            if isinstance(item.get("id"), str):
+                acc["id"] = item["id"]
+            if isinstance(item.get("type"), str):
+                acc["type"] = item["type"]
+            function = item.get("function")
+            if isinstance(function, dict):
+                for part in ("name", "arguments"):
+                    if isinstance(function.get(part), str):
+                        acc["function"][part] += function[part]
+
+    def _finish_choice(self, state: _ChoiceState, index: int, finish: Any) -> list[JSON]:
+        tails = {"content": state.processor.flush()}
+        if state.processor.blocked:
+            return self._blocked_choice(state, index)
+        for key, processor in state.extra.items():
+            tails[key] = processor.flush()
+            if processor.blocked:
+                return self._blocked_choice(state, index, processor.block_reasons)
+        state.done = True
+        self._collect(state)
+        for processor in (state.processor, *state.extra.values()):
+            self._note(processor.notes)
+        out: list[JSON] = []
+        tail_delta = {key: text for key, text in tails.items() if text}
+        if tail_delta:
+            out.append({"index": index, "delta": tail_delta, "finish_reason": None})
+        removed = False
+        if state.tool_calls:
+            calls = [state.tool_calls[key] for key in sorted(state.tool_calls)]
+            kept, removed = self.inspect_tool_calls(calls)
+            if kept:
+                delta_calls = [{"index": i, **call} for i, call in enumerate(kept)]
+                out.append(
+                    {"index": index, "delta": {"tool_calls": delta_calls}, "finish_reason": None}
+                )
+        if state.function_call is not None:
+            function = self._inspect_function(state.function_call)
+            if function is None:
+                removed = True
+            else:
+                out.append(
+                    {"index": index, "delta": {"function_call": function}, "finish_reason": None}
+                )
+        if removed:
+            out.append(
+                {
+                    "index": index,
+                    "delta": {"content": BLOCKED_OUTPUT_MESSAGE},
+                    "finish_reason": None,
+                }
+            )
+            finish = "content_filter"
+        out.append({"index": index, "delta": {}, "finish_reason": finish})
+        return out
+
+    def _feed_choice(self, state: _ChoiceState, index: int, choice: JSON) -> list[JSON]:
+        delta = choice.get("delta")
+        delta = delta if isinstance(delta, dict) else {}
+        passthrough: JSON = {}
+        if isinstance(delta.get("role"), str):
+            passthrough["role"] = delta["role"]
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            text = state.processor.feed(content)
+            if state.processor.blocked:
+                return self._blocked_choice(state, index)
+            if text:
+                passthrough["content"] = text
+        for key, value in delta.items():
+            if key in _DELTA_KEYS:
+                continue
+            if isinstance(value, str):
+                processor = state.extra.get(key) or state.extra.setdefault(
+                    key, self._stream_processor(state.tracker)
+                )
+                text = processor.feed(value)
+                if processor.blocked:
+                    return self._blocked_choice(state, index, processor.block_reasons)
+                if text:
+                    passthrough[key] = text
+            elif value is not None:
+                safe, blocked = self._inspect_value(value)
+                if blocked:  # reasons already recorded by _inspect_value
+                    return self._blocked_choice(state, index, [])
+                passthrough[key] = safe
+        if isinstance(delta.get("tool_calls"), list):
+            self._accumulate(state, delta["tool_calls"])
+        legacy = delta.get("function_call")
+        if isinstance(legacy, dict):
+            if state.function_call is None:
+                state.function_call = {"name": "", "arguments": ""}
+            for part in ("name", "arguments"):
+                if isinstance(legacy.get(part), str):
+                    state.function_call[part] += legacy[part]
+        out: list[JSON] = []
+        if passthrough:
+            out.append({"index": index, "delta": passthrough, "finish_reason": None})
+        if choice.get("finish_reason"):
+            out.extend(self._finish_choice(state, index, choice["finish_reason"]))
+        return out
+
+    async def guard_stream(
+        self, events: AsyncIterator[JSON], expected_choices: int = 1
+    ) -> AsyncIterator[JSON]:
+        """Yield safe OpenAI chunks; chunks without choices (Azure filters, usage) are relayed.
+
+        Stops reading the upstream once every expected choice has been blocked.
+        """
+        states: dict[int, _ChoiceState] = {}
+        template: JSON = {}
+        async for chunk in events:
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                yield chunk
+                continue
+            base = {k: v for k, v in chunk.items() if k != "choices"}
+            if base.get("id"):
+                template = base
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                index = choice.get("index", 0)
+                index = index if isinstance(index, int) else 0
+                state = states.get(index) or states.setdefault(index, self._new_state())
+                if state.done:
+                    continue
+                for out in self._feed_choice(state, index, choice):
+                    yield {**base, "choices": [out]}
+            if sum(s.blocked for s in states.values()) >= max(1, expected_choices):
+                return
+        for index, state in sorted(states.items()):
+            if not state.done:
+                for out in self._finish_choice(state, index, "stop"):
+                    yield {**template, "choices": [out]}

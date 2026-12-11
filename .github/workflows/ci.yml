@@ -13,13 +13,13 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -34,21 +34,43 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix frontend ci
 
-      - name: Train ONNX classifier and verify parity + SHA-256
-        run: make train
+      - name: Fetch the shipped injection model (pinned SHA-256)
+        run: .venv/bin/python scripts/fetch_model.py
 
       - name: Run full verification (lint, typecheck, tests, build)
-        run: make check
+        run: .venv/bin/python scripts/check.py
 
-      - name: Run Red-Teaming regression gates (bilingual + deepset)
+      - name: Run Red-Teaming regression gates (frozen test set)
         run: make redteam
 
       - name: Verify production Docker image builds
         run: docker build -t llm-shield:ci .
 
-      - name: Security dependency audits (informational)
-        continue-on-error: true
+      - name: Validate docker-compose.yml and start the production container
+        env:
+          LLM_SHIELD_PROVIDER: ollama
+          LLM_SHIELD_API_KEY: ci-proxy-key
+          LLM_SHIELD_ADMIN_API_KEY: ci-admin-key
+          LLM_SHIELD_IP_HASH_SALT: ci-salt-0123456789abcdef
+        run: |
+          docker compose config -q
+          docker run -d --name shield-ci -p 127.0.0.1:8001:8000 \
+            -e LLM_SHIELD_ENV=production -e LLM_SHIELD_PROVIDER \
+            -e LLM_SHIELD_API_KEY -e LLM_SHIELD_ADMIN_API_KEY -e LLM_SHIELD_IP_HASH_SALT \
+            -v shield-ci-data:/app/data --read-only --tmpfs /tmp llm-shield:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8001/health; then exit 0; fi
+            sleep 2
+          done
+          docker logs shield-ci
+          exit 1
+
+      - name: End-to-end smoke test against the real server
+        run: .venv/bin/python scripts/smoke.py
+
+      - name: Security dependency audits
         run: |
           .venv/bin/pip install pip-audit
-          .venv/bin/pip-audit -r <( .venv/bin/pip freeze ) || true
+          .venv/bin/pip-audit --skip-editable
+          .venv/bin/pip-audit --require-hashes -r backend/requirements.lock
           npm --prefix frontend audit --audit-level=high

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-shield"
-version = "0.6.0"
+dynamic = ["version"]
 description = "Open-source LLM firewall, reversible PII masker, ONNX prompt-injection detector, and Red-Teaming suite."
 requires-python = ">=3.12"
 dependencies = [
@@ -16,22 +16,34 @@ dependencies = [
     "pyyaml>=6.0.2",
     "numpy>=1.26.0",
     "onnxruntime>=1.19.0",
+    "prometheus-client>=0.20.0",
+    "tokenizers>=0.20.0",
 ]
 
 [project.optional-dependencies]
+redis = [
+    "redis>=5.0.0",
+]
+# Training venv (.venv-train): install torch with CUDA first, from the PyTorch index
+# (pip install torch --index-url https://download.pytorch.org/whl/cu124), then this extra.
 train = [
-    "scikit-learn>=1.5.0,<1.8.0",
-    "skl2onnx>=1.17.0",
+    "transformers>=4.44,<5",
+    "onnx>=1.17",
+    "onnxscript>=0.1",
+    "pyarrow>=17",
+    "lingua-language-detector>=2.0",
+    "sentencepiece>=0.2",
+    "accelerate>=1.0",
 ]
 dev = [
-    "scikit-learn>=1.5.0,<1.8.0",
-    "skl2onnx>=1.17.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=5.0.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
     "types-PyYAML>=6.0.12",
+    "redis>=5.0.0",
+    "fakeredis[lua]>=2.23.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -57,3 +69,6 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.setuptools.dynamic]
+version = {attr = "llm_shield.__version__"}

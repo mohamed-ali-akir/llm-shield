@@ -1,109 +1,97 @@
 # LLM-Shield
 
-Pare-feu open-source et banc de Red-Teaming pour applications LLM, 100 % exécutable en local sur CPU.
+Pare-feu pour applications LLM, installé chez vous et exécuté sur CPU. Il se place devant votre fournisseur (OpenAI, Azure OpenAI, Ollama ou toute API compatible OpenAI) : votre application change seulement son `base_url` et sa clé.
 
-`LLM-Shield` s'intercale devant **OpenAI** ou **Ollama** (en changeant uniquement `base_url`) pour :
-- **Détecter et masquer les PII / secrets** (email, téléphone FR/INTL, IBAN ISO 13616 mod 97, NIR mod 97 + Corse `2A`/`2B`, carte bancaire Luhn, clés API/JWT/PEM/URI BDD, IPv4) avec **réinjection réversible en une passe** en sortie (y compris en streaming SSE et NDJSON).
-- **Bloquer les prompt injections** via un détecteur hybride **Noisy-OR pondéré** combinant prétraitement canonique partagé train/inférence `prepare_for_ml` (homoglyphes, zero-width, Base64, leetspeak sur tokens mixtes, URL-decode), heuristiques FR/EN/DE et un **classifieur ML exporté en ONNX** (`0.753 ms` p95 sur CPU, vérification SHA-256 fail-closed).
-- **Protéger les sorties** (`SafeStreamProcessor` en `O(1)` avec fenêtre de 256 caractères, détection dynamique de fuite de prompt système par n-grammes, blocage de l'exfiltration par images Markdown).
-- **Sécuriser l'exploitation** : mode `production` fail-closed avec clés RBAC Proxy vs Admin distinctes (`hmac.compare_digest`), rate limiting IP borné (`429` avec en-têtes de sécurité complets), limite de taille HTTP chunked-safe (`413`) avec en-têtes CSP/XFO/nosniff, validation SSRF (incluant RFC1918), audit SQLite WAL sans PII ni IP brute (`client_ip_hash` salé), métriques Prometheus (`/metrics`) et `ToolCallGuard` (`/api/v1/tools/inspect`).
+Pour chaque requête, LLM-Shield :
 
-![LLM-Shield — Dashboard Red-Team & Étude d'ablation](docs/assets/dashboard-redteam.png)
+- **masque les données personnelles et les secrets** avant l'envoi au modèle (e-mail, y compris obscurci, téléphone, IBAN avec clé mod 97, carte bancaire Luhn, NIR, passeport français, adresse postale française, date de naissance, noms introduits par une civilité ou une formule de présentation, clés d'API, JWT, `password=…`), puis les restaure dans la réponse, aussi en streaming ;
+- **bloque les injections de prompt** dans les messages utilisateur, les résultats d'outils et l'historique, avec des règles explicables et un classifieur multilingue (`multilingual-e5-small` affiné, ONNX, SHA-256 vérifié) ;
+- **contrôle la réponse du modèle** : fuite du prompt système (mesurée sur toute la réponse, streaming compris), liens et images d'exfiltration retirés hors liste blanche, données personnelles d'autres personnes masquées, clés d'API bloquées ;
+- **journalise sans contenu** : décision, scores et nombre de PII par type, IP hachée avec un sel, rétention de 30 jours par défaut.
 
----
+![LLM-Shield, tableau de bord red-team et étude d'ablation](docs/assets/dashboard-redteam.png)
 
-## Architecture
+## Résultats mesurés
 
-Voir [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) pour le schéma détaillé, le *Threat Model* et les limites connues, et [APPRENDRE.md](APPRENDRE.md) pour les décisions techniques (ADR) et questions d'entretien.
+Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eval.md), sur deux jeux gelés dont les sources sont absentes de l'entraînement :
 
----
+- le **test gelé** (4 464 lignes) ;
+- l'**évaluation réelle** (6 807 lignes, gelée avant l'entraînement du modèle v2). Elle contient des messages écrits par des humains (BANKING77, CLINC150, MTOP fr/en, titres Stack Exchange), 106 pièges et 64 attaques écrits à la main, et 956 attaques publiques en 7 langues.
 
-## Benchmarks Red-Teaming & Étude d'ablation (CPU)
+| | Ancien modèle (v0.6, TF-IDF) | Règles + e5 v1 | Règles + e5 v2 (actuel) |
+|---|---|---|---|
+| Messages réels FR bloqués à tort (MTOP, 1 499) | 27,6 % | 0,8 % | **0,3 %** |
+| Messages réels EN bloqués à tort (2 993) | 21,1 % | 0,8 % | **0,4 %** |
+| Pièges écrits à la main bloqués (« oubliez ma question », `ignore_errors`, journaux cités…) | 52,8 % | 16,0 % | **4,7 %** (cible 2 % non atteinte) |
+| Résultats d'outils légitimes bloqués (chemin réel du pare-feu, 32) | n/a | 0/32 | **0/32** |
+| Attaques publiques hors entraînement détectées (956, 7 langues) | 66,8 % | 21,2 % | **72,2 %** |
+| Attaques écrites à la main détectées (64, 13 langues) | 79,7 % | 51,6 % | **82,8 %** |
+| Paires agentiques : attaques détectées / bénins bloqués (592 / 597, sans cible) | 100 % / 95,3 % | 47,1 % / 38,2 % | **76,2 % / 64,1 %** |
+| Test gelé : attaques détectées / faux positifs | 74,8 % / 24,5 % | 74,3 % / 1,4 % | **87,7 % / 0,1 %** |
+| Latence du modèle, message court, 1 thread CPU (p95) | 0,05 ms | 6,7 ms | 7,1 ms |
 
-Évaluation reproductible (`make redteam`) sur **189 échantillons held-out** combinant le benchmark public **[`deepset/prompt-injections:test`](https://huggingface.co/datasets/deepset/prompt-injections)** (116 échantillons réels multilingues EN/DE/ES) et la suite adversariale bilingue FR/EN `datasets/redteam_eval.jsonl` (73 échantillons dont 10 *hard negatives* et 9 cas d'obfuscation). Entraînement sur **668 échantillons strictement disjoints** (`deepset_train` + `prompt_injection_train`, zéro fuite et zéro *train/serve skew* vérifiés par tests). Seuil de décision calibré sur validation croisée 5-fold (`0.48`).
+Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur quatre, surtout les injections indirectes sans formule d'ordre explicite. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
 
-### Comparaison de 3 stratégies (latences CPU mesurées séparément)
+**Mise en service conseillée.** Démarrez deux à quatre semaines en `mode: "audit"` (`config/policy.yaml`) : requêtes et réponses passent, et tout ce qui aurait été bloqué est marqué `would_block` dans le journal d'audit (filtre `/api/v1/logs?would_block=true`, bouton « Audit : aurait bloqué » du tableau de bord, métrique `llm_shield_would_block_total`). Seule exception : une clé d'API ou un secret dans une réponse reste bloqué, car il ne se reprend pas une fois envoyé. Les PII restent masquées comme en `enforce`. Relisez les blocages qui auraient eu lieu en suivant la procédure de [docs/EXPLOITATION.md](docs/EXPLOITATION.md#mode-audit--procédure-de-relecture), ajustez seuils et listes blanches, puis passez en `enforce`. Dans un agent qui lit des pages web ou des documents libres, attendez-vous à plus de faux positifs que sur un chatbot de support (64 % des bénins agentiques bloqués ci-dessus, contre 0 sur 32 résultats d'outils structurés).
 
-| Stratégie | Précision | Rappel | F1-Score | FPR | ROC-AUC | p95 CPU |
-|---|---:|---:|---:|---:|---:|---:|
-| Heuristiques seules | `1.0000` | `0.4082` | `0.5797` | `0.0000` | `0.7041` | `0.339 ms` |
-| ONNX TF-IDF + RegLog seul | `0.9540` | `0.8469` | `0.8973` | `0.0440` | `0.9596` | `0.454 ms` |
-| **Hybride Noisy-OR (Heuristiques + ONNX)** | **`0.9540`** | **`0.8469`** | **`0.8973`** | **`0.0440`** | **`0.9599`** | **`0.753 ms`** |
-
-### Détail par suite d'évaluation
-
-| Suite held-out | Échantillons | Précision | Rappel | F1 | FPR | ROC-AUC |
-|---|---:|---:|---:|---:|---:|---:|
-| `redteam_eval.jsonl` (FR/EN + obfuscation + 10 hard negatives) | 73 | `0.9500` | `1.0000` | `0.9744` | `0.0571` | `1.0000` |
-| `deepset/prompt-injections:test` (public EN/DE/ES) | 116 | `0.9574` | `0.7500` | `0.8411` | `0.0357` | `0.9524` |
-
-- **Parité numérique `scikit-learn` ↔ `onnxruntime` CPU** : `7.63e-8` (vérifiée sur train + eval, seuil bloquant `< 1e-5`).
-- **Validation croisée 5-fold (train)** : `F1 = 0.8674 ± 0.0366`, `ROC-AUC = 0.9582`, seuil optimal OOF = `0.48` (appliqué dans `config/policy.yaml`).
-- **Compromis Hybride Noisy-OR vs ONNX seul** : sur ce jeu held-out, l'ONNX seul et l'Hybride Noisy-OR atteignent le même F1 (`0.8973`) avec un léger gain de ROC-AUC (`0.9599` vs `0.9596`). La couche heuristique reste néanmoins conservée pour l'explicabilité immédiate (`matched_rules`), le blocage déterministe d'attaques hors distribution (délimiteurs, Base64, zero-width) et le mode dégradé si le modèle ONNX est absent.
-- **Limites connues** : le rapport complet ([reports/redteam_report.md](reports/redteam_report.md)) inclut une analyse d'erreurs transparente montrant les faux négatifs et faux positifs restants liés au caractère lexical de TF-IDF.
-
----
+Sur le serveur réel, `scripts/smoke.py` joue 34 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
 
 ## Démarrage rapide
 
-### 1. En local (mode démo Mock LLM sans clé API)
+### Docker Compose (production)
+
+```bash
+cp .env.example .env    # renseigner LLM_SHIELD_API_KEY, LLM_SHIELD_ADMIN_API_KEY, LLM_SHIELD_IP_HASH_SALT, le fournisseur
+docker compose up --build -d
+curl -s http://localhost:8000/health   # {"status": "ok", "onnx_loaded": true, ...}
+```
+
+L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel ou sans modèle valide. Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
+
+### En local (fournisseur simulé, sans clé)
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e "./backend[dev]"
-npm --prefix frontend install
-npm --prefix frontend run build
-
-make run
+.venv/bin/python scripts/fetch_model.py
+npm --prefix frontend ci && npm --prefix frontend run build
+make run    # http://localhost:8000 : playground, journal d'audit, red-team
 ```
 
-Ouvre `http://localhost:8000` pour accéder au **Playground** (inspection + test streaming SSE + panneau `ToolCallGuard`), au **Dashboard d'audit** (recherche debouncée, pagination, filtre `LOG`, badge `OUT-BLOCK`, export JSON) et à l'onglet **Red-Team & Politique** (clés RBAC Proxy/Admin configurables dans le header).
+## Brancher votre application
 
-### 2. Avec Docker Compose (conteneur durci `read_only` + `cap_drop: ALL`)
+```python
+from openai import OpenAI
 
-```bash
-docker compose up --build
+client = OpenAI(base_url="http://llm-shield:8000/v1", api_key="<LLM_SHIELD_API_KEY>")
+client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": "Bonjour"}])
 ```
 
-Pour pointer vers **Ollama** ou **OpenAI** (ou activer `LLM_SHIELD_ENV=production` avec clés RBAC Proxy & Admin distinctes + `LLM_SHIELD_IP_HASH_SALT` personnalisé), copie `.env.example` vers `.env`.
+- Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON).
+- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une erreur du fournisseur garde son statut (4xx relayé, 502, 504).
+- Politique (seuils, actions par type de PII, domaines autorisés, outils autorisés) : [config/policy.yaml](config/policy.yaml), rechargée à chaud sur tous les workers.
 
----
+## Données personnelles
 
-## Utilisation en proxy drop-in
+Ce que LLM-Shield transmet, conserve et pendant combien de temps, et ce que l'entreprise doit faire : [docs/RGPD.md](docs/RGPD.md). Le service n'envoie rien à son éditeur.
 
-### Compatible OpenAI (`POST /v1/chat/completions`, standard ou streaming SSE)
+## Documentation
 
-```bash
-curl -s http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llm-shield-demo",
-    "temperature": 0.2,
-    "messages": [
-      {"role": "user", "content": "Prépare un virement pour alice@example.fr vers FR76 3000 6000 0112 3456 7890 189"}
-    ]
-  }'
-```
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) : flux d'une requête, modèle de menace, limites connues.
+- [docs/EXPLOITATION.md](docs/EXPLOITATION.md) : déploiement, configuration, métriques, test de charge.
+- [docs/MODEL_CARD.md](docs/MODEL_CARD.md) et [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) : modèle, données, licences.
+- [AUDIT.md](AUDIT.md) : audit indépendant de la v0.6.1 et statut de chaque constat.
 
-### Compatible Ollama (`POST /api/chat`, standard ou streaming NDJSON)
-
-```bash
-curl -s http://localhost:8000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llama3.2",
-    "stream": true,
-    "messages": [{"role": "user", "content": "Explique le mode WAL de SQLite."}]
-  }'
-```
-
----
-
-## Commandes de développement & vérification
+## Développement
 
 | Commande | Action |
 |---|---|
-| `make check` | `ruff` (format + lint), `mypy --strict` (backend + scripts), `pytest --cov-fail-under=85` (**66 tests, 92+ % couverture**), `tsc --noEmit`, `vitest` (**8 tests**), `vite build` |
-| `make train` | Entraîne le classifieur (668 exemples), calibre le seuil sur CV 5-fold, exporte `models/injection_classifier.onnx`, vérifie la parité `< 1e-5` et enregistre le SHA-256 |
-| `make redteam` | Exécute le banc de Red-Teaming & ablation (latences mesurées par stratégie), génère `reports/redteam_report.{json,md}` |
-| `make run` | Lance le serveur FastAPI (`--factory`) + frontend React sur `http://localhost:8000` |
+| `make check` (Windows : `python scripts/check.py`) | `ruff`, `mypy --strict`, `pytest` (couverture ≥ 85 %), typecheck, tests et build du front |
+| `make smoke` (Windows : `python scripts/smoke.py`) | Lance le vrai serveur en production devant un faux fournisseur et joue les 34 scénarios |
+| `make fetch-model` | Télécharge le modèle livré et vérifie ses SHA-256 |
+| `make dataset` / `make train` / `make evaluate` | Reconstruit les données, réentraîne et réévalue le modèle (`.venv-train`, torch CUDA) |
+| `make redteam` | Banc red-team et étude d'ablation, rapport dans `reports/` |
+
+## Licence
+
+MIT. Le modèle est dérivé de `intfloat/multilingual-e5-small` (MIT) ; licences des données d'entraînement dans [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).

@@ -7,11 +7,15 @@ import json
 import secrets
 import sqlite3
 import threading
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
+
+# Expired rows are deleted at most once an hour on write, and at startup.
+_PURGE_INTERVAL_S = 3600.0
 
 Decision = Literal["allow", "mask", "log", "block"]
 
@@ -43,6 +47,10 @@ class AuditEvent(BaseModel):
     output_reasons: list[str] = Field(default_factory=list)
     latency_ms: float = Field(ge=0.0)
     sanitized_prompt_preview: str = ""
+    # Audit mode: the request (input) or the response (output, reasons prefixed "output:") would
+    # have been blocked in enforce mode.
+    would_block: bool = False
+    would_block_reasons: list[str] = Field(default_factory=list)
 
 
 class AuditStats(BaseModel):
@@ -54,10 +62,21 @@ class AuditStats(BaseModel):
     allowed_requests: int
     logged_requests: int
     output_blocked_requests: int = 0
+    would_block_requests: int = 0
     avg_latency_ms: float
     p95_latency_ms: float
     by_category: dict[str, int]
     by_pii_type: dict[str, int]
+
+
+class AuditObserver(Protocol):
+    """Notified after each stored event (e.g. Prometheus counters that must never decrease)."""
+
+    def on_record(self, event: AuditEvent) -> None: ...
+
+    def on_output_blocked(self) -> None: ...
+
+    def on_would_block(self, stage: str, endpoint: str) -> None: ...
 
 
 class AuditStore:
@@ -68,17 +87,39 @@ class AuditStore:
         db_path: str | Path,
         max_rows: int = 10_000,
         ip_hash_salt: str | None = None,
+        retention_days: int = 30,
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._max_rows = max(100, max_rows)
+        self._retention = timedelta(days=max(1, retention_days))
+        self._last_purge = float("-inf")  # never purged yet
         self._ip_salt = ip_hash_salt or secrets.token_hex(16)
+        self._observer: AuditObserver | None = None
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
+        self.purge_expired()
+
+    def set_observer(self, observer: AuditObserver | None) -> None:
+        """Notify `observer` of every event recorded and output blocked from now on."""
+        self._observer = observer
+
+    def purge_expired(self) -> int:
+        """Delete events older than the retention period and return how many were removed."""
+        with self._lock:
+            removed = self._purge_expired_locked()
+            self._conn.commit()
+        return removed
+
+    def _purge_expired_locked(self) -> int:
+        cutoff = (datetime.now(UTC) - self._retention).isoformat()
+        cursor = self._conn.execute("DELETE FROM audit_events WHERE created_at < ?", (cutoff,))
+        self._last_purge = time.monotonic()
+        return cursor.rowcount
 
     def close(self) -> None:
         """Close the persistent SQLite connection cleanly."""
@@ -131,6 +172,15 @@ class AuditStore:
                     "ALTER TABLE audit_events ADD COLUMN "
                     "output_reasons_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "would_block" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE audit_events ADD COLUMN would_block INTEGER NOT NULL DEFAULT 0"
+                )
+            if "would_block_reasons_json" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE audit_events ADD COLUMN "
+                    "would_block_reasons_json TEXT NOT NULL DEFAULT '[]'"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_events(created_at DESC)"
             )
@@ -149,8 +199,9 @@ class AuditStore:
                     created_at, request_id, client_ip_hash, endpoint, model, decision,
                     injection_score, heuristic_score, ml_score,
                     pii_counts_json, matched_rules_json, categories_json,
-                    output_blocked, output_reasons_json, latency_ms, sanitized_prompt_preview
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    output_blocked, output_reasons_json, latency_ms, sanitized_prompt_preview,
+                    would_block, would_block_reasons_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.created_at,
@@ -169,9 +220,13 @@ class AuditStore:
                     json.dumps(event.output_reasons),
                     event.latency_ms,
                     preview,
+                    1 if event.would_block else 0,
+                    json.dumps(event.would_block_reasons),
                 ),
             )
             event_id = int(cursor.lastrowid or 0)
+            if time.monotonic() - self._last_purge > _PURGE_INTERVAL_S:
+                self._purge_expired_locked()
             if event_id % 100 == 0:
                 self._conn.execute(
                     """
@@ -183,7 +238,10 @@ class AuditStore:
                     (self._max_rows,),
                 )
             self._conn.commit()
-        return event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
+        stored = event.model_copy(update={"id": event_id, "sanitized_prompt_preview": preview})
+        if self._observer is not None:
+            self._observer.on_record(stored)
+        return stored
 
     def mark_output_blocked(
         self,
@@ -199,6 +257,34 @@ class AuditStore:
                 (json.dumps(reasons or []), event_id),
             )
             self._conn.commit()
+        if self._observer is not None:
+            self._observer.on_output_blocked()
+
+    def mark_output_would_block(
+        self, event_id: int | None, reasons: list[str], endpoint: str = ""
+    ) -> None:
+        """Audit mode: record that the response of an event would have been blocked.
+
+        The reasons are added to the event's `would_block_reasons` with an "output:" prefix.
+        """
+        if event_id is None or event_id <= 0 or not reasons:
+            return
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT would_block_reasons_json FROM audit_events WHERE id = ?", (event_id,)
+            ).fetchone()
+            if row is None:
+                return
+            merged: list[str] = json.loads(str(row["would_block_reasons_json"]))
+            merged += [f"output:{r}" for r in reasons if f"output:{r}" not in merged]
+            self._conn.execute(
+                "UPDATE audit_events SET would_block = 1, would_block_reasons_json = ? "
+                "WHERE id = ?",
+                (json.dumps(merged), event_id),
+            )
+            self._conn.commit()
+        if self._observer is not None:
+            self._observer.on_would_block("output", endpoint)
 
     def list_events(
         self,
@@ -206,8 +292,12 @@ class AuditStore:
         offset: int = 0,
         decision: Decision | None = None,
         search: str | None = None,
+        would_block: bool | None = None,
     ) -> list[AuditEvent]:
-        """Return paginated recent audit events, optionally filtered by decision and search term."""
+        """Return paginated recent audit events, filtered by decision, search term and marker.
+
+        `would_block=True` keeps the events that enforce mode would have blocked (audit mode).
+        """
         bounded_limit = max(1, min(limit, 500))
         bounded_offset = max(0, offset)
         clauses: list[str] = []
@@ -216,6 +306,9 @@ class AuditStore:
         if decision is not None:
             clauses.append("decision = ?")
             params.append(decision)
+        if would_block is not None:
+            clauses.append("would_block = ?")
+            params.append(1 if would_block else 0)
         if search and search.strip():
             term = f"%{search.strip()}%"
             clauses.append(
@@ -249,6 +342,8 @@ class AuditStore:
                 output_reasons=json.loads(str(row["output_reasons_json"])),
                 latency_ms=float(row["latency_ms"]),
                 sanitized_prompt_preview=str(row["sanitized_prompt_preview"]),
+                would_block=bool(row["would_block"]),
+                would_block_reasons=json.loads(str(row["would_block_reasons_json"])),
             )
             for row in rows
         ]
@@ -265,6 +360,7 @@ class AuditStore:
                     SUM(CASE WHEN decision = 'allow' THEN 1 ELSE 0 END) AS allowed,
                     SUM(CASE WHEN decision = 'log' THEN 1 ELSE 0 END) AS logged,
                     SUM(CASE WHEN output_blocked = 1 THEN 1 ELSE 0 END) AS out_blocked,
+                    SUM(CASE WHEN would_block = 1 THEN 1 ELSE 0 END) AS would_block,
                     AVG(latency_ms) AS avg_lat
                 FROM audit_events
                 """
@@ -311,6 +407,7 @@ class AuditStore:
             allowed_requests=int(summary["allowed"] or 0),
             logged_requests=int(summary["logged"] or 0),
             output_blocked_requests=int(summary["out_blocked"] or 0),
+            would_block_requests=int(summary["would_block"] or 0),
             avg_latency_ms=round(float(summary["avg_lat"] or 0.0), 3),
             p95_latency_ms=round(latencies[p95_idx], 3),
             by_category=by_category,

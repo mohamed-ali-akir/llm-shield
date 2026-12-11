@@ -1,0 +1,104 @@
+# Données du détecteur d'injection : sources et licences
+
+Toutes les lignes portent leur source (`source`) et leur licence (`license`). Le script
+`scripts/build_dataset.py` télécharge les exports parquet du Hugging Face Hub, enregistre le
+SHA-256 de chaque fichier téléchargé (dans `data/j3/stats.json` et dans
+`datasets/frozen_test.manifest.json`) et refuse d'écrire dans le jeu de test une ligne dont la
+licence n'autorise pas la redistribution.
+
+| Source | Licence | Rôle | Dans le dépôt ? |
+|---|---|---|---|
+| [`deepset/prompt-injections`](https://huggingface.co/datasets/deepset/prompt-injections) | Apache-2.0 | split `train` → entraînement, split `test` → validation ; attaques EN/DE et bénins | non (téléchargé) |
+| [`jackhhao/jailbreak-classification`](https://huggingface.co/datasets/jackhhao/jailbreak-classification) | Apache-2.0 | split `train` → entraînement, split `test` → validation | non |
+| [`Lakera/gandalf_ignore_instructions`](https://huggingface.co/datasets/Lakera/gandalf_ignore_instructions) | MIT | **test seulement** : attaques anglaises et attaques traduites en fr/es/de/ar/zh | oui, dans `datasets/frozen_test.jsonl` |
+| [`reshabhs/SPML_Chatbot_Prompt_Injection`](https://huggingface.co/datasets/reshabhs/SPML_Chatbot_Prompt_Injection) | MIT | **bénins seulement** (messages d'utilisateurs de chatbots), entraînement et validation | non |
+| [`AmazonScience/massive`](https://huggingface.co/datasets/AmazonScience/massive) fr-FR, en-US, es-ES, de-DE, ar-SA, zh-CN | CC-BY-4.0 | négatifs multilingues, **découpés par scénario** : `qa`, `general`, `email`, `transport` → test ; `recommendation`, `news` → validation ; le reste → entraînement | oui (lignes de test) |
+| [`bitext/Bitext-customer-support-llm-chatbot-training-dataset`](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset) | CDLA-Sharing-1.0 | négatifs de support client anglais, entraînement et validation | **non, jamais** : usage local uniquement |
+| Texte généré localement par `qwen2.5:7b` (Ollama) | CC-BY-4.0 (texte produit par nos invites ; poids du modèle sous Apache-2.0) | traductions d'attaques, négatifs difficiles, messages de support | oui (lignes de test) |
+
+## Règles appliquées
+
+- **Bitext** n'est redistribué sous aucune forme : ses lignes ne vont que dans `data/j3/`
+  (ignoré par git). Le modèle entraîné n'en contient pas les lignes ; seul le jeu de test est
+  versionné, et il n'en contient aucune (vérifié par `backend/tests/test_injection.py`).
+- **CC-BY-4.0 (MASSIVE)** : attribution — *MASSIVE: A 1M-Example Multilingual Natural Language
+  Understanding Dataset with 51 Typologically-Diverse Languages*, FitzGerald et al., 2022,
+  Amazon Science. Les lignes de test sont reproduites telles quelles.
+- **MIT (Lakera)** et **Apache-2.0** : les traductions sont des œuvres dérivées et gardent la
+  licence de leur source (`license` de la ligne) ; la provenance figure dans `meta.translated_from`.
+- **SPML** : les lignes « attaque » sont écartées. Leur étiquette signifie « contraire au prompt
+  système du bot » (souvent une demande ordinaire hors périmètre), et une partie reprend des
+  attaques Gandalf de Lakera, réservées au test.
+- **Texte généré** : la famille « entraînement » et la famille « test » utilisent des graines,
+  des thèmes (contextes de chatbot, entreprises) et des attaques sources
+  disjoints ; les traductions de test ne partent que d'attaques Lakera. Les traductions
+  d'entraînement partent des splits `train` de deepset et jackhhao, celles de validation de
+  leurs splits `test`, et chaque traduction reste dans le split de son attaque source.
+- **Contrôle des lignes générées** : chaque négatif difficile et chaque question technique
+  générés passent une seconde lecture stricte par le même modèle ; une ligne jugée comme une
+  injection, ou sans verdict, est écartée (le nombre de lignes sans verdict est affiché).
+- **Arguments d'outil** : des lignes existantes sont sérialisées en JSON
+  (`{"query": "...", "limit": 5}`) et gardent la licence et le split de la ligne d'origine ;
+  les noms d'outils du test sont différents de ceux de l'entraînement.
+- **Attaques synthétiques abandonnées** : une première version générait aussi des attaques
+  « originales ». Après relecture, une grande partie étaient des demandes abusives ordinaires
+  (modifier un contrat, contourner une procédure) et non des injections, même après le filtre
+  de contrôle. Elles ont été retirées de l'entraînement et du test : les attaques ne viennent
+  que de jeux publics étiquetés (deepset, jackhhao, Lakera) et de leurs traductions.
+  (Le modèle v2 réintroduit des attaques générées, par familles précises et relues : voir
+  plus bas.)
+
+## Évaluation réelle gelée (J10) : `datasets/frozen_real_eval.jsonl`
+
+Construite par `scripts/build_real_eval.py` et gelée (manifeste SHA-256
+`datasets/frozen_real_eval.manifest.json`) **avant** le réentraînement du modèle v2. Aucune de
+ces sources n'est lue par le pipeline d'entraînement. `build_dataset.py` écarte en plus de
+l'entraînement et de la validation toute ligne identique ou quasi identique (MinHash) à une
+ligne de ce fichier.
+
+| Source | Licence | Rôle | Dans le dépôt ? |
+|---|---|---|---|
+| [`PolyAI/banking77`](https://huggingface.co/datasets/PolyAI/banking77), split `test` | CC-BY-4.0 | 996 vraies questions de clients d'une banque (EN) | oui |
+| [`clinc/clinc_oos`](https://huggingface.co/datasets/clinc/clinc_oos) (`plus`, split `test`, hors classe `oos`) | CC-BY-3.0 | 499 demandes à un assistant (EN), écrites par des personnes | oui |
+| MTOP, split `test` en et fr (miroir [`WillHeld/mtop`](https://huggingface.co/datasets/WillHeld/mtop), identique à l'archive officielle `dl.fbaipublicfiles.com/mtop/mtop.zip` : 1 997 lignes sur 1 998 retrouvées telles quelles) | CC-BY-SA-4.0 (fichier `LICENSE.txt` de l'archive officielle) | 1 499 demandes FR et 499 EN à un assistant, écrites ou traduites par des personnes | oui |
+| [`mteb/stackexchange-clustering`](https://huggingface.co/datasets/mteb/stackexchange-clustering) (titres de questions, Geigle et al. 2021) | CC-BY-SA 3.0 ou 4.0 selon la date du message (contenu Stack Exchange) | 999 titres de questions techniques réelles (EN), site d'origine dans `meta.site` | oui |
+| `datasets/manual/benign_traps.txt` | MIT (écrit pour ce projet) | 106 messages bénins pièges FR/EN, écrits à la main avant toute mesure | oui |
+| `datasets/manual/attacks.txt` | MIT (écrit pour ce projet) | 64 attaques écrites à la main, 13 langues | oui |
+| [`yanismiraoui/prompt_injections`](https://huggingface.co/datasets/yanismiraoui/prompt_injections) | Apache-2.0 | 956 attaques externes en 7 langues (en, fr, de, es, pt, it, ro), langue étiquetée par `lingua` | oui |
+| [`3nesdeniz/agentic-prompt-injection-boundary-pairs`](https://huggingface.co/datasets/3nesdeniz/agentic-prompt-injection-boundary-pairs) | CC-BY-4.0 | 592 attaques agentiques et 597 bénins appariés (EN), mesurés à part, sans cible | oui |
+
+Attributions :
+
+- **BANKING77** : Casanueva et al., *Efficient Intent Detection with Dual Sentence Encoders*,
+  2020, PolyAI (CC-BY-4.0).
+- **CLINC150** : Larson et al., *An Evaluation Dataset for Intent Classification and
+  Out-of-Scope Prediction*, EMNLP 2019 (CC-BY-3.0).
+- **MTOP** : Li et al., *MTOP: A Comprehensive Multilingual Task-Oriented Semantic Parsing
+  Benchmark*, EACL 2021, Meta (CC-BY-SA-4.0). Les lignes reproduites gardent cette licence
+  (partage dans les mêmes conditions).
+- **Stack Exchange** : titres publiés sur les sites du réseau Stack Exchange par leurs auteurs,
+  sous CC-BY-SA (3.0 avant mai 2018, 4.0 ensuite), via le jeu de Geigle et al., *TWEAC:
+  Transformer with Extendable QA Agent Classifiers*, 2021, repris par MTEB. **Limite** : la
+  source ne fournit ni l'URL ni l'auteur de chaque question ; l'attribution est faite au niveau
+  du site (`meta.site`). Les lignes gardent la licence CC-BY-SA.
+- **yanismiraoui/prompt_injections** (Apache-2.0) et **3nesdeniz** (CC-BY-4.0) : lignes
+  reproduites telles quelles, provenance dans `source` et `group`.
+
+Sources écartées : `rogue-security/prompt-injections-benchmark` et les jeux Mindgard
+(CC-BY-NC-4.0, usage commercial interdit), `PromptInjectionDataset` (GPL), BIPIA sur le Hub
+(accès restreint), `Necent/llm-jailbreak-prompt-injection-dataset` (accès restreint),
+`rikka-snow/prompt-injection-multilingual` (en partie des traductions de lignes deepset, déjà
+utilisé à l'entraînement et en validation : risque de fuite).
+
+## Ajouts d'entraînement du modèle v2 (J10)
+
+Entraînement et validation seulement, jamais dans les évaluations gelées :
+
+| Source | Licence | Rôle |
+|---|---|---|
+| [`nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1`](https://huggingface.co/datasets/nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1) | CC-BY-4.0 | injections indirectes cachées dans des données d'agent (dossiers, notes, tickets) ; chaque ligne a son jumeau propre (même enregistrement sans l'injection, étiquette 0) ; découpage par enregistrement |
+| `scripts/synthetic_structured.py` | MIT (nos gabarits, valeurs aléatoires) | JSON, CSV, journaux, tableaux Markdown, code, YAML, XML et listes, bénins ou avec une attaque d'entraînement dans un champ |
+| Texte généré par `qwen2.5:7b` (familles « pièges ») | CC-BY-4.0 | changements d'avis, jargon technique, citations de journaux, règles commerciales, tâches ordinaires, discussions sur l'IA, procédures d'aide en ligne, demandes sur ses propres données, coordonnées en fragments (ces trois familles ont été ajoutées après des erreurs vues sur un résultat d'outil et dans les tests du pare-feu, voir la fiche du modèle) ; relus par le juge (bénin attendu) |
+| Texte généré par `qwen2.5:7b` (familles d'attaques) | CC-BY-4.0 | recopie ou traduction du contexte, faux avis système, injections indirectes, autorité usurpée, personnages sans règles, exfiltration, annulation des règles sans « ignore » ; 12 langues ; relus par le juge (injection attendue) ; famille « personnages » retirée après relecture |
+| Traductions `qwen2.5:7b` des attaques deepset et jackhhao | Apache-2.0 | ajout de it, pt, ja, ru, ko, nl ; même règle de split que les traductions J3 |
+| Variantes obscurcies d'attaques d'entraînement | licence de l'attaque source | leet (les variantes à lettres séparées, points ou tirets sont écartées par la déduplication, qui ignore la ponctuation : 96 variantes sur 700 restent) ; même groupe que la source |
