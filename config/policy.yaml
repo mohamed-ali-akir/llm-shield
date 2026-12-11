@@ -5,7 +5,10 @@ version: "1.1"
 mode: "enforce"  # enforce | audit
 
 limits:
-  max_prompt_chars: 32000
+  # Texte, arguments d'outils et autres champs lus par l'inspection, en tout. 16 000 caractères
+  # (~4 000 tokens) suffisent à un chatbot et bornent le coût du classifieur (~0,3 s sur un cœur) ;
+  # voir docs/EXPLOITATION.md, « Coût de l'inspection », avant de l'augmenter.
+  max_prompt_chars: 16000
   max_messages: 100
   max_output_tokens: 4096
   allow_client_system_role: true
@@ -16,6 +19,18 @@ limits:
   blocked_history_action: "drop"
   allowed_models: []  # vide = tous les modèles autorisés
   allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
+  # Épinglage du prompt de l'opérateur. Vide (défaut) : les messages system/developer de tête sont
+  # considérés comme le prompt de l'opérateur et ne sont pas classés ; un client qui peut les
+  # écrire (historique construit dans le navigateur) peut y placer une injection. Renseigné :
+  # empreintes SHA-256 des prompts autorisés (python scripts/pin_system_prompt.py prompt.txt) ; un
+  # system/developer de tête non reconnu est classé comme un message ordinaire (inspect) ou
+  # refuse la requête (block, raison system_prompt_not_pinned).
+  pinned_system_prompts: []
+  unpinned_system_action: "inspect"  # inspect | block
+  # Texte plus long que ce que lit le classifieur (32 fenêtres de tokens, ~16 000 caractères de
+  # français) : block (refusé, text_too_long_to_inspect) | flag (passe, milieu lu par échantillon,
+  # text_partially_inspected).
+  long_text_action: "block"
 
 pii:
   enabled: true

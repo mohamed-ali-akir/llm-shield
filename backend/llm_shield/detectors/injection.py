@@ -38,9 +38,14 @@ MODEL_SHA256 = {
 MAX_TOKENS = 256
 WINDOW_STRIDE = 64
 WINDOW_BATCH = 16
-# Bounds the cost of huge prompts (32 windows ~ 6 000 tokens); start and end are both kept so
-# that padding a prompt with filler cannot push the payload out of reach.
+# Bound on the windows read per text (32 windows ~ 6 200 tokens, about 16 000 characters of
+# French or English): it caps the cost of a text whatever its tokenization. A longer text is
+# reported as truncated (`InjectionResult.truncated`) and the firewall refuses it or flags it
+# (`limits.long_text_action`); the windows read are then the start, the end and windows evenly
+# spaced in the middle, so padding cannot push a payload out of reach of every window.
 MAX_WINDOWS = 32
+# Shortest text that may need more than MAX_WINDOWS windows: a character is at most 4 byte tokens.
+_MIN_TRUNCATED_CHARS = (MAX_TOKENS + (MAX_WINDOWS - 1) * (MAX_TOKENS - WINDOW_STRIDE)) // 4
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _MULTISPACE_RE = re.compile(r"\s+")
@@ -295,6 +300,9 @@ class InjectionResult(BaseModel):
     matched_rules: list[str]
     categories: list[str]
     latency_ms: float = Field(ge=0.0)
+    # True when the text has more token windows than the detector reads: part of the middle was
+    # not seen by the classifier (the heuristics always read the whole text).
+    truncated: bool = False
 
 
 def _evaluate_heuristics(text: str) -> tuple[float, list[str], list[str]]:
@@ -392,18 +400,18 @@ class _Classifier:
         pad_id = self.tokenizer.token_to_id("<pad>")
         self.pad_id = 1 if pad_id is None else pad_id
 
-    def windows(self, text: str) -> list[list[int]]:
-        """Token windows of ``text``, capped to the first and last MAX_WINDOWS / 2 windows."""
+    def all_windows(self, text: str) -> list[list[int]]:
+        """Every token window of ``text`` (256 tokens, 64 shared with the previous one)."""
         encoding = self.tokenizer.encode(text)
-        windows = [encoding.ids, *(over.ids for over in encoding.overflowing)]
-        if len(windows) > MAX_WINDOWS:
-            half = MAX_WINDOWS // 2
-            windows = windows[:half] + windows[-half:]
-        return windows
+        return [encoding.ids, *(over.ids for over in encoding.overflowing)]
 
-    def score(self, text: str) -> float:
+    def windows(self, text: str, limit: int = MAX_WINDOWS) -> list[list[int]]:
+        """Token windows of ``text``, sampled down to ``limit`` (see `sample_windows`)."""
+        return sample_windows(self.all_windows(text), limit)
+
+    def score(self, text: str, limit: int = MAX_WINDOWS) -> float:
         """Maximum injection probability over the token windows of ``text``."""
-        windows = self.windows(text)
+        windows = self.windows(text, limit)
         best = 0.0
         for start in range(0, len(windows), WINDOW_BATCH):
             batch = windows[start : start + WINDOW_BATCH]
@@ -421,6 +429,23 @@ class _Classifier:
             probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
             best = max(best, float(probs[:, 1].max()))
         return float(np.clip(best, 0.0, 1.0))
+
+
+def sample_windows(windows: list[list[int]], limit: int) -> list[list[int]]:
+    """At most ``limit`` windows: all of them, or the start, the end and an even middle sample.
+
+    3/8 of the budget goes to each end (an injection appended to a document) and the rest to
+    windows evenly spaced in between, so a payload in the middle of a padded text is not out of
+    reach of every window. Only the firewall's refusal of truncated texts makes the read complete.
+    """
+    if len(windows) <= limit:
+        return windows
+    edge = limit * 3 // 8
+    inner = windows[edge : len(windows) - edge]
+    picks = limit - 2 * edge
+    step = len(inner) / picks
+    middle = [inner[int((i + 0.5) * step)] for i in range(picks)]
+    return windows[:edge] + middle + windows[len(windows) - edge :]
 
 
 _CLASSIFIERS: dict[tuple[str, str, int, int, int | None], _Classifier] = {}
@@ -456,8 +481,10 @@ class InjectionDetector:
         meta_path: str | Path | None = None,
         verify_sha256: bool = True,
         intra_op_threads: int | None = None,
+        max_windows: int = MAX_WINDOWS,
     ) -> None:
         self._classifier: _Classifier | None = None
+        self.max_windows = max(1, max_windows)
         if model_path is None:
             return
         model = Path(model_path)
@@ -487,7 +514,23 @@ class InjectionDetector:
         prepared = prepare_for_model(text)
         if not prepared:
             return 0.0
-        return self._classifier.score(prepared)
+        return self._classifier.score(prepared, self.max_windows)
+
+    def truncates(self, text: str) -> bool:
+        """True when the classifier cannot read every token window of ``text``."""
+        if self._classifier is None:
+            return False
+        # Measured on the text the tokenizer reads: NFKC can expand a character many times
+        # (U+331A gives 5 characters), so the raw length proves nothing.
+        bound = _MIN_TRUNCATED_CHARS * self.max_windows // MAX_WINDOWS
+        # Cheap exit for short NFKC-normal text: the prepared text is then at most the text plus
+        # its decoded base64 payloads (3/4 of their length), so under twice the raw length.
+        if 2 * len(text) <= bound and unicodedata.is_normalized("NFKC", text):
+            return False
+        prepared = prepare_for_model(text)
+        if len(prepared) <= bound:
+            return False
+        return len(self._classifier.all_windows(prepared)) > self.max_windows
 
     def inspect(self, text: str, policy: InjectionPolicy | None = None) -> InjectionResult:
         """Inspect a prompt and return hybrid score, explanation, and decision."""
@@ -509,6 +552,7 @@ class InjectionDetector:
 
         h_score, matched_rules, categories = _evaluate_heuristics(text)
         ml_score = self.predict_ml_score(text)
+        truncated = self.truncates(text)
 
         # Weighted Noisy-OR fusion: sparse high-precision heuristics raise the risk without
         # diluting the classifier probability when no rule matches.
@@ -534,4 +578,5 @@ class InjectionDetector:
             matched_rules=matched_rules,
             categories=categories,
             latency_ms=round(elapsed_ms, 3),
+            truncated=truncated,
         )

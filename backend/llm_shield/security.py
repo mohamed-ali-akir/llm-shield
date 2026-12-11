@@ -423,6 +423,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         request.state.request_id = req_id
         key_name = self._keyring.identify(request.headers.get("Authorization"))
         request.state.api_key_name = key_name
+        # Same bucket as the rate limit for the other per-client quotas (inspected characters).
+        request.state.client_bucket = self._bucket(request, key_name)[0]
 
         path = request.url.path
         if self._rate_limiter is not None and (path.startswith("/v1/") or path.startswith("/api/")):

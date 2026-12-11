@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -9,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, get_args
 
@@ -42,6 +44,7 @@ from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
+from llm_shield.storage.provenance import ProvenanceStore
 
 _VERDICT_CACHE_SIZE = 20_000
 _UPSTREAM_MEMORY_SIZE = 50_000
@@ -345,6 +348,15 @@ def _fingerprint(kind: str, text: str) -> str:
     return hashlib.sha256(f"{kind}\x00{' '.join(text.split())}".encode()).hexdigest()
 
 
+def system_prompt_fingerprint(text: str) -> str:
+    """Fingerprint of an operator prompt for `limits.pinned_system_prompts`.
+
+    SHA-256 (hex) of the UTF-8 text with every whitespace run collapsed to one space and both ends
+    stripped, so a prompt reflowed or re-indented by the application keeps its fingerprint.
+    """
+    return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+
+
 def _without_arguments(function: Any) -> Any:
     if isinstance(function, dict) and "arguments" in function:
         return {key: value for key, value in function.items() if key != "arguments"}
@@ -409,6 +421,17 @@ def _call_arguments(msg: ChatMessage) -> list[str]:
             arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
         )
     return texts
+
+
+def _inspectable_chars(msg: ChatMessage) -> int:
+    """Characters of a message that the inspection may read: text, tool-call arguments, and every
+    other relayed field. `limits.max_prompt_chars` bounds their sum, hence the inspection cost."""
+    fields = _other_fields(msg)
+    return (
+        len(message_text(msg))
+        + sum(len(arguments) for arguments in _call_arguments(msg))
+        + (len(json.dumps(fields, ensure_ascii=False)) if fields else 0)
+    )
 
 
 def _without_refused(messages: list[ChatMessage], dropped: set[int]) -> list[ChatMessage]:
@@ -479,6 +502,8 @@ class FirewallContext:
     system_prompts: list[str]
     masker: PIIMasker
     audit_event: AuditEvent | None
+    # Characters sent to the injection detector for this request (per-key budget).
+    inspected_chars: int = 0
 
 
 class FirewallEngine:
@@ -491,6 +516,7 @@ class FirewallEngine:
         output_guard: OutputGuard,
         audit_store: AuditStore,
         store_audit_preview: bool = False,
+        provenance: ProvenanceStore | None = None,
     ) -> None:
         self.policy = policy
         self.injection_detector = injection_detector
@@ -499,22 +525,42 @@ class FirewallEngine:
         self.store_audit_preview = store_audit_preview
         self._verdicts: OrderedDict[str, InjectionResult] = OrderedDict()
         self._verdict_lock = threading.Lock()
-        # Provenance memory: fingerprints of the texts this process released from the upstream.
+        # Provenance memory: fingerprints of the texts released from the upstream. The local LRU
+        # answers for this process; `provenance` is shared with the other workers and replicas.
         self._upstream: OrderedDict[str, None] = OrderedDict()
         self._upstream_lock = threading.Lock()
+        self.provenance = provenance
+        self._provenance_writer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="llm-shield-provenance"
+        )
 
     # Provenance memory -------------------------------------------------------------------------
 
     def remember_upstream(self, text: str) -> None:
         """Record a text released to the client from the upstream (assistant reply, arguments).
 
-        When the application sends it back in the history, it is not classified again. The memory
-        is local and bounded: a text it no longer holds (other worker, restart, eviction) is
-        classified like any other assistant turn, never accepted without inspection.
+        When the application sends it back in the history, it is not classified again, whichever
+        worker receives the next turn: the fingerprint goes to the local memory and to the shared
+        store (table of the SQLite audit database, or Redis). A text the memory no longer holds
+        (retention expired, store unreachable) is classified like any other assistant turn, never
+        accepted without inspection.
         """
         if not text.strip():
             return
         key = _fingerprint("upstream", text)
+        self._remember_local(key)
+        if self.provenance is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.provenance.add(key)  # worker thread (non-streamed responses): write now
+        else:
+            # Called on the event loop (end of a stream): a slow database or Redis must not
+            # stall every request of the worker, so the write goes to a background thread.
+            self._provenance_writer.submit(self.provenance.add, key)
+
+    def _remember_local(self, key: str) -> None:
         with self._upstream_lock:
             self._upstream[key] = None
             self._upstream.move_to_end(key)
@@ -524,7 +570,12 @@ class FirewallEngine:
     def _from_upstream(self, text: str) -> bool:
         key = _fingerprint("upstream", text)
         with self._upstream_lock:
-            return key in self._upstream
+            if key in self._upstream:
+                return True
+        if self.provenance is not None and self.provenance.contains(key):
+            self._remember_local(key)
+            return True
+        return False
 
     def stream_processor(
         self, ctx: FirewallContext, tracker: LeakTracker | None = None
@@ -555,13 +606,13 @@ class FirewallEngine:
         deployments whose backend owns the conversation.
 
         The leading system messages are the operator's prompt and are skipped unless
-        `inspect_system_messages` is set; a system message anywhere else is selected. A trailing
+        `inspect_system_messages` is set, or unless the policy pins the operator prompts and the
+        message is not one of them; a system message anywhere else is selected. A trailing
         assistant message (prefill) is sent to the model as instructions and is always selected.
         """
         limits = self.policy.limits
-        leading_system = 0
-        while leading_system < len(messages) and messages[leading_system].role in SYSTEM_ROLES:
-            leading_system += 1
+        leading_system = self._leading_system_count(messages)
+        unpinned = self._unpinned_leading(messages)
         start = 0
         if limits.inspection_scope == "turn":
             for index in range(len(messages) - 1, -1, -1):
@@ -571,7 +622,7 @@ class FirewallEngine:
         selected: list[int] = []
         for index, msg in enumerate(messages):
             if msg.role in SYSTEM_ROLES:
-                if index >= leading_system or limits.inspect_system_messages:
+                if index >= leading_system or limits.inspect_system_messages or index in unpinned:
                     selected.append(index)
             elif index >= start:
                 selected.append(index)
@@ -579,12 +630,38 @@ class FirewallEngine:
             selected.append(len(messages) - 1)
         return selected
 
+    @staticmethod
+    def _leading_system_count(messages: list[ChatMessage]) -> int:
+        count = 0
+        while count < len(messages) and messages[count].role in SYSTEM_ROLES:
+            count += 1
+        return count
+
+    def _unpinned_leading(self, messages: list[ChatMessage]) -> set[int]:
+        """Leading system/developer messages that are not a pinned operator prompt.
+
+        Empty when the policy pins nothing (the leading system messages are then trusted). A
+        message carrying any field besides its text (non-text parts, `name`...) is not pinned:
+        only the text is fingerprinted, the rest would reach the model unchecked.
+        """
+        pinned = self.policy.limits.pinned_system_prompts
+        if not pinned:
+            return set()
+        allowed = set(pinned)
+        return {
+            index
+            for index in range(self._leading_system_count(messages))
+            if _other_fields(messages[index])
+            or system_prompt_fingerprint(message_text(messages[index])) not in allowed
+        }
+
     def _message_units(self, msg: ChatMessage, trailing: bool) -> list[tuple[str, str]]:
         """(kind, text) pieces of one message to classify separately.
 
         - user and system text: whole, by token windows;
         - tool results and tool-call arguments: the language values of structured data (see
-          `tool_text`), or the whole text when it is free text;
+          `tool_text`), or the whole text when it is free text; every value is read (no
+          character budget: `limits.max_prompt_chars` bounds the whole request);
         - assistant text: whole, unless the firewall released it from the upstream itself (a
           trailing prefill is always classified: the model reads it as its own instructions);
         - any other text field of the message (`reasoning_content`, `refusal`...): its language
@@ -593,7 +670,7 @@ class FirewallEngine:
         text = message_text(msg)
         units: list[tuple[str, str]] = []
         if msg.role in ("tool", "function"):
-            units += [(msg.role, piece) for piece in classifiable_texts(text)]
+            units += [(msg.role, piece) for piece in classifiable_texts(text, None)]
         elif msg.role == "assistant":
             if text.strip() and (trailing or not self._from_upstream(text)):
                 units.append(("assistant", text))
@@ -601,40 +678,47 @@ class FirewallEngine:
             units.append((msg.role, text))
         for arguments in _call_arguments(msg):
             if trailing or not self._from_upstream(arguments):
-                units += [("arguments", piece) for piece in classifiable_texts(arguments)]
+                units += [("arguments", piece) for piece in classifiable_texts(arguments, None)]
         fields = _other_fields(msg)
         if fields:
             extra_text = json.dumps(fields, ensure_ascii=False)
-            units += [("extra", piece) for piece in classifiable_texts(extra_text)]
+            units += [("extra", piece) for piece in classifiable_texts(extra_text, None)]
         return units
 
-    def _classify(self, kind: str, text: str, policy_key: str) -> InjectionResult:
+    def _classify(self, kind: str, text: str, policy_key: str) -> tuple[InjectionResult, int]:
         """Classify one text, reusing the verdict of an identical text seen recently.
 
         The cache is the memory of what the firewall already accepted or refused: a history
-        message classified on an earlier turn is not classified again.
+        message classified on an earlier turn is not classified again. Also returns the number of
+        characters sent to the detector (0 for a cached verdict).
         """
         key = hashlib.sha256(f"{policy_key}\x00{kind}\x00{text}".encode()).hexdigest()
         with self._verdict_lock:
             cached = self._verdicts.get(key)
             if cached is not None:
                 self._verdicts.move_to_end(key)
-                return cached
+                return cached, 0
         result = self.injection_detector.inspect(text, self.policy.injection)
         with self._verdict_lock:
             self._verdicts[key] = result
             if len(self._verdicts) > _VERDICT_CACHE_SIZE:
                 self._verdicts.popitem(last=False)
-        return result
+        return result, len(text)
 
     def clear_verdict_cache(self) -> None:
         """Forget cached verdicts (call after a policy or model change)."""
         with self._verdict_lock:
             self._verdicts.clear()
 
-    def _inspect_injection(self, messages: list[ChatMessage]) -> dict[int, InjectionResult]:
-        """Classify each piece of each selected message; worst result per message index."""
+    def _inspect_injection(
+        self, messages: list[ChatMessage]
+    ) -> tuple[dict[int, InjectionResult], int]:
+        """Classify each piece of each selected message; worst result per message index.
+
+        Also returns the number of characters sent to the detector (cached verdicts excluded).
+        """
         verdicts: dict[int, InjectionResult] = {}
+        classified_chars = 0
         # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
         policy_key = self.policy.injection.model_dump_json()
         last = len(messages) - 1
@@ -642,14 +726,19 @@ class FirewallEngine:
             msg = messages[index]
             worst: InjectionResult | None = None
             latency_ms = 0.0
+            truncated = False
             for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
-                result = self._classify(kind, text, policy_key)
+                result, chars = self._classify(kind, text, policy_key)
+                classified_chars += chars
                 latency_ms += result.latency_ms
+                truncated = truncated or result.truncated
                 if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
                     worst = result
             if worst is not None:
-                verdicts[index] = worst.model_copy(update={"latency_ms": latency_ms})
-        return verdicts
+                verdicts[index] = worst.model_copy(
+                    update={"latency_ms": latency_ms, "truncated": truncated}
+                )
+        return verdicts, classified_chars
 
     def _droppable(self, messages: list[ChatMessage], index: int) -> bool:
         """True for a refused history message that may be removed instead of blocking.
@@ -701,7 +790,7 @@ class FirewallEngine:
         blocked = False
 
         # 1. Structural limits, allowed_models, and client system-role policy (short-circuit!)
-        total_chars = sum(len(message_text(m)) for m in messages)
+        total_chars = sum(_inspectable_chars(m) for m in messages)
         if len(messages) > self.policy.limits.max_messages:
             reasons.append("max_messages_exceeded")
         if total_chars > self.policy.limits.max_prompt_chars:
@@ -818,10 +907,20 @@ class FirewallEngine:
                 sanitized_messages.append(msg)
 
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
-        verdicts = self._inspect_injection(messages)
+        verdicts, inspected_chars = self._inspect_injection(messages)
+        partially_inspected = False
         for index, verdict in verdicts.items():
             if verdict.blocked:
                 refusals.setdefault(index, []).append("prompt_injection_detected")
+            if verdict.truncated:
+                # The classifier did not read every window of a text of this message.
+                if self.policy.limits.long_text_action == "block":
+                    refusals.setdefault(index, []).append("text_too_long_to_inspect")
+                else:
+                    partially_inspected = True
+        if self.policy.limits.unpinned_system_action == "block":
+            for index in self._unpinned_leading(messages):
+                refusals.setdefault(index, []).append("system_prompt_not_pinned")
 
         # 3b. Protected strings (canary tokens) sent back by the client: it read a leak somewhere.
         input_action = self.policy.output.protected_strings_input_action
@@ -867,6 +966,9 @@ class FirewallEngine:
         injection_res = _worst(kept)
         if injection_res.flagged and not injection_res.blocked:
             reasons.append("prompt_injection_flagged")
+            any_logged = True
+        if partially_inspected:
+            reasons.append("text_partially_inspected")
             any_logged = True
 
         # 5. Final decision
@@ -935,6 +1037,7 @@ class FirewallEngine:
             system_prompts=system_prompts,
             masker=masker,
             audit_event=audit_event,
+            inspected_chars=inspected_chars,
         )
 
     def leaks_system_prompt(self, text: str, system_prompts: list[str] | None) -> bool:

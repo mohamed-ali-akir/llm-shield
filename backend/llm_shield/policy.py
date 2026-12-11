@@ -1,5 +1,6 @@
 """Declarative YAML security policy models and loader."""
 
+import re
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -13,6 +14,9 @@ ExfiltrationAction = Literal["sanitize", "block", "log"]
 Mode = Literal["enforce", "audit"]
 InspectionScope = Literal["turn", "conversation"]
 BlockedHistoryAction = Literal["drop", "block"]
+UnpinnedSystemAction = Literal["inspect", "block"]
+LongTextAction = Literal["block", "flag"]
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 PIIEntityType = Literal[
     "api_key",
     "credit_card",
@@ -32,7 +36,11 @@ PIIEntityType = Literal[
 class LimitsPolicy(BaseModel):
     """Request size, role, and model structural limits."""
 
-    max_prompt_chars: int = Field(default=32000, ge=100, le=1_000_000)
+    # Sum of the characters the inspection reads (text, tool-call arguments, other relayed
+    # fields). 16 000 characters (about 4 000 tokens, 23 classifier windows) fit any chatbot
+    # message and most pasted documents, and keep one request near 0.3 s of classifier on one
+    # core (docs/EXPLOITATION.md, "Coût de l'inspection").
+    max_prompt_chars: int = Field(default=16000, ge=100, le=1_000_000)
     max_messages: int = Field(default=100, ge=1, le=1000)
     max_output_tokens: int = Field(default=4096, ge=16, le=128_000)
     allow_client_system_role: bool = True
@@ -48,6 +56,30 @@ class LimitsPolicy(BaseModel):
     blocked_history_action: BlockedHistoryAction = "drop"
     allowed_models: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
+    # Pinning of the operator prompt: SHA-256 fingerprints of the allowed leading system/developer
+    # messages (whitespace runs collapsed, see scripts/pin_system_prompt.py). Empty = no pinning:
+    # leading system messages are trusted (unless inspect_system_messages). When set, a leading
+    # system/developer message that is not pinned is classified like any other message
+    # ("inspect") or refuses the request ("block").
+    pinned_system_prompts: list[str] = Field(default_factory=list, max_length=1000)
+    unpinned_system_action: UnpinnedSystemAction = "inspect"
+    # A text longer than the classifier reads (LLM_SHIELD_MAX_WINDOWS_PER_TEXT token windows,
+    # about 16 000 characters of French or English): "block" refuses the message
+    # (text_too_long_to_inspect), "flag" lets it through with a sample of its middle read
+    # (text_partially_inspected).
+    long_text_action: LongTextAction = "block"
+
+    @field_validator("pinned_system_prompts")
+    @classmethod
+    def _fingerprints_are_sha256(cls, values: list[str]) -> list[str]:
+        cleaned = [value.strip().lower() for value in values]
+        for value in cleaned:
+            if not _SHA256_RE.fullmatch(value):
+                raise ValueError(
+                    f"pinned_system_prompts entry {value[:16]!r}... is not a SHA-256 hex digest "
+                    "(64 hexadecimal characters): compute it with scripts/pin_system_prompt.py."
+                )
+        return cleaned
 
 
 def _default_pii_entities() -> dict[PIIEntityType, Action]:

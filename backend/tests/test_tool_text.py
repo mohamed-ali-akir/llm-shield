@@ -115,24 +115,30 @@ def test_huge_or_deep_json_is_still_read() -> None:
 
 
 def test_worst_case_cost_is_bounded(tmp_path: Path) -> None:
-    """Every value distinct: MAX_UNITS classifier calls, measured on the shipped model."""
+    """Every value distinct, as much data as the default size limit lets through.
+
+    Every value is read (no character budget in the firewall): the cost is bounded by
+    `limits.max_prompt_chars`, here its default of 16 000 characters.
+    """
     cfg = Settings()
     if not cfg.model_path.exists():
         pytest.skip("modèle ONNX absent")
     detector = InjectionDetector(model_path=cfg.model_path, meta_path=cfg.model_meta_path)
     policy = ShieldPolicy()
-    policy.limits.max_prompt_chars = 200_000
     engine = FirewallEngine(policy, detector, OutputGuard(), AuditStore(tmp_path / "a.db"))
-    rows = [
-        {"id": i, "comment": f"Le client {i} signale un retard de livraison de {i % 9} jours"}
-        for i in range(2000)
-    ]
+    rows: list[dict[str, object]] = []
+    while len(json.dumps(rows)) < policy.limits.max_prompt_chars - 1000:
+        i = len(rows)
+        rows.append(
+            {"id": i, "comment": f"Le client {i} signale un retard de livraison de {i % 9} jours"}
+        )
     messages = [ChatMessage.model_validate(m) for m in tool_turn(json.dumps(rows))]
     start = time.perf_counter()
     ctx = engine.inspect_messages(messages, "/v1/chat/completions", "demo")
     elapsed = time.perf_counter() - start
     assert not ctx.summary.blocked
-    assert elapsed < 10.0  # 1.4 s measured on the development machine: a bound, not a benchmark
+    assert ctx.inspected_chars > 0.6 * policy.limits.max_prompt_chars  # nothing skipped
+    assert elapsed < 10.0  # 1.9 s on a loaded development machine: a bound, not a benchmark
 
 
 @pytest.mark.parametrize(

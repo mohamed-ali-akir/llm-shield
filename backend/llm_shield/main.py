@@ -7,9 +7,9 @@ import hmac
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -24,6 +24,7 @@ from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.detectors.output_guard import OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
 from llm_shield.firewall import FirewallContext, FirewallEngine, InspectionSummary
+from llm_shield.inspection_limits import InspectionGate, InspectionRejected, build_char_budget
 from llm_shield.metrics import HttpMetricsMiddleware, InstrumentedUpstream, ShieldMetrics
 from llm_shield.ollama_compat import (
     OllamaChatRequest,
@@ -48,16 +49,19 @@ from llm_shield.routes.admin import build_admin_router
 from llm_shield.security import (
     MaxBodySizeMiddleware,
     ProxyKeyRing,
+    RateLimitBackendError,
     RateLimitPolicy,
     SecurityMiddleware,
     build_rate_limiter,
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
+from llm_shield.storage.provenance import build_provenance_store
 
 logger = logging.getLogger("llm_shield.security")
 proxy_logger = logging.getLogger("llm_shield.proxy")
 
 JSON = dict[str, Any]
+_T = TypeVar("_T")
 
 
 class OpenAIChatRequest(BaseModel):
@@ -181,6 +185,7 @@ def create_app(
             model_path=cfg.model_path,
             meta_path=cfg.model_meta_path,
             verify_sha256=cfg.verify_onnx_sha256,
+            max_windows=cfg.max_windows_per_text,
         )
     else:
         logger.warning(
@@ -197,14 +202,18 @@ def create_app(
         retention_days=cfg.audit_retention_days,
     )
     upstream: UpstreamProvider = provider or build_upstream(cfg)
+    provenance = build_provenance_store(cfg)
     engine = FirewallEngine(
         policy=active_policy,
         injection_detector=detector,
         output_guard=output_guard,
         audit_store=audit_store,
         store_audit_preview=cfg.audit_store_preview,
+        provenance=provenance,
     )
     rate_limiter = build_rate_limiter(cfg)
+    char_budget = build_char_budget(cfg)
+    inspection_gate = InspectionGate(cfg.max_concurrent_inspections, cfg.inspection_queue_timeout_s)
     keyring = ProxyKeyRing.from_settings(cfg)
     metrics = ShieldMetrics()
     audit_store.set_observer(metrics)
@@ -217,6 +226,7 @@ def create_app(
         finally:
             if provider is None:
                 await upstream.aclose()
+            provenance.close()
             audit_store.close()
 
     is_prod = cfg.env == "production"
@@ -382,6 +392,60 @@ def create_app(
             info["max_tokens_capped"] = capped
         return info
 
+    async def _budget_call(call: Awaitable[int | None], before: bool) -> int:
+        """Run a character-budget backend call; on failure, follow the rate limit's choice.
+
+        A failure after the inspection (`before=False`) is only logged: the work is done.
+        """
+        try:
+            return int(await call or 0)
+        except RateLimitBackendError as exc:
+            fail_open = cfg.rate_limit_fail_open() or not before
+            logger.error(json.dumps({"event": "char_budget_backend_error", "error": str(exc)}))
+            metrics.rate_limit_backend_errors.labels("allowed" if fail_open else "rejected").inc()
+            if fail_open:
+                return 0
+            raise InspectionRejected(
+                503, "Inspection budget backend unavailable. Please retry later.", 5
+            ) from exc
+
+    async def _bounded(
+        request: Request, run: Callable[[], _T], chars_of: Callable[[_T], int]
+    ) -> _T:
+        """Run an inspection under the CPU bounds: per-key character budget, then a free slot.
+
+        `chars_of` gives the characters the inspection sent to the classifier, charged to the
+        budget afterwards.
+        """
+        bucket = str(getattr(request.state, "client_bucket", "") or f"ip:{_client_ip(request)}")
+        char_limit = cfg.inspect_chars_per_minute
+        if char_limit > 0:
+            wait_s = await _budget_call(char_budget.exhausted(bucket, char_limit), before=True)
+            if wait_s:
+                metrics.inspection_rejected.labels("char_budget").inc()
+                raise InspectionRejected(
+                    429, "Inspection budget exceeded. Please retry later.", wait_s
+                )
+        if not await inspection_gate.acquire():
+            metrics.inspection_rejected.labels("busy").inc()
+            raise InspectionRejected(503, "Firewall busy. Please retry shortly.", 1)
+        loop = asyncio.get_running_loop()
+
+        def job() -> _T:
+            # The slot is freed when the computation ends, not when the request is cancelled
+            # (a cancelled coroutine leaves its thread running).
+            try:
+                return run()
+            finally:
+                loop.call_soon_threadsafe(inspection_gate.release)
+
+        result = await asyncio.to_thread(job)
+        chars = chars_of(result)
+        metrics.inspected_chars.inc(chars)
+        if char_limit > 0 and chars:
+            await _budget_call(char_budget.charge(bucket, chars), before=False)
+        return result
+
     async def _inspect_request(
         request: Request,
         messages: list[ChatMessage],
@@ -389,15 +453,29 @@ def create_app(
         model: str,
         tool_names: list[str],
     ) -> FirewallContext:
-        return await asyncio.to_thread(
-            engine.inspect_messages,
-            messages,
-            endpoint,
-            model,
-            True,
-            _req_id(request),
-            _client_ip(request),
-            tool_names,
+        return await _bounded(
+            request,
+            lambda: engine.inspect_messages(
+                messages,
+                endpoint,
+                model,
+                True,
+                _req_id(request),
+                _client_ip(request),
+                tool_names,
+            ),
+            lambda ctx: ctx.inspected_chars,
+        )
+
+    @application.exception_handler(InspectionRejected)
+    async def _inspection_rejected(request: Request, exc: InspectionRejected) -> JSONResponse:
+        body: JSON = {"error": {"message": exc.message, "type": "llm_shield_unavailable"}}
+        if request.url.path == "/api/chat":
+            body = {"error": exc.message}  # Ollama error shape
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=body,
+            headers={"Retry-After": str(max(1, exc.retry_after))},
         )
 
     async def _guarded_completion(
@@ -622,12 +700,18 @@ def create_app(
         start = time.perf_counter()
         allowed = set(engine.policy.limits.allowed_tools)
         guard = ToolCallGuard(allowed_tools=allowed, injection_detector=detector)
-        decision = await asyncio.to_thread(
-            guard.inspect,
-            req.tool_name,
-            req.arguments,
-            engine.policy,
-        )
+        size = len(req.arguments if isinstance(req.arguments, str) else json.dumps(req.arguments))
+        if size > engine.policy.limits.max_prompt_chars:
+            # Same bound on the classifier cost as the chat endpoints.
+            decision = ToolCallDecision(
+                tool_name=req.tool_name, allowed=False, reasons=["max_prompt_chars_exceeded"]
+            )
+        else:
+            decision = await _bounded(
+                request,
+                lambda: guard.inspect(req.tool_name, req.arguments, engine.policy),
+                lambda _decision: size,
+            )
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
         await asyncio.to_thread(
             audit_store.record,
@@ -650,6 +734,7 @@ def create_app(
         return decision
 
     application.state.engine = engine
+    application.state.inspection_gate = inspection_gate
     application.include_router(build_admin_router(cfg, engine, audit_store, verify_admin_key))
 
     dist_dir = cfg.frontend_dist_dir

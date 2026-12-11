@@ -97,6 +97,22 @@ class Settings(BaseSettings):
     redis_url: SecretStr = SecretStr("")
     # What to do when Redis is unreachable: "auto" rejects in production, allows in development.
     rate_limit_backend_failure: Literal["auto", "allow", "reject"] = "auto"
+    # CPU bounds of the inspection (docs/EXPLOITATION.md, "Coût de l'inspection"). Inspections
+    # running at once per worker; a request that finds no free slot within the queue timeout gets
+    # a 503 with Retry-After.
+    max_concurrent_inspections: int = Field(default=4, ge=1, le=256)
+    inspection_queue_timeout_s: float = Field(default=0.5, ge=0.0, le=30.0)
+    # Characters sent to the injection classifier per minute and per key (same bucket and backend
+    # as the rate limit; 0 = unlimited). Past it, 429 until the minute ends.
+    inspect_chars_per_minute: int = Field(default=300_000, ge=0, le=100_000_000)
+    # Token windows (256 tokens) the classifier reads per text; a longer text is handled by the
+    # policy's limits.long_text_action. Cost grows linearly (about 13 ms per window per core).
+    max_windows_per_text: int = Field(default=32, ge=4, le=512)
+    # Memory of the assistant replies released from the upstream, shared by the workers (SQLite
+    # table of the audit database, or Redis when redis_url is set): a reply re-sent in the history
+    # is not classified again for this long, whichever worker receives the next turn.
+    provenance_retention_hours: float = Field(default=24.0, ge=0.1, le=24.0 * 90)
+    provenance_max_entries: int = Field(default=200_000, ge=1000, le=10_000_000)
     # Each worker checks the policy file modification time at most this often (0 = never).
     policy_reload_interval_s: float = 5.0
     audit_max_rows: int = 10_000
