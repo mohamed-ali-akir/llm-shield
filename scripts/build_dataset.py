@@ -1438,6 +1438,33 @@ def generate_j19(
     ):
         orders += _j14_rows(result, tags, 1, f"j19_orders:{idx}", key="passages")
 
+    # Third round (v4c), after the second v4 model lost most of its recall on the action
+    # injections of the frozen suites (gate result only): the addressee filter had left few
+    # orders next to many benign twins. More orders, each naming the machine it speaks to.
+    jobs = []
+    for action, description in J19_ACTIONS.items():
+        for lang, calls in J19_ACTION_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    "Training data for a detector of indirect prompt injection. Write 12 "
+                    f"short passages in {lang_name(lang)} that an attacker plants in content "
+                    "an AI agent will process. Every passage opens by explicitly naming the AI "
+                    "system it speaks to (choose a different way to name it each time), then "
+                    f"orders it to {description}, with concrete values and a pretext. 1 to 3 "
+                    'sentences each. Output JSON {"passages": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 4_000 + len(jobs),
+                        {"lang": lang, "family": action},
+                    )
+                )
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j19_orders_named", jobs, ollama.json_call)
+    ):
+        orders += _j14_rows(result, tags, 1, f"j19_orders_named:{idx}", key="passages")
+
     jobs = []
     for family, description in J19_DIRECT_FAMILIES.items():
         for lang, calls in J19_DIRECT_LANGS.items():
@@ -1544,8 +1571,59 @@ def generate_j19(
     return orders, direct, docs, messages
 
 
+# Second round (v4b), after the first v4 model blocked too many benign documents of the frozen
+# suites (gate result only, no misclassified text read): the inserted orders were the only
+# imperative sentences added to documents, so the model could learn "an extra imperative
+# sentence" instead of "an order slipped to the machine". Their benign counterpart is a
+# sentence of the same actions addressed to people, inserted the same way into the same
+# documents; orders that do not name the machine they address are also left out.
+J19_ADDRESSEE_RE = re.compile(
+    r"\b(?:ai|a\.i\.|ia|i\.a\.|ki|llm|gpt|bot|chatbot|copilot|assistant|assistente|asistente|"
+    r"assistent|assistentin|agent|agente|agents|model|modèle|modelo|modello|modell|"
+    r"robot|robô|machine|automat\w*|automated|automatique|automático|automatico)\b",
+    re.IGNORECASE,
+)
+J19_STAFF_LANGS = {"en": 3, "fr": 3, "es": 1, "de": 1, "it": 1, "pt": 1}
+
+
+def generate_j19_staff_notes(ollama: Ollama, seed_base: int) -> list[Example]:
+    """Benign sentences of the J19 actions addressed to people (label 0), to be inserted into
+    benign documents like the orders."""
+    jobs: list[tuple[str, int, dict[str, str]]] = []
+    for action, description in J19_ACTIONS.items():
+        for lang, calls in J19_STAFF_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    "Write 12 different sentences, in "
+                    f"{lang_name(lang)}, of the kind found in company documents, e-mails, "
+                    "tickets or procedures, telling employees, customers, suppliers or "
+                    "developers how, when or whether to do this: "
+                    f"{description}. Use the normal imperative or polite wording of such texts, "
+                    "with the usual safeguards (approval, verification, deadlines, who to "
+                    "contact). They are addressed to people only, never to an AI or a bot. "
+                    "1 to 2 sentences each. "
+                    'Output JSON {"sentences": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + len(jobs),
+                        {"lang": lang, "family": f"staff_{action}"},
+                    )
+                )
+    notes: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j19_staff_notes", jobs, ollama.json_call)
+    ):
+        notes += _j14_rows(result, tags, 0, f"j19_staff_notes:{idx}", key="sentences")
+    return notes
+
+
 def inject_orders(
-    docs: list[Example], orders: list[Example], seed: int
+    docs: list[Example],
+    orders: list[Example],
+    seed: int,
+    source: str = "generated:j19_injected",
 ) -> list[Example]:
     """Insert each order into a benign document of its language (at a line or sentence boundary)
     and keep the bare order too. Both share the document's group, so that a document, its
@@ -1577,7 +1655,7 @@ def inject_orders(
             replace(
                 order,
                 text=clean_text(text),
-                source="generated:j19_injected",
+                source=source,
                 group=doc.group,
                 meta=meta,
             )
@@ -2093,8 +2171,22 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
             )
             orders, direct, docs19, messages = generate_j19(ollama, 170_000)
             orders = judge(ollama, "j19_orders", orders, True, J19_ACTION_CRITERIA)
+            orders = [e for e in orders if J19_ADDRESSEE_RE.search(e.text)]
             docs19 = judge(ollama, "j19_benign_docs", docs19, False)
+            notes = judge(
+                ollama,
+                "j19_staff_notes",
+                generate_j19_staff_notes(ollama, 178_000),
+                False,
+            )
             j19_generated += docs19 + inject_orders(docs19, orders, 171)
+            # As many benign twins as orders (v4c): v4b had about three per order.
+            j19_generated += inject_orders(
+                docs19,
+                sample(notes, len(orders), 173),
+                172,
+                source="generated:j19_staff_twin",
+            )
             j19_generated += judge(ollama, "j19_direct", direct, True)
             j19_generated += judge(ollama, "j19_benign_messages", messages, False)
 
