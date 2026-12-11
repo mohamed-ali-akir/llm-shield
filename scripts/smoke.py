@@ -544,10 +544,17 @@ class Smoke:
             "relevé CSV": bank,
             "logs": logs,
         }
-        statuses_seen = {
-            name: self.chat({"model": "echo", "messages": self._tool_round(content)})
-            for name, content in cases.items()
-        }
+        # 150 orders weigh about 18 000 characters, past the default max_prompt_chars (16 000,
+        # sized for a chatbot): a deployment whose tools return that much raises the limit, and
+        # every value is then read.
+        with self.spawn({}, {"limits": {"max_prompt_chars": 32000}}) as tools_shield:
+            statuses_seen = {
+                name: self.chat(
+                    {"model": "echo", "messages": self._tool_round(content)},
+                    shield=tools_shield,
+                )
+                for name, content in cases.items()
+            }
         blocked = [
             name for name, resp in statuses_seen.items() if resp.status_code != 200
         ]
