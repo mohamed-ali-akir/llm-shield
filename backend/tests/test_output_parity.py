@@ -134,6 +134,9 @@ FAMILIES: dict[str, Any] = {
     "homoglyphes": _homoglyphs,
     "leet": _leet,
     "leet_homoglyphes": lambda p: _homoglyphs(_leet(p)),
+    "arobases": lambda p: "@".join(p.split()),
+    "arobases_espacees": lambda p: " @ ".join(p.split()),
+    "arobases_pleine_largeur": lambda p: "\uff20".join(p.split()),
 }
 CANARY_FORMS = {
     "valeur": CANARY,

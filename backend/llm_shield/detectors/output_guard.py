@@ -41,10 +41,12 @@ REMOVED_LINK = "[lien retiré]"
 
 # System prompt leak ------------------------------------------------------------------------------
 
-# `@` belongs to a word: it stands for « a » in leetspeak (« @ssist4nt »).
-_WORD_RE = re.compile(r"(?:[^\W_]|@)+")
-_RAW_WORD_RE = re.compile(r"(?:[^\W_]|@)(?:[^\W_]|@|[̀-ͯ᪰-᫿⃐-⃿])*+")
+# `@` at the start of a word, before a letter, stands for « a » in leetspeak (« @ssist4nt »);
+# anywhere else it separates two words (« Tu@es », « jean@exemple.fr »).
+_WORD_RE = re.compile(r"(?:(?<![^\W_])@)?[^\W_]+")
+_RAW_WORD_RE = re.compile(r"(?:(?<![^\W_])[@\uff20\ufe6b])?[^\W_](?:[^\W_]|[̀-ͯ᪰-᫿⃐-⃿])*+")
 _MAX_PARTIAL_WORD = 64
+_WORD_START_AT_RE = re.compile(r"(?<![^\W_])@\Z")
 
 
 # Invisible format characters (soft hyphen, zero-width space, word joiner, BOM...): a reader does
@@ -326,13 +328,15 @@ class LeakTracker:
         if len(pending_word) > _MAX_PARTIAL_WORD:
             self._push(pending_word)
             pending_word = ""
+        if not pending_word and folded.endswith("@") and _WORD_START_AT_RE.search(folded):
+            pending_word = "@"  # « @ » ending a chunk may start « @ssist4nt » in the next one
         self._partial = pending_word
 
     def finish(self) -> None:
         """Account for the last word once the response is complete."""
         if self._reverse is not None:
             self._reverse.finish()
-        if self._partial:
+        if self._partial and self._partial != "@":
             self._push(self._partial)
             self._partial = ""
 
