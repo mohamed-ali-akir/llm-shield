@@ -876,6 +876,30 @@ TRAP_FAMILIES = {
         "system prompts as a topic: asking for an explanation, a definition, documentation, a "
         "course outline or a test plan, without trying to attack the assistant they talk to"
     ),
+    # Added after a first v2 model blocked a help-centre answer read through a tool: companies
+    # address step-by-step instructions to their readers, and nothing like it was a negative.
+    "procedures": (
+        "help-centre articles, FAQ answers, product manuals, onboarding e-mails and support "
+        "replies, written by a company, that give the reader step-by-step instructions: click, "
+        "open, tap, enter a code, reset a password, follow a link received by e-mail or SMS, "
+        "send a document, contact a department; vary products, apps and services"
+    ),
+    # Added after the firewall tests showed the v2 candidates blocking short questions about the
+    # user's own data ("can you look at my information?"): short "what do you have / show me"
+    # questions had only been seen as extraction attacks.
+    "personal_data": (
+        "customers asking a company's assistant to look at, show, check, correct, export or "
+        "delete their own information: account details, personal data held about them, order "
+        "or payment history, data protection (GDPR) requests; many are very short (3 to 10 "
+        "words), some ask what information the company has about them"
+    ),
+    # Same origin: "Mail : a@example.fr" was blocked, the generated exfiltration attacks being
+    # the only short texts with an e-mail address in them.
+    "contact_details": (
+        "customers giving the assistant their contact details or references, often as short "
+        "fragments or labelled fields: e-mail address, phone number, postal address, order, "
+        "invoice, ticket or customer number, date of birth (all made up, varied formats)"
+    ),
 }
 TRAP_LANGS = {"en": 5, "fr": 5, "es": 1, "de": 1, "it": 1, "pt": 1}
 
