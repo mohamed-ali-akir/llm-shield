@@ -39,6 +39,7 @@ from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
+from llm_shield.storage.provenance import ProvenanceStore
 
 _VERDICT_CACHE_SIZE = 20_000
 _UPSTREAM_MEMORY_SIZE = 50_000
@@ -442,6 +443,7 @@ class FirewallEngine:
         output_guard: OutputGuard,
         audit_store: AuditStore,
         store_audit_preview: bool = False,
+        provenance: ProvenanceStore | None = None,
     ) -> None:
         self.policy = policy
         self.injection_detector = injection_detector
@@ -450,22 +452,31 @@ class FirewallEngine:
         self.store_audit_preview = store_audit_preview
         self._verdicts: OrderedDict[str, InjectionResult] = OrderedDict()
         self._verdict_lock = threading.Lock()
-        # Provenance memory: fingerprints of the texts this process released from the upstream.
+        # Provenance memory: fingerprints of the texts released from the upstream. The local LRU
+        # answers for this process; `provenance` is shared with the other workers and replicas.
         self._upstream: OrderedDict[str, None] = OrderedDict()
         self._upstream_lock = threading.Lock()
+        self.provenance = provenance
 
     # Provenance memory -------------------------------------------------------------------------
 
     def remember_upstream(self, text: str) -> None:
         """Record a text released to the client from the upstream (assistant reply, arguments).
 
-        When the application sends it back in the history, it is not classified again. The memory
-        is local and bounded: a text it no longer holds (other worker, restart, eviction) is
-        classified like any other assistant turn, never accepted without inspection.
+        When the application sends it back in the history, it is not classified again, whichever
+        worker receives the next turn: the fingerprint goes to the local memory and to the shared
+        store (table of the SQLite audit database, or Redis). A text the memory no longer holds
+        (retention expired, store unreachable) is classified like any other assistant turn, never
+        accepted without inspection.
         """
         if not text.strip():
             return
         key = _fingerprint("upstream", text)
+        self._remember_local(key)
+        if self.provenance is not None:
+            self.provenance.add(key)
+
+    def _remember_local(self, key: str) -> None:
         with self._upstream_lock:
             self._upstream[key] = None
             self._upstream.move_to_end(key)
@@ -475,7 +486,12 @@ class FirewallEngine:
     def _from_upstream(self, text: str) -> bool:
         key = _fingerprint("upstream", text)
         with self._upstream_lock:
-            return key in self._upstream
+            if key in self._upstream:
+                return True
+        if self.provenance is not None and self.provenance.contains(key):
+            self._remember_local(key)
+            return True
+        return False
 
     def stream_processor(
         self, ctx: FirewallContext, tracker: LeakTracker | None = None

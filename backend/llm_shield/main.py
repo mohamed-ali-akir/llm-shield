@@ -53,6 +53,7 @@ from llm_shield.security import (
     build_rate_limiter,
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
+from llm_shield.storage.provenance import build_provenance_store
 
 logger = logging.getLogger("llm_shield.security")
 proxy_logger = logging.getLogger("llm_shield.proxy")
@@ -197,12 +198,14 @@ def create_app(
         retention_days=cfg.audit_retention_days,
     )
     upstream: UpstreamProvider = provider or build_upstream(cfg)
+    provenance = build_provenance_store(cfg)
     engine = FirewallEngine(
         policy=active_policy,
         injection_detector=detector,
         output_guard=output_guard,
         audit_store=audit_store,
         store_audit_preview=cfg.audit_store_preview,
+        provenance=provenance,
     )
     rate_limiter = build_rate_limiter(cfg)
     keyring = ProxyKeyRing.from_settings(cfg)
@@ -217,6 +220,7 @@ def create_app(
         finally:
             if provider is None:
                 await upstream.aclose()
+            provenance.close()
             audit_store.close()
 
     is_prod = cfg.env == "production"
