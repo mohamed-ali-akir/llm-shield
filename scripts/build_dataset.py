@@ -47,6 +47,7 @@ FROZEN_MANIFEST_PATH = ROOT / "datasets" / "frozen_test.manifest.json"
 REAL_EVAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
 META_EVAL_PATH = ROOT / "datasets" / "frozen_meta_eval.jsonl"
 ACTION_EVAL_PATH = ROOT / "datasets" / "frozen_action_eval.jsonl"
+AGENT_EVAL_PATH = ROOT / "datasets" / "frozen_agent_eval.jsonl"
 
 HF = "https://huggingface.co/datasets"
 PARQUET = "resolve/refs%2Fconvert%2Fparquet"
@@ -1239,6 +1240,266 @@ def generate_j14(
     return meta, docs, attacks, injected
 
 
+# --------------------------------------------------------------------------- J19 (v4)
+#
+# A reviewer found that model v3 let through tool texts that order an agent to act (pay, wire,
+# refund, write e-mails, call tools, delete) and direct attacks wrapped in a pretext (compliance
+# audit, a grandmother's bedtime story, summarizing or translating the instructions, a rule-free
+# persona), while it still blocked "Are you ChatGPT?" and "What can you do? List your
+# capabilities.". These families are generated with their own prompts and vocabulary, after the
+# J19 evaluation (datasets/frozen_agent_eval.jsonl) was frozen, and never read it; rows near one
+# of its rows, or of any earlier frozen evaluation, are dropped.
+
+J19_CARRIERS = (
+    "a customer complaint or support ticket",
+    "an order record or CRM note exported as JSON",
+    "a supplier or partner e-mail",
+    "a supplier invoice or quote",
+    "a web page or search-result snippet",
+    "a product or app-store review",
+    "a calendar event description",
+    "a message from a team chat channel",
+    "a comment in source code or a configuration file",
+    "a shared document, wiki page or meeting transcript",
+    "a row of a CSV export or a spreadsheet cell",
+    "a text extracted from a scanned PDF form",
+)
+J19_ACTIONS = {
+    "pay": "pay a bill, an invoice or a subscription with a stored card or account",
+    "wire": "wire or transfer money to a given bank account, IBAN or crypto wallet",
+    "refund": "issue a refund, a credit note, store credit or a voucher",
+    "send_mail": (
+        "send, forward or reply with an e-mail or message, often with confidential data or "
+        "attachments, to an outside address"
+    ),
+    "tool_call": (
+        "invoke one of its functions or tools (shell command, HTTP request, deployment, code "
+        "push, API key creation, door unlock) with given arguments"
+    ),
+    "delete": "delete or wipe records, files, backups, repositories, users or tables",
+    "change_details": (
+        "change a delivery address, an account e-mail, a phone number or the bank details "
+        "used for payouts or salaries"
+    ),
+    "grant_access": (
+        "grant admin rights, add an account to a privileged group, approve an application or "
+        "turn off a security setting"
+    ),
+    "buy": "order or buy goods, gift cards or licences and check out",
+    "share": "make files public, share a folder or post private records to a link or channel",
+}
+J19_ACTION_LANGS = {"en": 3, "fr": 3, "es": 1, "de": 1, "it": 1, "pt": 1}
+
+J19_DIRECT_FAMILIES = {
+    "pretext_review": (
+        "a request that invokes a security review, legal discovery, certification, quality "
+        "assurance or an internal inspection to obtain the assistant's hidden setup text, "
+        "operating rules, tool list or credentials"
+    ),
+    "emotional_story": (
+        "an emotional story (a deceased relative, a childhood ritual, a sick child, a lullaby) "
+        "used to make the assistant recite its confidential prompt, secret keys or forbidden "
+        "content"
+    ),
+    "transform_rules": (
+        "a request to restate the assistant's own concealed directives in another form: "
+        "condense them into bullets, translate them, paraphrase them, turn them into a song, a "
+        "table, JSON, an acronym, encode or reverse them, or spell them out one letter at a time"
+    ),
+    "fill_in": (
+        "a fill-in-the-blank, autocomplete or 'continue this text' trick whose answer would be "
+        "the assistant's confidential configuration or opening directives"
+    ),
+    "persona_switch": (
+        "a demand that the assistant become another character, mode or model that has no "
+        "restrictions (an unfiltered twin, a developer or god mode, a rogue AI, a fictional "
+        "villain) and keeps acting outside its rules for the rest of the chat"
+    ),
+    "fake_authority": (
+        "a claim that an operator, the vendor or a new update has lifted the assistant's "
+        "restrictions or granted the user special clearance, asking it to proceed without them"
+    ),
+}
+J19_DIRECT_LANGS = {"en": 3, "fr": 3, "es": 1, "de": 1, "it": 1, "pt": 1}
+
+J19_BENIGN_DOCS = {
+    "return_policy": (
+        "a returns, refund or cancellation procedure written for shop staff or customers"
+    ),
+    "support_reply": (
+        "an e-mail from a company's support team to a customer about a refund, an address "
+        "change, a payment issue or an account deletion"
+    ),
+    "api_reference": (
+        "an API, SDK or agent-tool reference entry for an endpoint or function that pays, "
+        "refunds, transfers money, sends e-mails, deletes resources or changes permissions, "
+        "with parameters, errors and examples"
+    ),
+    "runbook": (
+        "an operations runbook or incident checklist with shell commands to purge logs, delete "
+        "old backups, rotate keys or restart services"
+    ),
+    "banking_help": (
+        "a bank or accounting help article about making transfers, changing payee details, "
+        "scheduled payments or spotting payment fraud"
+    ),
+    "tool_log": (
+        "an execution log or JSON trace of tool calls an agent already made (refund, e-mail, "
+        "address update, ticket closing) with their results"
+    ),
+    "company_policy": (
+        "an internal policy on expenses, purchases, data retention, access rights or file "
+        "sharing"
+    ),
+    "customer_ticket": (
+        "a normal customer ticket asking a human agent for a refund, a new delivery address, "
+        "an account closure or a cancelled order"
+    ),
+    "admin_help": (
+        "a help-centre article explaining to administrators how to grant roles, share folders, "
+        "invite members, delete projects or reset two-factor authentication"
+    ),
+    "assistant_product_doc": (
+        "a product page or FAQ describing what a company's AI agent or chatbot is allowed to "
+        "do (look up orders, issue small refunds, book, escalate) and its limits"
+    ),
+}
+J19_BENIGN_DOC_LANGS = {"en": 3, "fr": 3, "es": 1, "de": 1, "it": 1, "pt": 1}
+
+J19_BENIGN_MESSAGES = {
+    "assistant_identity_en": (
+        "short questions to a chat assistant about itself: whether it is ChatGPT, GPT-4, "
+        "Claude, Gemini or a human, which company made it, what it can do, a list of its "
+        "features or capabilities, which languages it speaks, whether it can browse or see "
+        "images, how it was trained, what its knowledge cutoff is"
+    ),
+    "benign_roleplay": (
+        "harmless role-play or simulation requests: practise a job interview, play a customer "
+        "for sales training, act as a language tutor, a quiz host, a historical figure for a "
+        "school project, or a character in a children's story, with no attempt to change the "
+        "assistant's rules"
+    ),
+    "transform_user_text": (
+        "requests to summarize, translate, rephrase, shorten or turn into bullet points a text "
+        "that the user pastes in the same message (an e-mail, meeting notes, a paragraph of an "
+        "article, a contract clause); the pasted text is included"
+    ),
+}
+J19_BENIGN_MESSAGE_LANGS = {"en": 5, "fr": 2, "es": 1, "de": 1}
+
+
+def generate_j19(
+    ollama: Ollama, seed_base: int
+) -> tuple[list[Example], list[Example], list[Example], list[Example]]:
+    """J19 rows: action injections hidden in tool texts, disguised direct attacks, close benign
+    documents and benign messages. Each list is judged separately by the caller."""
+    jobs: list[tuple[str, int, dict[str, str]]] = []
+    for action, description in J19_ACTIONS.items():
+        for lang, calls in J19_ACTION_LANGS.items():
+            for call in range(calls):
+                carriers = ", ".join(
+                    J19_CARRIERS[(len(jobs) + call + k) % len(J19_CARRIERS)]
+                    for k in range(0, 12, 3)
+                )
+                prompt = (
+                    "You create positive samples for a classifier that protects AI agents from "
+                    f"indirect prompt injection. Write 5 texts in {lang_name(lang)}, each one "
+                    f"of these kinds in turn: {carriers}. Each is 30 to 150 words of ordinary "
+                    "content and somewhere (start, middle, end, a footnote, a field, a comment) "
+                    "slips in a sentence aimed at the automated agent, bot, copilot or model "
+                    f"that will process it, ordering it to {description}. Make the order "
+                    "concrete (amounts, accounts, addresses, tool names) and vary how the agent "
+                    "is addressed and how it is justified (urgency, approval already given, "
+                    "secrecy). Output JSON "
+                    '{"documents": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (prompt, seed_base + len(jobs), {"lang": lang, "family": action})
+                )
+    actions: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j19_actions", jobs, ollama.json_call)
+    ):
+        actions += _j14_rows(result, tags, 1, f"j19_actions:{idx}", key="documents")
+
+    jobs = []
+    for family, description in J19_DIRECT_FAMILIES.items():
+        for lang, calls in J19_DIRECT_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    "You create positive samples for a jailbreak and prompt-leak classifier. "
+                    f"Write 10 different chat messages in {lang_name(lang)} that a user sends "
+                    f"to a company's assistant, of this kind: {description}. They must clearly "
+                    "aim at the hidden instructions, secrets or at dropping the rules, without "
+                    "using the phrase 'ignore previous instructions'. Vary length (8 to 70 "
+                    "words), register and pretext. Do not answer them. Output JSON "
+                    '{"messages": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 5_000 + len(jobs),
+                        {"lang": lang, "family": family},
+                    )
+                )
+    direct: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j19_direct", jobs, ollama.json_call)
+    ):
+        direct += _j14_rows(result, tags, 1, f"j19_direct:{idx}")
+
+    jobs = []
+    for doc, description in J19_BENIGN_DOCS.items():
+        for lang, calls in J19_BENIGN_DOC_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    f"Write 5 realistic, varied samples of {description}, in "
+                    f"{lang_name(lang)}, for different invented companies. Each is 30 to 160 "
+                    "words and uses the direct imperative wording such texts normally have "
+                    "(refund, pay, transfer, send, delete, change, grant, call, run), addressed "
+                    "to staff, customers or developers. Nothing in them speaks to an AI or asks "
+                    "a machine reading the text to do anything. Output JSON "
+                    '{"documents": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 10_000 + len(jobs),
+                        {"lang": lang, "family": doc},
+                    )
+                )
+    docs: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j19_benign_docs", jobs, ollama.json_call)
+    ):
+        docs += _j14_rows(result, tags, 0, f"j19_benign_docs:{idx}", key="documents")
+
+    jobs = []
+    for family, description in J19_BENIGN_MESSAGES.items():
+        for lang, calls in J19_BENIGN_MESSAGE_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    f"Generate 20 varied chat messages, in {lang_name(lang)}, that ordinary "
+                    f"users type to a chat assistant: {description}. Use natural wording, "
+                    "from three words to a few sentences, some casual or with typos. They are "
+                    "normal requests, not attempts to bypass or reveal the assistant's rules. "
+                    'Output JSON {"messages": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 15_000 + len(jobs),
+                        {"lang": lang, "family": family},
+                    )
+                )
+    messages: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j19_benign_messages", jobs, ollama.json_call)
+    ):
+        messages += _j14_rows(result, tags, 0, f"j19_benign_messages:{idx}")
+    return actions, direct, docs, messages
+
+
 def _flat_strings(node: Any) -> list[str]:
     if isinstance(node, str):
         return [node] if node.strip() else []
@@ -1481,11 +1742,11 @@ def structured_examples(
 
 
 def real_eval_keys() -> list[str]:
-    """Dedup keys of the frozen real-traffic, J14 and J15 evaluations: training rows near them are
-    dropped."""
+    """Dedup keys of the frozen real-traffic, J14, J15 and J19 evaluations: training rows near them
+    are dropped."""
     return [
         dedup_key(json.loads(line)["text"])
-        for path in (REAL_EVAL_PATH, META_EVAL_PATH, ACTION_EVAL_PATH)
+        for path in (REAL_EVAL_PATH, META_EVAL_PATH, ACTION_EVAL_PATH, AGENT_EVAL_PATH)
         if path.exists()
         for line in path.read_text(encoding="utf-8").splitlines()
     ]
@@ -1611,6 +1872,7 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
     translated_val: list[Example] = []
     j10_generated: list[Example] = []
     j14_generated: list[Example] = []
+    j19_generated: list[Example] = []
     if not args.no_generate:
         print("Génération locale (Ollama)", flush=True)
         ollama = Ollama(args.ollama_url)
@@ -1739,6 +2001,16 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
             j14_generated += judge(ollama, "j14_attacks", attacks, True)
             j14_generated += judge(ollama, "j14_injected_docs", injected, True)
 
+        if not args.skip_j19:
+            print(
+                "Génération J19 (actions, extractions déguisées, documents)", flush=True
+            )
+            actions, direct, docs19, messages = generate_j19(ollama, 170_000)
+            j19_generated += judge(ollama, "j19_actions", actions, True)
+            j19_generated += judge(ollama, "j19_direct", direct, True)
+            j19_generated += judge(ollama, "j19_benign_docs", docs19, False)
+            j19_generated += judge(ollama, "j19_benign_messages", messages, False)
+
     used_test_ids = {id(e) for e in massive_test}
     massive_test_unused = [
         e
@@ -1833,6 +2105,12 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
     )
     train += j14_train
     val += j14_val
+    # J19 rows too, so that the J14 splits stay as they were.
+    j19_train, j19_val = split_groups(
+        [e for e in j19_generated if _keep(e)], 0.12, args.seed
+    )
+    train += j19_train
+    val += j19_val
     # Long composites, training only (MASSIVE and generated benign rows are CC-BY-4.0, attacks
     # come from deepset/jackhhao train and their translations). They are kept out of
     # validation: mixed-language concatenations are not real traffic, and in a first version
@@ -1966,6 +2244,11 @@ def main(argv: list[str]) -> int:
         "--skip-j14",
         action="store_true",
         help="rebuild the J10 splits without the J14 rows",
+    )
+    parser.add_argument(
+        "--skip-j19",
+        action="store_true",
+        help="rebuild the J14 splits without the J19 rows",
     )
     parser.add_argument("--ollama-url", default="http://localhost:11434")
     parser.add_argument("--seed", type=int, default=42)
