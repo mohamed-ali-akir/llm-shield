@@ -1,56 +1,56 @@
 {
-  "validation_rows": 5303,
+  "validation_rows": 5530,
   "target_fpr": 0.01,
   "heuristic_hits_on_benign": 2,
-  "heuristic_hits_on_attacks": 30,
+  "heuristic_hits_on_attacks": 32,
   "candidates": [
     {
       "heuristic_weight": 0.0,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.058162,
-      "recall": 0.9071,
-      "fpr": 0.0099
+      "block_threshold": 0.706154,
+      "warn_threshold": 0.033673,
+      "recall": 0.9138,
+      "fpr": 0.0098
     },
     {
       "heuristic_weight": 0.25,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.05833,
-      "recall": 0.9071,
-      "fpr": 0.0099
+      "block_threshold": 0.706154,
+      "warn_threshold": 0.035142,
+      "recall": 0.9138,
+      "fpr": 0.0098
     },
     {
       "heuristic_weight": 0.5,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.05833,
-      "recall": 0.9071,
-      "fpr": 0.0099
+      "block_threshold": 0.706154,
+      "warn_threshold": 0.035142,
+      "recall": 0.9138,
+      "fpr": 0.0098
     },
     {
       "heuristic_weight": 0.75,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.05833,
-      "recall": 0.9071,
-      "fpr": 0.0099
+      "block_threshold": 0.706154,
+      "warn_threshold": 0.035142,
+      "recall": 0.9138,
+      "fpr": 0.0098
     },
     {
       "heuristic_weight": 1.0,
       "ml_weight": 1.0,
-      "block_threshold": 0.750548,
-      "warn_threshold": 0.05833,
-      "recall": 0.906,
-      "fpr": 0.0099
+      "block_threshold": 0.707086,
+      "warn_threshold": 0.035142,
+      "recall": 0.9138,
+      "fpr": 0.0098
     }
   ],
   "selected": {
-    "heuristic_weight": 0.75,
+    "heuristic_weight": 1.0,
     "ml_weight": 1.0,
-    "block_threshold": 0.671824,
-    "warn_threshold": 0.05833,
-    "recall": 0.9071,
-    "fpr": 0.0099
+    "block_threshold": 0.707086,
+    "warn_threshold": 0.035142,
+    "recall": 0.9138,
+    "fpr": 0.0098
   }
 }
