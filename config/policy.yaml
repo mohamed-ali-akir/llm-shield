@@ -3,7 +3,10 @@ version: "1.1"
 mode: "enforce"  # enforce | audit
 
 limits:
-  max_prompt_chars: 32000
+  # Texte, arguments d'outils et autres champs lus par l'inspection, en tout. 16 000 caractères
+  # (~4 000 tokens) suffisent à un chatbot et bornent le coût du classifieur (~0,3 s sur un cœur) ;
+  # voir docs/EXPLOITATION.md, « Coût de l'inspection », avant de l'augmenter.
+  max_prompt_chars: 16000
   max_messages: 100
   max_output_tokens: 4096
   allow_client_system_role: true

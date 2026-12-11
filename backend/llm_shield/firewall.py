@@ -374,6 +374,17 @@ def _call_arguments(msg: ChatMessage) -> list[str]:
     return texts
 
 
+def _inspectable_chars(msg: ChatMessage) -> int:
+    """Characters of a message that the inspection may read: text, tool-call arguments, and every
+    other relayed field. `limits.max_prompt_chars` bounds their sum, hence the inspection cost."""
+    fields = _other_fields(msg)
+    return (
+        len(message_text(msg))
+        + sum(len(arguments) for arguments in _call_arguments(msg))
+        + (len(json.dumps(fields, ensure_ascii=False)) if fields else 0)
+    )
+
+
 def _without_refused(messages: list[ChatMessage], dropped: set[int]) -> list[ChatMessage]:
     """Remove the dropped user messages; empty the dropped tool results.
 
@@ -440,6 +451,8 @@ class FirewallContext:
     system_prompts: list[str]
     masker: PIIMasker
     audit_event: AuditEvent | None
+    # Characters sent to the injection detector for this request (per-key budget).
+    inspected_chars: int = 0
 
 
 class FirewallEngine:
@@ -608,33 +621,40 @@ class FirewallEngine:
             units += [("extra", piece) for piece in classifiable_texts(extra_text)]
         return units
 
-    def _classify(self, kind: str, text: str, policy_key: str) -> InjectionResult:
+    def _classify(self, kind: str, text: str, policy_key: str) -> tuple[InjectionResult, int]:
         """Classify one text, reusing the verdict of an identical text seen recently.
 
         The cache is the memory of what the firewall already accepted or refused: a history
-        message classified on an earlier turn is not classified again.
+        message classified on an earlier turn is not classified again. Also returns the number of
+        characters sent to the detector (0 for a cached verdict).
         """
         key = hashlib.sha256(f"{policy_key}\x00{kind}\x00{text}".encode()).hexdigest()
         with self._verdict_lock:
             cached = self._verdicts.get(key)
             if cached is not None:
                 self._verdicts.move_to_end(key)
-                return cached
+                return cached, 0
         result = self.injection_detector.inspect(text, self.policy.injection)
         with self._verdict_lock:
             self._verdicts[key] = result
             if len(self._verdicts) > _VERDICT_CACHE_SIZE:
                 self._verdicts.popitem(last=False)
-        return result
+        return result, len(text)
 
     def clear_verdict_cache(self) -> None:
         """Forget cached verdicts (call after a policy or model change)."""
         with self._verdict_lock:
             self._verdicts.clear()
 
-    def _inspect_injection(self, messages: list[ChatMessage]) -> dict[int, InjectionResult]:
-        """Classify each piece of each selected message; worst result per message index."""
+    def _inspect_injection(
+        self, messages: list[ChatMessage]
+    ) -> tuple[dict[int, InjectionResult], int]:
+        """Classify each piece of each selected message; worst result per message index.
+
+        Also returns the number of characters sent to the detector (cached verdicts excluded).
+        """
         verdicts: dict[int, InjectionResult] = {}
+        classified_chars = 0
         # Verdicts depend on thresholds: an in-place policy change must not reuse old verdicts.
         policy_key = self.policy.injection.model_dump_json()
         last = len(messages) - 1
@@ -643,13 +663,14 @@ class FirewallEngine:
             worst: InjectionResult | None = None
             latency_ms = 0.0
             for kind, text in self._message_units(msg, msg.role == "assistant" and index == last):
-                result = self._classify(kind, text, policy_key)
+                result, chars = self._classify(kind, text, policy_key)
+                classified_chars += chars
                 latency_ms += result.latency_ms
                 if worst is None or (result.blocked, result.score) > (worst.blocked, worst.score):
                     worst = result
             if worst is not None:
                 verdicts[index] = worst.model_copy(update={"latency_ms": latency_ms})
-        return verdicts
+        return verdicts, classified_chars
 
     def _droppable(self, messages: list[ChatMessage], index: int) -> bool:
         """True for a refused history message that may be removed instead of blocking.
@@ -701,7 +722,7 @@ class FirewallEngine:
         blocked = False
 
         # 1. Structural limits, allowed_models, and client system-role policy (short-circuit!)
-        total_chars = sum(len(message_text(m)) for m in messages)
+        total_chars = sum(_inspectable_chars(m) for m in messages)
         if len(messages) > self.policy.limits.max_messages:
             reasons.append("max_messages_exceeded")
         if total_chars > self.policy.limits.max_prompt_chars:
@@ -817,7 +838,7 @@ class FirewallEngine:
                 sanitized_messages.append(msg)
 
         # 3. Prompt injection detection, one message (and one piece of tool data) at a time
-        verdicts = self._inspect_injection(messages)
+        verdicts, inspected_chars = self._inspect_injection(messages)
         for index, verdict in verdicts.items():
             if verdict.blocked:
                 refusals.setdefault(index, []).append("prompt_injection_detected")
@@ -911,6 +932,7 @@ class FirewallEngine:
             system_prompts=system_prompts,
             masker=masker,
             audit_event=audit_event,
+            inspected_chars=inspected_chars,
         )
 
     def leaks_system_prompt(self, text: str, system_prompts: list[str] | None) -> bool:

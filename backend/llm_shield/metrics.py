@@ -77,6 +77,18 @@ class ShieldMetrics:
             ["outcome"],
             registry=reg,
         )
+        self.inspection_rejected = Counter(
+            "llm_shield_inspection_rejected",
+            "Requests refused before inspection: busy (every inspection slot taken, 503) or "
+            "char_budget (inspected characters per minute spent, 429)",
+            ["reason"],
+            registry=reg,
+        )
+        self.inspected_chars = Counter(
+            "llm_shield_inspected_chars",
+            "Characters sent to the injection classifier (cached verdicts excluded)",
+            registry=reg,
+        )
         self.upstream_requests = Counter(
             "llm_shield_upstream_requests",
             "Calls to the upstream LLM by provider and status (HTTP code, timeout or error)",

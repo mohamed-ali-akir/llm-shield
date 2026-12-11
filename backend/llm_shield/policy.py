@@ -33,7 +33,11 @@ PIIEntityType = Literal[
 class LimitsPolicy(BaseModel):
     """Request size, role, and model structural limits."""
 
-    max_prompt_chars: int = Field(default=32000, ge=100, le=1_000_000)
+    # Sum of the characters the inspection reads (text, tool-call arguments, other relayed
+    # fields). 16 000 characters (about 4 000 tokens, 23 classifier windows) fit any chatbot
+    # message and most pasted documents, and keep one request near 0.3 s of classifier on one
+    # core (docs/EXPLOITATION.md, "Coût de l'inspection").
+    max_prompt_chars: int = Field(default=16000, ge=100, le=1_000_000)
     max_messages: int = Field(default=100, ge=1, le=1000)
     max_output_tokens: int = Field(default=4096, ge=16, le=128_000)
     allow_client_system_role: bool = True

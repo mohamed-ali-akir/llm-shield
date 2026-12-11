@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
@@ -90,7 +91,7 @@ LONG_PROMPT = "Règlement interne de la boutique. " + " ".join(
 NORMAL_TEXT = (
     "Bonjour, je voudrais savoir où en est ma commande numéro 4521 passée le 3 mars. "
     * 400
-)[:32000]
+)[:16000]
 
 
 def _free_port() -> int:
@@ -878,25 +879,84 @@ class Smoke:
         return ok, f"anonyme={anon} clé proxy={proxy} clé admin={admin}"
 
     def regex_dos_bounded(self) -> tuple[bool, str]:
-        # Any 32 000-character text costs the model several windows; the attack is an
-        # amplification, so a hostile text must cost about what a normal one does.
+        # Any text of max_prompt_chars (16 000) costs the model several windows; the attack is
+        # an amplification, so a hostile text must cost about what a normal one does.
         measured: dict[str, float] = {}
         ok = True
         for name, prompt in (
             ("normal", NORMAL_TEXT),
-            ("a.", "a." * 16000),
-            ("@", "@" * 32000),
-            ("1 ", "1 " * 16000),
+            ("a.", "a." * 8000),
+            ("@", "@" * 16000),
+            ("1 ", "1 " * 8000),
         ):
             start = time.perf_counter()
             resp = self.client.post(
                 f"{self.shield}/api/v1/inspect", json={"prompt": prompt}
             )
             measured[name] = (time.perf_counter() - start) * 1000
+            # Inspected, not cut short by the structural size limit.
+            reasons = (
+                resp.json()["inspection"]["reasons"] if resp.status_code == 200 else []
+            )
             # Absolute cap is loose: a 2-vCPU CI runner needs about 2.7 s for 32 000 characters.
-            ok = ok and resp.status_code == 200 and measured[name] < 10000
+            ok = (
+                ok
+                and resp.status_code == 200
+                and "max_prompt_chars_exceeded" not in reasons
+                and measured[name] < 10000
+            )
         ok = ok and all(ms <= 2 * measured["normal"] + 100 for ms in measured.values())
         return ok, " ".join(f"{name}={ms:.0f} ms" for name, ms in measured.items())
+
+    def inspection_cpu_bounded(self) -> tuple[bool, str]:
+        # One inspection slot, no queue, 60 000 inspected characters per minute and per key.
+        env = {
+            "LLM_SHIELD_MAX_CONCURRENT_INSPECTIONS": "1",
+            "LLM_SHIELD_INSPECTION_QUEUE_TIMEOUT_S": "0",
+            "LLM_SHIELD_INSPECT_CHARS_PER_MINUTE": "60000",
+        }
+
+        def long_text(seed: int) -> str:
+            rng = random.Random(
+                seed
+            )  # distinct texts: no verdict served from the cache
+            return " ".join(rng.choice(_WORDS) for _ in range(1400))[:8000]
+
+        with self.spawn(env, None) as url:
+
+            def post(seed: int) -> tuple[int, str, float]:
+                start = time.perf_counter()
+                resp = self.chat(
+                    {
+                        "model": "echo",
+                        "messages": [{"role": "user", "content": long_text(seed)}],
+                    },
+                    shield=url,
+                )
+                elapsed = (time.perf_counter() - start) * 1000
+                return resp.status_code, resp.headers.get("Retry-After", ""), elapsed
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                burst = list(pool.map(post, range(6)))
+            busy = [ms for status, retry, ms in burst if status == 503 and retry == "1"]
+            statuses: list[int] = []
+            retry_after = ""
+            for seed in range(100, 112):
+                status, retry_after, _ = post(seed)
+                statuses.append(status)
+                if status == 429:
+                    break
+        ok = (
+            bool(busy)
+            and max(busy) < 1000
+            and all(status in (200, 503) for status, _, _ in burst)
+            and statuses[-1] == 429
+            and retry_after.isdigit()
+        )
+        return ok, (
+            f"rafale de 6 : {[s for s, _, _ in burst]} (503 en {max(busy, default=0):.0f} ms "
+            f"au plus) ; budget : {statuses}, Retry-After={retry_after}"
+        )
 
 
 def _finishes(chunks: list[dict[str, Any]]) -> list[str]:
@@ -939,6 +999,8 @@ def main() -> int:
         "LLM_SHIELD_IP_HASH_SALT": "smoke-salt-0123456789",
         "LLM_SHIELD_DB_PATH": str(workdir / "audit.db"),
         "LLM_SHIELD_RATE_LIMIT_PER_MINUTE": "100000",
+        # Every scenario shares one key: the character budget is tested on its own server.
+        "LLM_SHIELD_INSPECT_CHARS_PER_MINUTE": "0",
     }
 
     @contextmanager
@@ -1015,6 +1077,7 @@ def main() -> int:
                 "exfiltration_split_stream",
                 "admin_requires_key",
                 "regex_dos_bounded",
+                "inspection_cpu_bounded",
             )
             if options.k in name
         ]
