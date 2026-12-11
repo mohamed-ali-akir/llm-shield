@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import socket
@@ -22,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+from llm_shield import workers
 from llm_shield.config import Settings
 from llm_shield.main import create_app
 from llm_shield.workers import WorkerCheck, declared_workers
@@ -38,6 +40,7 @@ ADMIN = {"Authorization": "Bearer adm"}
         ({}, ["uvicorn", "--workers", "3"], 3),
         ({}, ["uvicorn", "--workers=2"], 2),
         ({}, ["gunicorn", "-w", "5", "-k", "uvicorn.workers.UvicornWorker"], 5),
+        ({}, ["gunicorn", "-w4"], 4),
         ({"WEB_CONCURRENCY": "abc"}, ["uvicorn", "--workers", "x"], 1),
     ],
 )
@@ -96,16 +99,46 @@ def test_another_live_worker_in_the_shared_database_is_seen(
     assert health["metrics"]["workers_seen"] == 1 and health["metrics"]["partial"] is False
 
 
-def test_stale_worker_is_forgotten(tmp_path: Path) -> None:
+@pytest.mark.parametrize("probe", [True, False], ids=["posix", "windows"])
+def test_live_worker_stays_seen_and_crashed_worker_is_forgotten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: bool
+) -> None:
+    monkeypatch.setattr(workers, "_PROBE_PROCESSES", probe)
+    other_pid = os.getppid()
+    alive = {other_pid: True}
+    monkeypatch.setattr(workers, "_alive", lambda pid: alive.get(pid, False))
     clock = [1000.0]
-    crashed = WorkerCheck(
-        tmp_path / "a.db", environ={}, argv=[], pid=os.getppid(), clock=lambda: clock[0]
+    other = WorkerCheck(
+        tmp_path / "a.db", environ={}, argv=[], pid=other_pid, clock=lambda: clock[0]
     )
-    crashed.heartbeat()
     me = WorkerCheck(tmp_path / "a.db", environ={}, argv=[], clock=lambda: clock[0])
+    other.heartbeat()
     assert me.status().workers_seen == 2
-    clock[0] += 3600
+    # A live worker that beats every HEARTBEAT_S stays seen, however long the server runs.
+    for _ in range(30):
+        clock[0] += workers.HEARTBEAT_S
+        other.heartbeat()
+    assert me.status().workers_seen == 2
+    # It crashes (no clean stop): forgotten at once on POSIX, after STALE_S elsewhere.
+    alive[other_pid] = False
+    assert me.status().workers_seen == (1 if probe else 2)
+    clock[0] += workers.STALE_S + 1
     assert me.status().workers_seen == 1
+
+
+def test_heartbeat_task_keeps_the_worker_registered(tmp_path: Path) -> None:
+    check = WorkerCheck(tmp_path / "a.db", environ={}, argv=[])
+    calls: list[int] = []
+    check.status = lambda: calls.append(1)  # type: ignore[method-assign,assignment,return-value]
+
+    async def run() -> None:
+        task = asyncio.create_task(check.run_heartbeat(0.01))
+        await asyncio.sleep(0.1)
+        task.cancel()
+
+    asyncio.run(run())
+    assert len(calls) >= 3
+    check.close()
 
 
 def test_multiproc_dir_makes_several_workers_complete(
@@ -159,6 +192,8 @@ def test_real_uvicorn_two_workers_without_multiproc_dir_is_partial(tmp_path: Pat
                 pass
             time.sleep(0.5)
         assert health is not None, log.read_text(errors="replace")
+        # Both processes registered themselves in the shared database.
+        assert health["metrics"]["workers_seen"] == 2, health
         assert health["metrics"]["partial"] is True
         assert health["metrics"]["workers_declared"] == 2
         metrics = httpx.get(f"{base}/metrics", headers=ADMIN, timeout=5).text

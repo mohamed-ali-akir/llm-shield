@@ -128,13 +128,13 @@ class ShieldMetrics:
             "1 when several workers run without PROMETHEUS_MULTIPROC_DIR: this scrape shows "
             "only the worker that answered it",
             registry=reg,
-            multiprocess_mode="max",
+            multiprocess_mode="livemax",
         )
         self.workers_seen = Gauge(
             "llm_shield_workers_seen",
             "Live LLM-Shield workers of this machine, as seen in the shared audit database",
             registry=reg,
-            multiprocess_mode="max",
+            multiprocess_mode="livemax",
         )
 
     def observe_http(self, route: str, method: str, status: int, seconds: float) -> None:

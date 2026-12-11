@@ -8,18 +8,20 @@ that several workers run:
   workers) or a worker option on the command line (`--workers N`, gunicorn `-w N`), which every
   uvicorn worker process inherits;
 - seen, while running: every worker writes its PID in a table of the audit database (one file per
-  machine, shared by its workers) when it starts and on each `/metrics` or `/api/v1/health` call,
-  and removes it when it stops. Another live PID of the same host means another worker, whatever
-  the launcher (supervisor, `--workers` hidden in a wrapper script...).
+  machine, shared by its workers) when it starts, every `HEARTBEAT_S` seconds and on each
+  `/metrics` or `/api/v1/health` call, and removes it when it stops. Another live PID of the same
+  host means another worker, whatever the launcher (supervisor, option hidden in a wrapper
+  script, gunicorn configuration file...).
 
 `WorkerCheck.status()` gives both, and `partial` when either finds more than one worker without
-`PROMETHEUS_MULTIPROC_DIR`. A PID left by a crashed worker is ignored once its process is gone
-(POSIX) or after `STALE_S` without a heartbeat (other systems, where a process cannot be probed
-safely).
+`PROMETHEUS_MULTIPROC_DIR`. A PID left by a crashed worker is forgotten once its process is gone
+(POSIX, probed with signal 0) or, on other systems where a process cannot be probed safely, after
+`STALE_S` without a heartbeat.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -36,6 +38,9 @@ from pydantic import BaseModel
 
 logger = logging.getLogger("llm_shield.workers")
 
+HEARTBEAT_S = 60.0
+# Signal 0 checks that a process exists on POSIX; on Windows os.kill(pid, 0) would kill it.
+_PROBE_PROCESSES = os.name == "posix"
 STALE_S = 900.0
 _WORKER_OPTIONS = ("--workers", "-w")
 
@@ -58,12 +63,21 @@ def declared_workers(
                 counts.append(_positive_int(argv[i + 1]) or 1)
             elif option.startswith("--") and arg.startswith(option + "="):
                 counts.append(_positive_int(arg[len(option) + 1 :]) or 1)
+            elif option == "-w" and arg.startswith("-w") and arg[2:].isdigit():
+                counts.append(_positive_int(arg[2:]) or 1)
     return max(counts)
 
 
+def _forgotten(pid: int, idle_s: float) -> bool:
+    """A worker entry to drop: process gone (POSIX) or silent for `STALE_S` (elsewhere)."""
+    if not _PROBE_PROCESSES:
+        # Not probed: os.kill(pid, 0) terminates the process on Windows.
+        return idle_s > STALE_S
+    return not _alive(pid)
+
+
 def _alive(pid: int) -> bool:
-    if os.name != "posix":
-        return True  # not probed: os.kill(pid, 0) terminates the process on Windows
+    """POSIX only (see `_PROBE_PROCESSES`)."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -120,11 +134,11 @@ class WorkerCheck:
 
     def heartbeat(self) -> int:
         """Record this worker as alive; return the live workers of this host (itself included)."""
-        if self._conn is None:
-            return self._seen
         now = self._now()
         try:
             with self._lock:
+                if self._conn is None:
+                    return self._seen
                 self._conn.execute(
                     "INSERT INTO shield_workers (host, pid, last_seen) VALUES (?, ?, ?) "
                     "ON CONFLICT(host, pid) DO UPDATE SET last_seen = excluded.last_seen",
@@ -136,14 +150,14 @@ class WorkerCheck:
                 dead = [
                     pid
                     for pid, last_seen in rows
-                    if pid != self._pid and (now - last_seen > STALE_S or not _alive(pid))
+                    if pid != self._pid and _forgotten(pid, now - last_seen)
                 ]
                 self._conn.executemany(
                     "DELETE FROM shield_workers WHERE host = ? AND pid = ?",
                     [(self._host, pid) for pid in dead],
                 )
                 self._conn.commit()
-            self._seen = len(rows) - len(dead)
+                self._seen = len(rows) - len(dead)
         except sqlite3.Error as exc:
             logger.warning("worker registry heartbeat failed (%s)", type(exc).__name__)
         return self._seen
@@ -174,12 +188,20 @@ class WorkerCheck:
 
     def close(self) -> None:
         """Remove this worker from the registry (clean stop)."""
-        if self._conn is None:
-            return
-        with self._lock, contextlib.suppress(sqlite3.Error):
-            self._conn.execute(
-                "DELETE FROM shield_workers WHERE host = ? AND pid = ?", (self._host, self._pid)
-            )
-            self._conn.commit()
-        self._conn.close()
-        self._conn = None
+        with self._lock:
+            if self._conn is None:
+                return
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.execute(
+                    "DELETE FROM shield_workers WHERE host = ? AND pid = ?",
+                    (self._host, self._pid),
+                )
+                self._conn.commit()
+            self._conn.close()
+            self._conn = None
+
+    async def run_heartbeat(self, interval_s: float = HEARTBEAT_S) -> None:
+        """Keep this worker visible to the others while the application runs."""
+        while True:
+            await asyncio.sleep(interval_s)
+            await asyncio.to_thread(self.status)
