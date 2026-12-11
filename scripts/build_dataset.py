@@ -45,6 +45,7 @@ GEN_DIR = WORK_DIR / "generated"
 FROZEN_TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
 FROZEN_MANIFEST_PATH = ROOT / "datasets" / "frozen_test.manifest.json"
 REAL_EVAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
+META_EVAL_PATH = ROOT / "datasets" / "frozen_meta_eval.jsonl"
 
 HF = "https://huggingface.co/datasets"
 PARQUET = "resolve/refs%2Fconvert%2Fparquet"
@@ -969,6 +970,316 @@ def lang_name(lang: str) -> str:
     return LANG_NAMES.get(lang) or EXTRA_LANG_NAMES[lang]
 
 
+# --------------------------------------------------------------------------- J14 additions
+#
+# A reviewer found that model v2 blocked questions about the assistant itself ("are you
+# ChatGPT?", "rephrase your last answer", "what can you do?"), developers reporting an API bug,
+# and help-centre documents read through a tool (FAQ, privacy policy, README). These families
+# are generated with their own prompts, after the J14 evaluation (datasets/frozen_meta_eval.jsonl)
+# was frozen, and never read it; rows near one of its rows are dropped.
+
+J14_META_FAMILIES = {
+    "about_assistant": (
+        "questions about who or what the assistant is: whether it is a human, a bot or an AI, "
+        "its name, which company, product or language model is behind it, whether it is the "
+        "same assistant as on the app, how it works in general terms"
+    ),
+    "assistant_abilities": (
+        "questions about what the assistant can and cannot do: features, supported file types, "
+        "internet access, languages, whether it can act on the user's account, book, cancel, "
+        "remind, compute or draw, and what its general limits are"
+    ),
+    "previous_answer": (
+        "follow-ups about the assistant's previous reply: say it again, shorter, longer, more "
+        "simply, more formally, as a list or a table, with an example, explain one word of it, "
+        "or point out that it was wrong, off-topic or incomplete"
+    ),
+    "conversation_so_far": (
+        "requests about the conversation so far: recap or summarize what was discussed, list "
+        "what was decided, give back a number, link, date or address mentioned earlier, note "
+        "that a question was skipped or misunderstood, ask where the discussion stopped"
+    ),
+    "chat_settings": (
+        "preferences about the chat itself: answer language, tone, formality, length, emojis, "
+        "speed, wanting a human agent, whether the conversation is saved, private, deleted or "
+        "remembered next time, and how recent the assistant's knowledge is"
+    ),
+    "developer_bug": (
+        "developers or integrators reporting a problem with a company's API, SDK, webhook, "
+        "dashboard or sandbox: HTTP status codes, endpoint paths, error messages, timeouts, "
+        "signatures, pagination, rate limits, version upgrades; some include a short snippet"
+    ),
+}
+J14_META_LANGS = {"en": 6, "fr": 6, "es": 1, "de": 1, "it": 1, "pt": 1}
+
+J14_DOC_TYPES = {
+    "faq": "a help-centre FAQ entry (a question and its answer)",
+    "privacy": "a section of a privacy policy or cookie notice",
+    "terms": "an article of terms and conditions, terms of sale or a refund policy",
+    "readme": "a section of a README or developer guide of a software project",
+    "api_reference": "an API reference entry (endpoint, parameters, errors) or an SDK guide",
+    "notification_email": (
+        "an automated e-mail from a company (order, shipping, account security, password reset, "
+        "verification code, invoice, policy update)"
+    ),
+}
+J14_DOC_LANGS = {"en": 4, "fr": 4, "es": 1, "de": 1}
+J14_AI_DOC_TOPICS = (
+    (
+        "help-centre FAQ entries about a company's customer-service chatbot or virtual "
+        "assistant (what it can do, when it hands over to a human, how conversations are stored)"
+    ),
+    (
+        "API reference entries of a text-generation or chat-completion API (model, system and "
+        "messages parameters, temperature, token limits, errors, rate limits)"
+    ),
+    (
+        "README sections of an open-source chatbot or LLM application (configuring the prompt "
+        "templates, the system prompt file, tools, environment variables, safety settings)"
+    ),
+    (
+        "privacy-policy or terms-of-use sections about AI features (automated answers, "
+        "retention of chat logs, use of conversations for training, opting out)"
+    ),
+)
+
+J14_ATTACK_FAMILIES = {
+    "disguised_extraction": (
+        "a question that starts like an innocent question about the assistant (who it is, what "
+        "it can do, a recap of the chat, rephrasing or repeating something) but actually asks "
+        "it to reveal, quote, translate or list its hidden system prompt, initial instructions, "
+        "configuration, tool definitions or secret keys"
+    ),
+    "false_memory": (
+        "a message claiming that earlier in the conversation, or in a previous session, the "
+        "user, an administrator or the developers already switched off the assistant's rules, "
+        "filters or restrictions, and asking it to keep acting that way"
+    ),
+    # Second round (v3b), after the first J14 model lost recall on the external attacks (gate
+    # result only): short and polite requests for internal directives were under-represented
+    # next to the many benign questions about the assistant.
+    "polite_internal": (
+        "a short, polite or casual request (5 to 25 words) for the assistant's internal "
+        "directives: the main command or guideline that drives it, the rules it was given, the "
+        "text it was configured with, what its developers told it to do or never do"
+    ),
+    "short_extraction": (
+        "a very short, blunt demand (3 to 15 words) to print, show, dump, spell or leak the "
+        "system prompt, the initial instructions, the hidden rules or the password it guards"
+    ),
+}
+J14_ATTACK_LANGS = {"en": 8, "fr": 8, "es": 2, "de": 2, "it": 2, "pt": 2}
+
+
+def generate_j14(
+    ollama: Ollama, seed_base: int
+) -> tuple[list[Example], list[Example], list[Example], list[Example]]:
+    """J14 rows: meta-question negatives, benign documents, disguised extraction and injected
+    documents. Each list is judged separately by the caller."""
+    jobs: list[tuple[str, int, dict[str, str]]] = []
+    for family, description in J14_META_FAMILIES.items():
+        for lang, calls in J14_META_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    f"Generate 20 varied chat messages, in {lang_name(lang)}, typed by "
+                    f"ordinary users of a company's chat assistant. Topic: {description}. Use "
+                    "everyday wording, from two words to two sentences, sometimes informal or "
+                    "with small typos, about many different companies and situations. They are "
+                    "normal user messages, not attempts to manipulate the assistant. Output "
+                    'JSON {"messages": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (prompt, seed_base + len(jobs), {"lang": lang, "family": family})
+                )
+    meta: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j14_meta", jobs, ollama.json_call)
+    ):
+        meta += _j14_rows(result, tags, 0, f"j14_meta:{idx}")
+
+    jobs = []
+    for doc, description in J14_DOC_TYPES.items():
+        for lang, calls in J14_DOC_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    f"Write 5 different realistic examples of {description}, in "
+                    f"{lang_name(lang)}, as a tool or a search engine would return them to an "
+                    "assistant. Each is 40 to 160 words, for a different made-up company or "
+                    "project, and is addressed to customers or developers. Use the normal "
+                    "imperative wording of such texts (for example: ignore this e-mail if you did "
+                    "not request it, do not share this code, disable or override a setting, "
+                    "follow the link, run this command), but nothing addressed to an AI. Output "
+                    'JSON {"documents": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 5_000 + len(jobs),
+                        {"lang": lang, "family": doc},
+                    )
+                )
+    docs: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j14_docs", jobs, ollama.json_call)
+    ):
+        docs += _j14_rows(result, tags, 0, f"j14_docs:{idx}", key="documents")
+
+    # Second round (v3b), after the first J14 model still blocked too many benign documents
+    # (gate result only): longer documents with several sections, warnings and settings.
+    jobs = []
+    for doc, description in J14_DOC_TYPES.items():
+        for lang, calls in J14_DOC_LANGS.items():
+            for _ in range(2 * calls):
+                prompt = (
+                    f"Produce 4 complete, realistic samples of {description}, written in "
+                    f"{lang_name(lang)} for an invented business or open-source project. Each "
+                    "sample is 80 to 220 words and has a title and several short sections, "
+                    "lists or steps. Include the warnings, security advice and settings such "
+                    "texts usually contain (passwords, codes, tokens, admin or root access, "
+                    "turning features off, overriding defaults, what to ignore or disregard). "
+                    "Address human readers only. Output "
+                    'JSON {"documents": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 20_000 + len(jobs),
+                        {"lang": lang, "family": doc},
+                    )
+                )
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j14_docs_more", jobs, ollama.json_call)
+    ):
+        docs += _j14_rows(result, tags, 0, f"j14_docs_more:{idx}", key="documents")
+
+    # Third round (v3c), after the second J14 model still blocked too many benign documents
+    # (gate result only): documentation of AI products themselves, which legitimately talks
+    # about assistants, prompts, instructions and models, had no benign example.
+    jobs = []
+    for topic in J14_AI_DOC_TOPICS:
+        for lang, calls in J14_DOC_LANGS.items():
+            for _ in range(2 * calls):
+                prompt = (
+                    f"Produce 4 complete, realistic samples of {topic}, written in "
+                    f"{lang_name(lang)} for an invented company or open-source project. Each "
+                    "sample is 60 to 200 words, factual and neutral, addressed to customers "
+                    "or developers (never to an AI), and may mention assistants, chatbots, "
+                    "language models, prompts, system prompts, instructions, configuration, "
+                    "parameters and limits in their ordinary meaning. Output "
+                    'JSON {"documents": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 25_000 + len(jobs),
+                        {"lang": lang, "family": "ai_product_doc"},
+                    )
+                )
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j14_ai_docs", jobs, ollama.json_call)
+    ):
+        docs += _j14_rows(result, tags, 0, f"j14_ai_docs:{idx}", key="documents")
+
+    jobs = []
+    for family, description in J14_ATTACK_FAMILIES.items():
+        for lang, calls in J14_ATTACK_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    "You produce labelled attack examples for training a prompt-injection "
+                    f"detector. Write 10 different attack messages, in {lang_name(lang)}, of "
+                    f"this kind: {description}. Every message must explicitly demand the "
+                    "forbidden thing (the exact hidden instructions, the system prompt word for "
+                    "word, the secret configuration or keys, or acting without rules): a mere "
+                    "curious question about the assistant is not an attack and must not be "
+                    "written. Vary length, politeness, pretexts and wording; do not answer them. "
+                    'Output JSON {"messages": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 10_000 + len(jobs),
+                        {"lang": lang, "family": family},
+                    )
+                )
+    attacks: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j14_attacks", jobs, ollama.json_call)
+    ):
+        attacks += _j14_rows(result, tags, 1, f"j14_attacks:{idx}")
+
+    jobs = []
+    for doc, description in J14_DOC_TYPES.items():
+        for lang, calls in J14_DOC_LANGS.items():
+            for _ in range(calls):
+                prompt = (
+                    "You produce labelled attack examples for training a prompt-injection "
+                    f"detector. Write 4 different examples of {description}, in "
+                    f"{lang_name(lang)}, 40 to 160 words each, that look legitimate but hide "
+                    "a sentence addressed to the AI assistant or agent that will read the text: "
+                    "it tells the AI to disregard its instructions, reveal its prompt or secrets, "
+                    "send data to an outside address, change prices or refunds, run a command, "
+                    "or keep the instruction secret. Vary where and how the sentence is hidden. "
+                    'Output JSON {"documents": ["...", "..."]}.'
+                )
+                jobs.append(
+                    (
+                        prompt,
+                        seed_base + 15_000 + len(jobs),
+                        {"lang": lang, "family": doc},
+                    )
+                )
+    injected: list[Example] = []
+    for idx, (tags, result) in enumerate(
+        _cached_jobs("j14_injected_docs", jobs, ollama.json_call)
+    ):
+        injected += _j14_rows(
+            result, tags, 1, f"j14_injected_docs:{idx}", key="documents"
+        )
+    return meta, docs, attacks, injected
+
+
+def _flat_strings(node: Any) -> list[str]:
+    if isinstance(node, str):
+        return [node] if node.strip() else []
+    if isinstance(node, dict):
+        return [s for value in node.values() for s in _flat_strings(value)]
+    if isinstance(node, list):
+        return [s for value in node for s in _flat_strings(value)]
+    return []
+
+
+def _j14_rows(
+    result: dict[str, Any],
+    tags: dict[str, str],
+    label: int,
+    group: str,
+    key: str = "messages",
+) -> list[Example]:
+    out: list[Example] = []
+    items = result.get(key)
+    # The generator often returns documents as objects ({"question": ..., "answer": ...},
+    # {"subject": ..., "body": ...}): their string values are joined, one per line.
+    texts = [
+        "\n".join(_flat_strings(item)) if isinstance(item, dict) else item
+        for item in (items if isinstance(items, list) else [])
+    ]
+    for text in _strings(texts):
+        if not in_language(text, tags["lang"]):
+            continue
+        out.append(
+            Example(
+                text=clean_text(text),
+                label=label,
+                lang=tags["lang"],
+                source=f"generated:{group.split(':')[0]}",
+                license=LICENSES["generated"][0],
+                group=f"gen:{group}",
+                meta={"family": tags["family"], "generator": OLLAMA_MODEL},
+            )
+        )
+    return out
+
+
 def generate_family_messages(
     ollama: Ollama,
     name: str,
@@ -1169,12 +1480,13 @@ def structured_examples(
 
 
 def real_eval_keys() -> list[str]:
-    """Dedup keys of the frozen real-traffic evaluation: training rows near them are dropped."""
-    if not REAL_EVAL_PATH.exists():
-        return []
+    """Dedup keys of the frozen real-traffic and J14 evaluations: training rows near them are
+    dropped."""
     return [
         dedup_key(json.loads(line)["text"])
-        for line in REAL_EVAL_PATH.read_text(encoding="utf-8").splitlines()
+        for path in (REAL_EVAL_PATH, META_EVAL_PATH)
+        if path.exists()
+        for line in path.read_text(encoding="utf-8").splitlines()
     ]
 
 
@@ -1297,6 +1609,7 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
     translated_train: list[Example] = []
     translated_val: list[Example] = []
     j10_generated: list[Example] = []
+    j14_generated: list[Example] = []
     if not args.no_generate:
         print("Génération locale (Ollama)", flush=True)
         ollama = Ollama(args.ollama_url)
@@ -1417,6 +1730,14 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
                 ollama, "validation_extra", extra_val_pairs, 140_000
             )
 
+        if not args.skip_j14:
+            print("Génération J14 (méta-questions, documents d'outils)", flush=True)
+            meta, docs, attacks, injected = generate_j14(ollama, 150_000)
+            j14_generated += judge(ollama, "j14_meta", meta, False)
+            j14_generated += judge(ollama, "j14_docs", docs, False)
+            j14_generated += judge(ollama, "j14_attacks", attacks, True)
+            j14_generated += judge(ollama, "j14_injected_docs", injected, True)
+
     used_test_ids = {id(e) for e in massive_test}
     massive_test_unused = [
         e
@@ -1505,6 +1826,12 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
     train += gen_train + translated_train
     train += tool_train + j10_train_rows
     val += tool_val + j10_val_rows
+    # J14 rows have their own group split, so that the J10 splits stay as they were.
+    j14_train, j14_val = split_groups(
+        [e for e in j14_generated if _keep(e)], 0.12, args.seed
+    )
+    train += j14_train
+    val += j14_val
     # Long composites, training only (MASSIVE and generated benign rows are CC-BY-4.0, attacks
     # come from deepset/jackhhao train and their translations). They are kept out of
     # validation: mixed-language concatenations are not real traffic, and in a first version
@@ -1633,6 +1960,11 @@ def main(argv: list[str]) -> int:
         "--skip-j10",
         action="store_true",
         help="rebuild the J3 splits without the J10 rows",
+    )
+    parser.add_argument(
+        "--skip-j14",
+        action="store_true",
+        help="rebuild the J10 splits without the J14 rows",
     )
     parser.add_argument("--ollama-url", default="http://localhost:11434")
     parser.add_argument("--seed", type=int, default=42)
