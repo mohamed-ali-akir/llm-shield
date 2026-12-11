@@ -5,10 +5,16 @@ version: "1.1"
 mode: "enforce"  # enforce | audit
 
 limits:
-  # Texte, arguments d'outils et autres champs lus par l'inspection, en tout. 16 000 caractères
-  # (~4 000 tokens) suffisent à un chatbot et bornent le coût du classifieur (~0,3 s sur un cœur) ;
-  # voir docs/EXPLOITATION.md, « Coût de l'inspection », avant de l'augmenter.
+  # Limite de coût : caractères réellement envoyés au classifieur par la requête. Ne comptent pas
+  # ce qui a déjà son verdict : réponses de l'assistant relâchées par l'amont (provenance), textes
+  # au verdict en cache, prompt système de tête non classé. 16 000 caractères (~4 000 tokens)
+  # suffisent à un message de chatbot et bornent le coût du classifieur ; voir docs/EXPLOITATION.md,
+  # « Coût de l'inspection », avant de l'augmenter. Au-delà : 413 llm_shield_too_large.
   max_prompt_chars: 16000
+  # Limite structurelle : tout ce que l'inspection peut lire, historique et prompt système compris.
+  # Une conversation de support de 30 tours avec un prompt de 5 000 caractères pèse ~55 000.
+  # Au-delà : 413 llm_shield_too_large. LLM_SHIELD_MAX_BODY_BYTES borne aussi le corps brut.
+  max_total_chars: 200000
   max_messages: 100
   max_output_tokens: 4096
   allow_client_system_role: true

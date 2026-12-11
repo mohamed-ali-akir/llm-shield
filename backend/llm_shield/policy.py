@@ -36,11 +36,19 @@ PIIEntityType = Literal[
 class LimitsPolicy(BaseModel):
     """Request size, role, and model structural limits."""
 
-    # Sum of the characters the inspection reads (text, tool-call arguments, other relayed
-    # fields). 16 000 characters (about 4 000 tokens, 23 classifier windows) fit any chatbot
-    # message and most pasted documents, and keep one request near 0.3 s of classifier on one
-    # core (docs/EXPLOITATION.md, "Coût de l'inspection").
+    # Cost limit: characters the request sends to the injection classifier. What already has a
+    # verdict is not counted: assistant replies released from the upstream (provenance), texts
+    # with a cached verdict, leading system messages that are not classified. 16 000 characters
+    # (about 4 000 tokens, 23 classifier windows) fit any chatbot message and most pasted
+    # documents, and keep one request near 0.3 s of classifier on one core (docs/EXPLOITATION.md,
+    # "Coût de l'inspection"). Past it: 413 `llm_shield_too_large`, nothing classified.
     max_prompt_chars: int = Field(default=16000, ge=100, le=1_000_000)
+    # Structural limit: every character of the request the inspection may read (text of every
+    # message, operator prompt and history included, tool-call arguments, other relayed fields).
+    # Much higher than the cost limit: a 30-turn support conversation with a 5 000-character
+    # prompt weighs about 55 000. Past it: 413 `llm_shield_too_large`. LLM_SHIELD_MAX_BODY_BYTES
+    # (256 KiB by default) bounds the raw body before parsing.
+    max_total_chars: int = Field(default=200_000, ge=1000, le=10_000_000)
     max_messages: int = Field(default=100, ge=1, le=1000)
     max_output_tokens: int = Field(default=4096, ge=16, le=128_000)
     allow_client_system_role: bool = True
