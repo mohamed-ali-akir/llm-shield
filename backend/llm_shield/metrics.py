@@ -65,6 +65,13 @@ class ShieldMetrics:
             "Upstream outputs blocked by the output guard",
             registry=reg,
         )
+        self.would_block = Counter(
+            "llm_shield_would_block",
+            "Audit mode: requests (stage=input) or responses (stage=output) that enforce mode "
+            "would have blocked, by endpoint",
+            ["stage", "endpoint"],
+            registry=reg,
+        )
         self.rate_limited = Counter(
             "llm_shield_rate_limited",
             "Requests refused by the rate limit, by client (key name, admin or anonymous)",
@@ -113,8 +120,14 @@ class ShieldMetrics:
         self.firewall_decisions.labels(event.decision, event.endpoint).inc()
         self.firewall_latency.labels(event.endpoint).observe(event.latency_ms / 1000.0)
 
+        if event.would_block:
+            self.would_block.labels("input", event.endpoint).inc()
+
     def on_output_blocked(self) -> None:
         self.output_blocked.inc()
+
+    def on_would_block(self, stage: str, endpoint: str) -> None:
+        self.would_block.labels(stage, endpoint).inc()
 
     def render(self) -> tuple[bytes, str]:
         """Return the exposition text and its content type, aggregated across workers."""

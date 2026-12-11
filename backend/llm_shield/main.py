@@ -348,6 +348,14 @@ def create_app(
             await asyncio.to_thread(
                 audit_store.mark_output_blocked, ctx.audit_event.id, guard.reasons
             )
+        if guard.would_block and ctx.audit_event is not None:
+            # Audit mode: the response passed, but enforce mode would have blocked it.
+            await asyncio.to_thread(
+                audit_store.mark_output_would_block,
+                ctx.audit_event.id,
+                guard.would_block,
+                ctx.audit_event.endpoint,
+            )
 
     def _log_output_notes(request_id: str, guard: ResponseGuard) -> None:
         # Findings that did not block (PII logged or masked, links neutralized): types only.
@@ -367,6 +375,9 @@ def create_app(
             "output_notes": guard.notes,
             "latency_ms": ctx.summary.latency_ms,
         }
+        if ctx.summary.would_block or guard.would_block:
+            info["would_block"] = ctx.summary.would_block
+            info["output_would_block"] = guard.would_block
         if capped:
             info["max_tokens_capped"] = capped
         return info

@@ -1,5 +1,7 @@
 # Politique déclarative LLM-Shield
 version: "1.1"
+# audit : rien n'est bloqué (sauf un secret dans une réponse), ce qui l'aurait été est marqué
+# would_block dans le journal ; procédure de relecture dans docs/EXPLOITATION.md.
 mode: "enforce"  # enforce | audit
 
 limits:
@@ -99,3 +101,10 @@ output:
   pii_allowlist: []  # ex. ["*@modaline.fr", "01 23 45 67 89", "FR76 3000 4000 0312 3456 7890 143"]
   # Streaming : retenue maximale d'un élément inachevé (lien, balise, valeur sensible).
   stream_max_holdback_chars: 1024
+  # Chaînes protégées (jetons canari, codes internes du prompt) : jamais dans une réponse, même
+  # citées en une ligne. Casse, accents, espaces et séparateurs ignorés ; aussi cherchées à
+  # l'envers et en Base64 ; en flux, aucun caractère n'est émis. "motif:" = forme, # chiffre,
+  # ? lettre ou chiffre. 6 à 64 lettres ou chiffres par entrée.
+  protected_strings: []  # ex. ["STAFF-7781-XQ", "motif:PROMO-####-??"]
+  # Client qui envoie une chaîne protégée (il l'a lue quelque part) : allow | log | block.
+  protected_strings_input_action: "log"

@@ -14,9 +14,12 @@ from typing import Any, get_args
 
 from pydantic import BaseModel
 
+from llm_shield.detectors.canary import b64_spans, protected_matcher
 from llm_shield.detectors.injection import InjectionDetector, InjectionResult
 from llm_shield.detectors.output_guard import (
+    AUDIT_ENFORCED_REASONS,
     BLOCKED_OUTPUT_MESSAGE,
+    PROTECTED_LEAK,
     LeakTracker,
     OutputGuard,
     OutputInspectionResult,
@@ -99,8 +102,18 @@ class SafeStreamProcessor:
         pii_policy: PIIPolicy | None = None,
         tracker: LeakTracker | None = None,
         recorder: Callable[[str], None] | None = None,
+        audit: bool = False,
     ) -> None:
         self._guard = output_guard
+        # Audit mode: findings are recorded in `would_block` and the text keeps flowing, except a
+        # secret (AUDIT_ENFORCED_REASONS), which still blocks.
+        self._audit = audit
+        self.would_block: list[str] = []
+        self._protected = (
+            protected_matcher(tuple(output_policy.protected_strings))
+            if output_policy.enabled
+            else None
+        )
         # Called with the whole released text once the stream ends unblocked (provenance memory).
         self._recorder = recorder
         self._released: list[str] = []
@@ -123,10 +136,26 @@ class SafeStreamProcessor:
         self._pending = ""
         return ""
 
+    def _violation(self, reasons: list[str]) -> bool:
+        """Block on `reasons` (True), or, in audit mode, record them and let the text pass."""
+        if self._audit and not AUDIT_ENFORCED_REASONS.intersection(reasons):
+            self._record_would_block(reasons)
+            return False
+        self._block(reasons)
+        return True
+
+    def _record_would_block(self, reasons: list[str]) -> None:
+        for reason in reasons:
+            if reason not in self.would_block:
+                self.would_block.append(reason)
+
     def _hold_start(self) -> int:
         # Elements found finished stay finished as text is appended: resume the scan after them.
         self._construct_from = pending_construct_start(self._pending, self._construct_from)
-        return min(pending_pii_start(self._pending), self._construct_from)
+        start = min(pending_pii_start(self._pending), self._construct_from)
+        if self._protected is not None:
+            start = min(start, self._protected.hold_start(self._pending))
+        return start
 
     def _cut(self) -> int:
         """Length of the pending prefix that can be released now (0: keep everything).
@@ -156,9 +185,12 @@ class SafeStreamProcessor:
             return 0
         if 0 < cut < len(self._pending):
             # Never split a complete link, tag or URL (each half would pass the checks alone)...
-            for start, end in sorted(construct_spans(self._pending)):
+            # (a Base64 run is decoded whole when checked, and an open run is kept)...
+            runs = b64_spans(self._pending)
+            for start, end in sorted(construct_spans(self._pending) + runs):
                 if start < cut < end:
-                    cut = end if forced else start
+                    open_run = (start, end) in runs and end == len(self._pending)
+                    cut = end if forced and not open_run else start
             # ...nor a value already detected.
             for match in detect_pii(self._pending):
                 if match.start < cut < match.end:
@@ -172,10 +204,11 @@ class SafeStreamProcessor:
         already neutralized (or the response blocked) before either half is released.
         """
         if self._policy.enabled:
-            res = self._guard.check_segment(self._pending, self._policy)
+            res = self._guard.check_segment(self._pending, self._policy, audit=self._audit)
             if res.blocked:
                 self._block(res.reasons)
                 return 0
+            self._record_would_block(res.would_block)
             self._pending = res.safe_text
             self._construct_from = min(self._construct_from, len(self._pending))
         return max(0, len(self._pending) - limit // 2)
@@ -189,15 +222,16 @@ class SafeStreamProcessor:
         if not segment:
             return ""
         if self._policy.enabled:
-            res = self._guard.check_segment(segment, self._policy)
+            res = self._guard.check_segment(segment, self._policy, audit=self._audit)
             if res.blocked:
                 return self._block(res.reasons)
+            self._record_would_block(res.would_block)
             segment = res.safe_text
             segment, reasons, blocked = _foreign_pii(
                 segment, self._masker, self._policy, self._pii_policy
             )
-            if blocked:
-                return self._block(reasons)
+            if blocked and self._violation(reasons):
+                return ""
             for reason in res.reasons + reasons:
                 if reason not in self.notes:
                     self.notes.append(reason)
@@ -212,13 +246,26 @@ class SafeStreamProcessor:
             return ""
         delta = strip_invisible(delta)
         self._total_chars += len(delta)
-        if self._policy.enabled and self._total_chars > self._policy.max_output_chars:
-            return self._block(["max_output_chars_exceeded"])
+        if (
+            self._policy.enabled
+            and self._total_chars > self._policy.max_output_chars
+            and self._violation(["max_output_chars_exceeded"])
+        ):
+            return ""
         if self._tracker is not None:
             self._tracker.feed(delta)
             if self._tracker.leaked():
-                return self._block(["system_prompt_leak_detected"])
+                if self._violation(["system_prompt_leak_detected"]):
+                    return ""
+                self._tracker = None  # audit: recorded once, nothing more to hold back
         self._pending += delta
+        # A protected value completed by this delta ends in its letters and digits.
+        if self._protected is not None and self._protected.found_near_end(
+            self._pending, len(delta)
+        ):
+            if self._violation([PROTECTED_LEAK]):
+                return ""
+            self._protected = None  # audit: recorded once, nothing more to hold back
         return self._release(self._cut())
 
     def flush(self) -> str:
@@ -227,8 +274,8 @@ class SafeStreamProcessor:
             return ""
         if self._tracker is not None:
             self._tracker.finish()
-            if self._tracker.leaked():
-                return self._block(["system_prompt_leak_detected"])
+            if self._tracker.leaked() and self._violation(["system_prompt_leak_detected"]):
+                return ""
         tail = self._release(len(self._pending))
         if self._recorder is not None and not self.blocked:
             self._recorder("".join(self._released))
@@ -419,6 +466,8 @@ class InspectionSummary(BaseModel):
     pii_counts: dict[str, int]
     sanitized_prompt: str
     latency_ms: float
+    # Audit mode: reasons for which enforce mode would have refused the request (empty otherwise).
+    would_block: list[str] = []
 
 
 @dataclass
@@ -490,6 +539,7 @@ class FirewallEngine:
             pii_policy=self.policy.pii,
             tracker=tracker,
             recorder=self.remember_upstream,
+            audit=self.policy.mode == "audit",
         )
 
     # Injection ---------------------------------------------------------------------------------
@@ -668,6 +718,7 @@ class FirewallEngine:
                 if name not in allowed_tools and f"tool_not_allowed:{name}" not in reasons:
                     reasons.append(f"tool_not_allowed:{name}")
 
+        structural = list(reasons)
         if reasons and self.policy.mode == "enforce":
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
             empty_inj = InjectionResult(
@@ -772,11 +823,34 @@ class FirewallEngine:
             if verdict.blocked:
                 refusals.setdefault(index, []).append("prompt_injection_detected")
 
+        # 3b. Protected strings (canary tokens) sent back by the client: it read a leak somewhere.
+        input_action = self.policy.output.protected_strings_input_action
+        matcher = (
+            protected_matcher(tuple(self.policy.output.protected_strings))
+            if input_action != "allow"
+            else None
+        )
+        if matcher is not None:
+            for index, msg in enumerate(messages):
+                if msg.role in ("user", "tool", "function") and matcher.found(message_text(msg)):
+                    if input_action == "block":
+                        refusals.setdefault(index, []).append("protected_string_in_request")
+                    elif "protected_string_in_request" not in reasons:
+                        reasons.append("protected_string_in_request")
+                        any_logged = True
+
         # 4. A refused message the application re-sends in front of a new turn is removed from the
         # upstream request instead of blocking the conversation for good.
         dropped: set[int] = set()
+        would_block: list[str] = []
         if self.policy.mode == "enforce":
             dropped = {index for index in refusals if self._droppable(messages, index)}
+        else:
+            # Audit: record what enforce mode would have refused (droppable history excluded).
+            would_block = [r for r in structural if r not in would_block]
+            for index in sorted(refusals):
+                if not self._droppable(messages, index):
+                    would_block += [r for r in refusals[index] if r not in would_block]
         for index in sorted(refusals):
             if index in dropped:
                 continue
@@ -801,7 +875,7 @@ class FirewallEngine:
             decision = "block"
         elif any_masked:
             decision = "mask"
-        elif any_logged:
+        elif any_logged or would_block:
             decision = "log"
         else:
             decision = "allow"
@@ -821,6 +895,7 @@ class FirewallEngine:
             pii_counts=pii_counts,
             sanitized_prompt=sanitized_prompt,
             latency_ms=elapsed_ms,
+            would_block=would_block,
         )
 
         categories = list(injection_res.categories)
@@ -846,6 +921,8 @@ class FirewallEngine:
                     output_blocked=False,
                     latency_ms=elapsed_ms,
                     sanitized_prompt_preview=audit_preview,
+                    would_block=bool(would_block),
+                    would_block_reasons=would_block,
                 )
             )
             if record_audit
@@ -882,7 +959,9 @@ class FirewallEngine:
         not rewritten and PII is not masked there, only secrets and leaks are blocked.
         """
         output = self.policy.output
-        guard_res = self.output_guard.inspect(text, output, system_prompts, rendered=rendered)
+        guard_res = self.output_guard.inspect(
+            text, output, system_prompts, rendered=rendered, audit=self.policy.mode == "audit"
+        )
         if guard_res.blocked:
             return guard_res
         safe_text, reasons = guard_res.safe_text, list(guard_res.reasons)
@@ -890,12 +969,16 @@ class FirewallEngine:
             safe_text, pii_reasons, blocked = _foreign_pii(
                 safe_text, masker, output, self.policy.pii
             )
-            if blocked:
+            if blocked and self.policy.mode != "audit":
                 return OutputInspectionResult(
                     blocked=True, reasons=pii_reasons, safe_text=BLOCKED_OUTPUT_MESSAGE
                 )
+            if blocked:
+                guard_res.would_block.extend(pii_reasons)
             reasons += pii_reasons
         if self.policy.pii.unmask_response:
             safe_text = masker.unmask(safe_text)
         self.remember_upstream(safe_text)
-        return OutputInspectionResult(blocked=False, reasons=reasons, safe_text=safe_text)
+        return OutputInspectionResult(
+            blocked=False, reasons=reasons, safe_text=safe_text, would_block=guard_res.would_block
+        )

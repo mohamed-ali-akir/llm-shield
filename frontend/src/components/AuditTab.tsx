@@ -1,13 +1,13 @@
 import { Download, RefreshCw, Search } from 'lucide-react';
-import type { AuditEvent, AuditStats, Decision } from '../api';
+import type { AuditEvent, AuditStats, LogFilter } from '../api';
 import { decisionBadge } from './ui';
 
 interface AuditTabProps {
   stats: AuditStats | null;
   logs: AuditEvent[];
   auditError: string | null;
-  decisionFilter: Decision | 'all';
-  onDecisionFilterChange: (f: Decision | 'all') => void;
+  decisionFilter: LogFilter;
+  onDecisionFilterChange: (f: LogFilter) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   pageOffset: number;
@@ -44,6 +44,15 @@ export function AuditTab({
           { label: 'Requêtes analysées', value: stats?.total_requests ?? 0, accent: 'text-white' },
           { label: 'Bloquées', value: stats?.blocked_requests ?? 0, accent: 'text-rose-400' },
           { label: 'Masquées (PII)', value: stats?.masked_requests ?? 0, accent: 'text-amber-300' },
+          ...(stats?.would_block_requests
+            ? [
+                {
+                  label: 'Auraient été bloquées (audit)',
+                  value: stats.would_block_requests,
+                  accent: 'text-orange-300',
+                },
+              ]
+            : []),
           {
             label: 'Latence p95',
             value: `${(stats?.p95_latency_ms ?? 0).toFixed(2)} ms`,
@@ -74,7 +83,7 @@ export function AuditTab({
                 className="pl-8 pr-2.5 py-1 rounded-md bg-slate-950 border border-slate-700 text-xs text-slate-200 w-40"
               />
             </div>
-            {(['all', 'block', 'mask', 'log', 'allow'] as const).map((f) => (
+            {(['all', 'block', 'would_block', 'mask', 'log', 'allow'] as const).map((f) => (
               <button
                 key={f}
                 type="button"
@@ -85,7 +94,7 @@ export function AuditTab({
                     : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                 }`}
               >
-                {f === 'all' ? 'Toutes' : f.toUpperCase()}
+                {f === 'all' ? 'Toutes' : f === 'would_block' ? 'AUDIT : AURAIT BLOQUÉ' : f.toUpperCase()}
               </button>
             ))}
             <button
@@ -138,6 +147,14 @@ export function AuditTab({
                         {ev.output_blocked && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-rose-500/20 text-rose-300 border border-rose-500/40">
                             OUT-BLOCK
+                          </span>
+                        )}
+                        {ev.would_block && (
+                          <span
+                            title={(ev.would_block_reasons ?? []).join(', ')}
+                            className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-orange-500/20 text-orange-300 border border-orange-500/40"
+                          >
+                            WOULD-BLOCK
                           </span>
                         )}
                       </div>

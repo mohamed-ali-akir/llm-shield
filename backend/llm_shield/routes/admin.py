@@ -31,8 +31,13 @@ def build_admin_router(
         offset: Annotated[int, Query(ge=0)] = 0,
         decision: Annotated[Decision | None, Query()] = None,
         search: Annotated[str | None, Query(max_length=120)] = None,
+        would_block: Annotated[bool | None, Query()] = None,
     ) -> list[AuditEvent]:
-        return await asyncio.to_thread(audit_store.list_events, limit, offset, decision, search)
+        # would_block=true: what enforce mode would have blocked (requests or responses let
+        # through in audit mode).
+        return await asyncio.to_thread(
+            audit_store.list_events, limit, offset, decision, search, would_block
+        )
 
     @router.get("/api/v1/stats")
     async def get_stats() -> AuditStats:

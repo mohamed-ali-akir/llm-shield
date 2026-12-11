@@ -6,6 +6,8 @@ from typing import Any, Literal, get_args
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from llm_shield.detectors.canary import entry_length
+
 Action = Literal["block", "mask", "log", "allow"]
 ExfiltrationAction = Literal["sanitize", "block", "log"]
 Mode = Literal["enforce", "audit"]
@@ -158,6 +160,25 @@ class OutputPolicy(BaseModel):
     # Streaming: text is emitted as soon as nothing sensitive can still be forming in it; an
     # unfinished element is never held back longer than this.
     stream_max_holdback_chars: int = Field(default=1024, ge=64, le=16_384)
+    # Protected strings (canary tokens, internal codes) that must never appear in a response, even
+    # in a one-line answer the n-gram count lets through. Compared without case, accents, spaces
+    # or separators, also reversed and inside Base64 blocks. "motif:" entries are shapes: `#` is
+    # a digit, `?` a letter or a digit ("motif:STAFF-####-??").
+    protected_strings: list[str] = Field(default_factory=list, max_length=200)
+    # A request whose user or tool messages contain a protected string: allow | log | block.
+    protected_strings_input_action: Literal["allow", "log", "block"] = "log"
+
+    @field_validator("protected_strings")
+    @classmethod
+    def _protected_strings_are_specific(cls, entries: list[str]) -> list[str]:
+        for entry in entries:
+            length = entry_length(entry)
+            if not 6 <= length <= 64:
+                raise ValueError(
+                    f"protected_strings entry {entry!r}: {length} letters or digits once "
+                    "separators are removed, expected 6 to 64 (shorter ones match ordinary text)."
+                )
+        return entries
 
     @model_validator(mode="before")
     @classmethod

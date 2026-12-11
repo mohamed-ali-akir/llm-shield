@@ -7,7 +7,7 @@ import {
   setStoredProxyKey,
   type AuditEvent,
   type AuditStats,
-  type Decision,
+  type LogFilter,
   type HealthInfo,
   type InspectResponse,
   type RedTeamLatest,
@@ -41,7 +41,7 @@ export default function App() {
   const [stats, setStats] = useState<AuditStats | null>(null);
   const [logs, setLogs] = useState<AuditEvent[]>([]);
   const [auditError, setAuditError] = useState<string | null>(null);
-  const [decisionFilter, setDecisionFilter] = useState<Decision | 'all'>('all');
+  const [decisionFilter, setDecisionFilter] = useState<LogFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [pageOffset, setPageOffset] = useState(0);
@@ -74,7 +74,7 @@ export default function App() {
   }, [authVersion]);
 
   const loadObservability = useCallback(
-    async (filter: Decision | 'all', offset: number, search: string) => {
+    async (filter: LogFilter, offset: number, search: string) => {
       try {
         setAuditError(null);
         const [statsData, logsData] = await Promise.all([

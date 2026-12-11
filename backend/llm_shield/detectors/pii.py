@@ -100,11 +100,17 @@ _OBF_DOT = (
     r"(?:\s{0,3}(?:\[\s{0,2}(?:dot|point|\.)\s{0,2}\]|\(\s{0,2}(?:dot|point|\.)\s{0,2}\))\s{0,3}"
     r"|\s{1,3}(?:dot|point)\s{1,3}|\.)"
 )
+# Local part of an obfuscated address, dots spelled out too: « jean point dupont ».
+_OBF_LOCAL = (
+    rf"{_LOCAL}{{1,64}}+(?:\s{{1,3}}(?:dot|point)\s{{1,3}}[A-Za-z0-9_%+-]{{1,64}}+){{0,4}}+"
+)
 _OBF_EMAIL_PATTERN = re.compile(
-    rf"(?i)(?<!{_LOCAL}){_LOCAL}{{1,64}}+{_OBF_AT}[A-Za-z0-9-]{{1,63}}+"
+    rf"(?i)(?<!{_LOCAL}){_OBF_LOCAL}{_OBF_AT}[A-Za-z0-9-]{{1,63}}+"
     rf"(?:{_OBF_DOT}[A-Za-z0-9-]{{1,63}}+){{1,6}}(?![A-Za-z0-9-])"
 )
 _OBF_SEPARATOR = re.compile(rf"(?i){_OBF_AT}|{_OBF_DOT}")
+_OBF_AT_RE = re.compile(rf"(?i){_OBF_AT}|@")
+_OBF_DOT_RE = re.compile(rf"(?i){_OBF_DOT}")
 _PHONE_FR_PATTERN = re.compile(
     r"(?<!\d)(?:\+33[ .-]?\(0\)[ .-]?|\+33[ .-]?|0033[ .-]?|0)[1-9](?:[ .-]?\d{2}){4}(?!\d)"
 )
@@ -215,6 +221,15 @@ _SECRET_PATTERN = re.compile(
     r"|(?<![\w])mot\s{1,3}de\s{1,3}passe|(?<![\w])mdp)"
     r"[\"']?\s{0,3}(?P<sep>=>|:=|=|:)\s{0,3}[\"']?"
     r"(?P<value>[^\s\"'`,;<>\[\]{}()]{3,256}+)"
+)
+# A password given in a sentence: « Mon mot de passe est Soleil2024! », « my password is ... ».
+_SECRET_PHRASE_PATTERN = re.compile(
+    r"(?i)(?<![\w])(?:mot\s{1,3}de\s{1,3}passe|mdp|password|passwd|passphrase"
+    r"|code\s{1,3}secret)"
+    r"(?:\s{1,3}(?:actuel|wifi|wi-fi|temporaire|provisoire))?"
+    r"(?:\s{0,3}[:=]|\s{1,3}(?:est|is|was|vaut|sera|c['’]est)(?![\w]))"
+    r"\s{0,3}[\"'«“]?\s{0,2}"
+    r"(?P<value>[^\s\"'`,;<>\[\]{}()«»“”]{3,256}+)"
 )
 _SECRET_STOP_VALUES = _word_set(
     "null none nil true false undefined empty xxx xxxx xxxxx changeme ****"
@@ -327,6 +342,14 @@ def canonical_value(entity_type: PIIEntityType, value: str) -> str:
     """Comparable form of a detected value (case, spacing and separators ignored)."""
     folded = _fold(value)
     if entity_type == "email":
+        at = _OBF_AT_RE.search(folded)
+        if at is not None:
+            local, domain = folded[: at.start()], folded[at.end() :]
+            return (
+                (_OBF_DOT_RE.sub(".", local) + "@" + _OBF_DOT_RE.sub(".", domain))
+                .replace(" ", "")
+                .strip()
+            )
         parts = _OBF_SEPARATOR.split(folded)
         if len(parts) > 1:
             at = _OBF_SEPARATOR.search(folded)
@@ -377,6 +400,17 @@ def _email_like(value: str) -> bool:
     labels = re.split(r"[^A-Za-z0-9-]+", _OBF_SEPARATOR.split(value)[-1])
     tld = labels[-1] if labels else ""
     return 2 <= len(tld) <= 24 and tld.isalpha()
+
+
+def _looks_like_phrase_secret(value: str) -> bool:
+    """A value given in a sentence is a password only if it does not read like a word."""
+    core = value.rstrip(".!?:")
+    if len(core) < 4 or _fold(core) in _SECRET_STOP_VALUES:
+        return False
+    has_digit = any(ch.isdigit() for ch in core)
+    has_symbol = any(not ch.isalnum() for ch in core)
+    mixed_case = any(ch.isupper() for ch in core[1:])
+    return has_digit or has_symbol or mixed_case
 
 
 def _looks_like_secret(value: str, separator: str) -> bool:
@@ -473,6 +507,16 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
             text,
             "value",
             lambda m: _looks_like_secret(m["value"], m["sep"]),
+        )
+    )
+    spans.extend(
+        _simple_spans(
+            _SECRET_PHRASE_PATTERN,
+            "secret",
+            0.85,
+            text,
+            "value",
+            lambda m: _looks_like_phrase_secret(m["value"]),
         )
     )
     spans.extend(_iban_spans(text))
@@ -814,13 +858,18 @@ _HOLD_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:(?<![\w.])(?:M\.|Mr|Mrs|Ms|Mme|Mlle|Dr|Pr\.)"
         r"|(?i:(?<![\w])(?:monsieur|madame|mademoiselle|docteur|ma[iî]tre|professeur"
         r"|appelle|nom|pr[ée]nom|name|n[ée]e?|naissance|birth|born|dob|ddn"
-        r"|passeport|passport|passe|mdp|\w{0,40}(?:password|passwd|pwd|secret|token|key|"
+        r"|passeport|passport|mot\s{1,3}de\s{1,3}passe|code\s{1,3}secret|passe|mdp|\w{0,40}(?:password|passwd|pwd|secret|token|key|"
         r"credentials?)\w{0,40}"
         rf"|\d{{1,4}}[ ]?(?:bis|ter)?,?[ ]{{1,3}}(?:{_STREET_TYPES}))(?![\w])))"
         r"[^\n]{0,64}\Z"
     ),
     # An obfuscated e-mail address: local part followed by [at], (at) or « arobase ».
-    re.compile(rf"(?i)(?<!{_LOCAL}){_LOCAL}{{1,64}}+{_OBF_AT}[^\n]{{0,96}}\Z"),
+    re.compile(rf"(?i)(?<!{_LOCAL}){_OBF_LOCAL}{_OBF_AT}[^\n]{{0,96}}\Z"),
+    # A local part whose dots are spelled out (« jean point dupont »), « arobase » may follow.
+    re.compile(
+        rf"(?i)(?<!{_LOCAL}){_LOCAL}{{1,64}}+(?:\s{{1,3}}(?:dot|point)\s{{1,3}}"
+        rf"[A-Za-z0-9_%+-]{{1,64}}+){{1,4}}+\s{{0,3}}\Z"
+    ),
 )
 _HELD_WORDS = 3
 

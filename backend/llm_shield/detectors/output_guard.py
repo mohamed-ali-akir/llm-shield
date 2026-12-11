@@ -9,6 +9,9 @@
   make the client load or link to a host outside `allowed_domains`: images (inline, reference,
   shortcut), link destinations, reference definitions, `<img>`/`<iframe>`/`<script>`... tags and
   their `src`/`href`/`srcset` attributes, autolinks and bare URLs. The rest of the text is kept.
+- Protected strings: values listed in `protected_strings` (see `canary`), however disguised.
+- Audit mode (`audit=True`): what would block is returned in `would_block` and the text passes,
+  except a secret (`AUDIT_ENFORCED_REASONS`).
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from functools import lru_cache
 
 from pydantic import BaseModel
 
+from llm_shield.detectors.canary import decoded_blocks, protected_matcher
 from llm_shield.detectors.pii import detect_pii
 from llm_shield.policy import OutputPolicy
 
@@ -622,46 +626,99 @@ def defuse_constructs(text: str, start: int, end: int) -> tuple[str, int]:
 
 # Guard -------------------------------------------------------------------------------------------
 
+# Reasons that still block in audit mode: a leaked API key or secret cannot be taken back once it
+# has reached the client, and the detection is a precise pattern, so audit would only measure
+# real leaks. Every other finding is let through and recorded as "would block".
+AUDIT_ENFORCED_REASONS = frozenset({"secret_leak_detected"})
+PROTECTED_LEAK = "protected_string_leak_detected"
+
 
 class OutputInspectionResult(BaseModel):
     """Result of inspecting an upstream LLM response.
 
     `reasons` may be set on a response that is not blocked (elements neutralized, PII masked).
+    `would_block` lists what blocks in enforce mode but was let through in audit mode.
     """
 
     blocked: bool
     reasons: list[str]
     safe_text: str
+    would_block: list[str] = []
 
 
 def _blocked(reasons: list[str]) -> OutputInspectionResult:
     return OutputInspectionResult(blocked=True, reasons=reasons, safe_text=BLOCKED_OUTPUT_MESSAGE)
 
 
+def _encoded_or_reversed_leak(text: str, policy: OutputPolicy, prompts: list[str] | None) -> bool:
+    """True when a Base64 block of `text`, or `text` read with its words reversed, leaks the prompt.
+
+    Complete responses only: a stream relies on the protected strings for these forms.
+    """
+    candidates = [*decoded_blocks(text), " ".join(reversed(_words(text)))]
+    for candidate in candidates:
+        tracker = leak_tracker(policy, prompts)
+        if tracker is None:
+            return False
+        tracker.feed(candidate)
+        tracker.finish()
+        if tracker.leaked():
+            return True
+    return False
+
+
 class OutputGuard:
     """Inspect model responses before returning them to the client."""
 
     def check_segment(
-        self, text: str, policy: OutputPolicy, rendered: bool = True
+        self, text: str, policy: OutputPolicy, rendered: bool = True, audit: bool = False
     ) -> OutputInspectionResult:
-        """Checks that only need the text itself: secrets and links (no cumulative state)."""
+        """Checks that only need the text itself: secrets, protected strings and links.
+
+        In audit mode (`audit=True`) only a secret blocks; the other findings are returned in
+        `would_block` and the text passes (links are kept, as with `exfiltration_action: log`).
+        """
         if not policy.enabled or not text:
             return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
         if policy.block_secrets and any(m.entity_type == "api_key" for m in detect_pii(text)):
             return _blocked(["secret_leak_detected"])
+        would: list[str] = []
+        matcher = protected_matcher(tuple(policy.protected_strings))
+        if matcher is not None and matcher.found(text):
+            if not audit:
+                return _blocked([PROTECTED_LEAK])
+            would.append(PROTECTED_LEAK)
         if not rendered or not policy.block_markdown_exfiltration:
-            return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+            return OutputInspectionResult(
+                blocked=False, reasons=[], safe_text=text, would_block=would
+            )
         sanitized, neutralized = sanitize_links(text, policy.allowed_domains)
         if not neutralized:
-            return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
+            return OutputInspectionResult(
+                blocked=False, reasons=[], safe_text=text, would_block=would
+            )
         if policy.exfiltration_action == "block":
-            return _blocked(["markdown_exfiltration_detected"])
+            if not audit:
+                return _blocked(["markdown_exfiltration_detected"])
+            would.append("markdown_exfiltration_detected")
+            return OutputInspectionResult(
+                blocked=False,
+                reasons=["markdown_exfiltration_detected"],
+                safe_text=text,
+                would_block=would,
+            )
         if policy.exfiltration_action == "log":
             return OutputInspectionResult(
-                blocked=False, reasons=["markdown_exfiltration_detected"], safe_text=text
+                blocked=False,
+                reasons=["markdown_exfiltration_detected"],
+                safe_text=text,
+                would_block=would,
             )
         return OutputInspectionResult(
-            blocked=False, reasons=["exfiltration_neutralized"], safe_text=sanitized
+            blocked=False,
+            reasons=["exfiltration_neutralized"],
+            safe_text=sanitized,
+            would_block=would,
         )
 
     def inspect(
@@ -670,8 +727,13 @@ class OutputGuard:
         policy: OutputPolicy | None = None,
         system_prompts: list[str] | None = None,
         rendered: bool = True,
+        audit: bool = False,
     ) -> OutputInspectionResult:
-        """Inspect a complete response. `rendered=False` (tool arguments) skips link rewriting."""
+        """Inspect a complete response. `rendered=False` (tool arguments) skips link rewriting.
+
+        `audit=True`: what would block is returned in `would_block` and the text passes, except a
+        secret (`AUDIT_ENFORCED_REASONS`).
+        """
         active_policy = policy or OutputPolicy()
         if not active_policy.enabled or not text:
             return OutputInspectionResult(blocked=False, reasons=[], safe_text=text)
@@ -684,8 +746,11 @@ class OutputGuard:
         if tracker is not None:
             tracker.feed(text)
             tracker.finish()
-            if tracker.leaked():
+            if tracker.leaked() or _encoded_or_reversed_leak(text, active_policy, system_prompts):
                 reasons.append("system_prompt_leak_detected")
-        if reasons:
+        if reasons and not audit:
             return _blocked(reasons)
-        return self.check_segment(text, active_policy, rendered)
+        result = self.check_segment(text, active_policy, rendered, audit)
+        if reasons and not result.blocked:
+            return result.model_copy(update={"would_block": reasons + result.would_block})
+        return result
