@@ -46,6 +46,25 @@ jobs:
       - name: Verify production Docker image builds
         run: docker build -t llm-shield:ci .
 
+      - name: Validate docker-compose.yml and start the production container
+        env:
+          LLM_SHIELD_PROVIDER: ollama
+          LLM_SHIELD_API_KEY: ci-proxy-key
+          LLM_SHIELD_ADMIN_API_KEY: ci-admin-key
+          LLM_SHIELD_IP_HASH_SALT: ci-salt-0123456789abcdef
+        run: |
+          docker compose config -q
+          docker run -d --name shield-ci -p 127.0.0.1:8001:8000 \
+            -e LLM_SHIELD_ENV=production -e LLM_SHIELD_PROVIDER \
+            -e LLM_SHIELD_API_KEY -e LLM_SHIELD_ADMIN_API_KEY -e LLM_SHIELD_IP_HASH_SALT \
+            --read-only --tmpfs /tmp llm-shield:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8001/health; then exit 0; fi
+            sleep 2
+          done
+          docker logs shield-ci
+          exit 1
+
       - name: End-to-end smoke test against the real server
         run: .venv/bin/python scripts/smoke.py
 
