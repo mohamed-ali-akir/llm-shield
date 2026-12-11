@@ -712,6 +712,11 @@ def create_app(
                 lambda: guard.inspect(req.tool_name, req.arguments, engine.policy),
                 lambda _decision: size,
             )
+        would_block: list[str] = []
+        if engine.policy.mode == "audit" and not decision.allowed:
+            # Audit mode: report what would have been refused, let the caller run the tool.
+            would_block = list(decision.reasons)
+            decision = decision.model_copy(update={"allowed": True})
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
         await asyncio.to_thread(
             audit_store.record,
@@ -720,7 +725,9 @@ def create_app(
                 client_ip_hash=audit_store.anonymize_ip(_client_ip(request)),
                 endpoint="/api/v1/tools/inspect",
                 model="tool-guard",
-                decision="allow" if decision.allowed else "block",
+                decision="log" if would_block else ("allow" if decision.allowed else "block"),
+                would_block=bool(would_block),
+                would_block_reasons=would_block,
                 injection_score=decision.injection_score,
                 heuristic_score=decision.heuristic_score,
                 ml_score=decision.ml_score,

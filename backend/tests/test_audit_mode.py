@@ -129,3 +129,21 @@ def test_audit_mode_counts_would_block_in_prometheus(tmp_path: Path) -> None:
     assert (
         'llm_shield_would_block_total{endpoint="/v1/chat/completions",stage="output"} 1.0' in body
     )
+
+
+def test_tool_inspect_respects_audit_mode(tmp_path: Path) -> None:
+    client = _client(tmp_path, "ok")
+    resp = client.post(
+        "/api/v1/tools/inspect", json={"tool_name": "drop_database", "arguments": {}}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["allowed"] is True
+    marked = client.get("/api/v1/logs", params={"would_block": "true"}).json()
+    assert [e["endpoint"] for e in marked] == ["/api/v1/tools/inspect"]
+    assert marked[0]["decision"] == "log"
+
+    enforce = _client(tmp_path / "enforce", "ok", mode="enforce")
+    denied = enforce.post(
+        "/api/v1/tools/inspect", json={"tool_name": "drop_database", "arguments": {}}
+    )
+    assert denied.json()["allowed"] is False
