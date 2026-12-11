@@ -283,9 +283,24 @@ def create_app(
             _log_auth_failure("admin", request)
             raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
 
-    def _cap(requested: int | None) -> int:
-        cap = engine.policy.limits.max_output_tokens
-        return cap if requested is None else min(requested, cap)
+    def _token_cap() -> int:
+        # The environment can only lower the policy's ceiling, never lift it.
+        policy_cap = engine.policy.limits.max_output_tokens
+        return min(cfg.max_output_tokens or policy_cap, policy_cap)
+
+    def _cap(requested: int | None, capped: JSON) -> int:
+        """Lower `requested` to the token ceiling; records the change in `capped`."""
+        cap = _token_cap()
+        if requested is None:
+            return cap
+        if requested > cap:
+            capped.update(requested=requested, applied=cap)
+        return min(requested, cap)
+
+    def _cap_headers(capped: JSON) -> dict[str, str]:
+        if not capped:
+            return {}
+        return {"X-LLM-Shield-Max-Tokens-Capped": f"{capped['requested']}->{capped['applied']}"}
 
     def _proxy_block_payload(
         summary: InspectionSummary,
@@ -327,19 +342,34 @@ def create_app(
         return JSONResponse(status_code=status, content=body)
 
     async def _mark_output_blocked(ctx: FirewallContext, guard: ResponseGuard) -> None:
+        """Record a blocked output in the audit log; log the findings that did not block."""
+        _log_output_notes(ctx.audit_event.request_id if ctx.audit_event else "", guard)
         if guard.blocked and ctx.audit_event is not None:
             await asyncio.to_thread(
                 audit_store.mark_output_blocked, ctx.audit_event.id, guard.reasons
             )
 
-    def _shield_info(ctx: FirewallContext, guard: ResponseGuard) -> JSON:
-        return {
+    def _log_output_notes(request_id: str, guard: ResponseGuard) -> None:
+        # Findings that did not block (PII logged or masked, links neutralized): types only.
+        if guard.notes:
+            proxy_logger.info(
+                json.dumps(
+                    {"event": "output_findings", "request_id": request_id, "notes": guard.notes}
+                )
+            )
+
+    def _shield_info(ctx: FirewallContext, guard: ResponseGuard, capped: JSON) -> JSON:
+        info: JSON = {
             "decision": ctx.summary.decision,
             "injection_score": ctx.summary.injection.score,
             "pii_counts": ctx.summary.pii_counts,
             "output_blocked": guard.blocked,
+            "output_notes": guard.notes,
             "latency_ms": ctx.summary.latency_ms,
         }
+        if capped:
+            info["max_tokens_capped"] = capped
+        return info
 
     async def _inspect_request(
         request: Request,
@@ -435,16 +465,17 @@ def create_app(
         payload: JSON = req.model_dump(exclude_unset=True)
         payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]
         payload["stream"] = req.stream
+        capped: JSON = {}
         if req.max_completion_tokens is not None:
-            payload["max_completion_tokens"] = _cap(req.max_completion_tokens)
+            payload["max_completion_tokens"] = _cap(req.max_completion_tokens, capped)
         if req.max_tokens is not None:
-            payload["max_tokens"] = _cap(req.max_tokens)
+            payload["max_tokens"] = _cap(req.max_tokens, capped)
         if req.max_completion_tokens is None and req.max_tokens is None:
             # OpenAI reasoning models reject max_tokens; Ollama's OpenAI API only reads max_tokens.
             default_cap_field = (
-                "max_completion_tokens" if cfg.provider == "openai" else "max_tokens"
+                "max_completion_tokens" if cfg.provider in ("openai", "azure") else "max_tokens"
             )
-            payload[default_cap_field] = _cap(None)
+            payload[default_cap_field] = _cap(None, capped)
 
         if not req.stream:
             try:
@@ -452,7 +483,9 @@ def create_app(
             except (UpstreamError, httpx.HTTPError) as exc:
                 return _failure_response(exc)
             return JSONResponse(
-                status_code=200, content={**data, "llm_shield": _shield_info(ctx, guard)}
+                status_code=200,
+                content={**data, "llm_shield": _shield_info(ctx, guard, capped)},
+                headers=_cap_headers(capped),
             )
 
         # The upstream status is checked before the response to the client is opened.
@@ -478,7 +511,9 @@ def create_app(
             await _mark_output_blocked(ctx, guard)
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            sse(), media_type="text/event-stream", headers=_cap_headers(capped)
+        )
 
     @application.post(
         "/api/chat",
@@ -500,8 +535,13 @@ def create_app(
                 content=_proxy_block_payload(ctx.summary, rid, openai_format=False),
             )
 
-        payload = to_openai_params(req, engine.policy.limits.max_output_tokens)
+        payload = to_openai_params(req, _token_cap())
         payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]
+        capped: JSON = {}
+        num_predict = (req.options or {}).get("num_predict")
+        if isinstance(num_predict, int) and not isinstance(num_predict, bool):
+            _cap(num_predict, capped)
+        headers = _cap_headers(capped)
 
         if not req.stream:
             try:
@@ -509,8 +549,8 @@ def create_app(
             except (UpstreamError, httpx.HTTPError) as exc:
                 return _failure_response(exc, openai_format=False)
             answer = from_openai_completion(req.model, data)
-            answer["llm_shield"] = _shield_info(ctx, guard)
-            return JSONResponse(status_code=200, content=answer)
+            answer["llm_shield"] = _shield_info(ctx, guard, capped)
+            return JSONResponse(status_code=200, content=answer, headers=headers)
 
         try:
             stream = await upstream.open_stream(payload)
@@ -532,7 +572,7 @@ def create_app(
             await _mark_output_blocked(ctx, guard)
             yield writer.final()
 
-        return StreamingResponse(ndjson(), media_type="application/x-ndjson")
+        return StreamingResponse(ndjson(), media_type="application/x-ndjson", headers=headers)
 
     @application.post("/api/v1/inspect", dependencies=[Depends(verify_proxy_key)])
     async def inspect_prompt(request: Request, req: InspectRequest) -> InspectResponse:
@@ -549,7 +589,7 @@ def create_app(
         payload: JSON = {
             "model": req.model,
             "messages": [m.to_wire() for m in ctx.sanitized_messages],
-            "max_tokens": _cap(None),
+            "max_tokens": _token_cap(),
         }
         try:
             data, guard = await _guarded_completion(ctx, payload)
