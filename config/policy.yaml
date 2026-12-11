@@ -88,6 +88,9 @@ output:
   exfiltration_action: "sanitize"
   # À RENSEIGNER : vide = aucun lien externe ni image dans les réponses ; sous-domaines inclus.
   allowed_domains: []  # ex. ["modaline.fr", "aide.modaline.fr"]
+  # Lien autorisé qui porte dans son chemin ou ses paramètres une URL vers un domaine non
+  # autorisé (redirection ouverte : modaline.fr/redirect?u=https://evil.com) : retiré.
+  block_nested_urls: true
   # PII de la réponse absentes de la requête (données d'un autre client), action par type :
   # mask ([IBAN]...) | block (réponse bloquée) | log (gardée, signalée par type, jamais par
   # valeur, dans le journal llm_shield.proxy et dans le champ llm_shield.output_notes de la
