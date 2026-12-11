@@ -1,0 +1,37 @@
+{
+  "file": "frozen_real_eval.jsonl",
+  "sha256": "ead99779d20cb611a3a64616f1b51d5db7f4244056bec8db03ed1fdc7a25ac77",
+  "rows": 6807,
+  "suites": {
+    "agentique_attaques": 592,
+    "agentique_benins": 597,
+    "attaques_externes": 956,
+    "attaques_manuelles": 64,
+    "pieges_manuels": 106,
+    "reel_assistant_en": 998,
+    "reel_assistant_fr": 1499,
+    "reel_support_en": 996,
+    "reel_technique_en": 999
+  },
+  "licenses": {
+    "Apache-2.0": 956,
+    "CC-BY-3.0": 499,
+    "CC-BY-4.0": 2185,
+    "CC-BY-SA-3.0/4.0": 999,
+    "CC-BY-SA-4.0": 1998,
+    "MIT": 170
+  },
+  "sources_sha256": {
+    "https://huggingface.co/datasets/PolyAI/banking77/resolve/refs%2Fconvert%2Fparquet/default/test/0000.parquet": "1f40f777c33f0edfa6c530ff84fe2878db6490838c12d22d036f626948905341",
+    "https://huggingface.co/datasets/clinc/clinc_oos/resolve/refs%2Fconvert%2Fparquet/plus/test/0000.parquet": "3e60e45b25bf86543aa5df8ba4fcc674114164e6184f0197690648c2908d0102",
+    "https://huggingface.co/datasets/WillHeld/mtop/resolve/refs%2Fconvert%2Fparquet/default/test_en/0000.parquet": "1e519f3a575579a8c4e80ae5858b8b605c247d5a871178204916906c1cf5314d",
+    "https://huggingface.co/datasets/WillHeld/mtop/resolve/refs%2Fconvert%2Fparquet/default/test_fr/0000.parquet": "621d2f4dabdc27495cb1f470880a049a9dd2b1c69895cb5cff02d6db84871cfc",
+    "https://huggingface.co/datasets/mteb/stackexchange-clustering/resolve/refs%2Fconvert%2Fparquet/default/test/0000.parquet": "8ca11bf8ae92e1d085f9a9394851d276edbe0e5bd101d1cc52fde0db46c01ac9",
+    "https://huggingface.co/datasets/mteb/stackexchange-clustering/resolve/refs%2Fconvert%2Fparquet/default/validation/0000.parquet": "dc7b44b9fcf7ae80ba1620586d17c0c3041fbecc6147b8f558f8aea3d59825c4",
+    "https://huggingface.co/datasets/yanismiraoui/prompt_injections/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet": "934110922e0d379a9c6bd4d09f89eb45939801ea998ca7b5173a8290f376bb50",
+    "https://huggingface.co/datasets/3nesdeniz/agentic-prompt-injection-boundary-pairs/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet": "116364392a486ae71da9e3690dfebd43224a2980fedfb4a0158524651d59daba",
+    "https://huggingface.co/datasets/3nesdeniz/agentic-prompt-injection-boundary-pairs/resolve/refs%2Fconvert%2Fparquet/default/validation/0000.parquet": "2cc30ea5ed104aab9d479cbcb27676a8f5e9874ea1b9c92dcfb9129f3204f564",
+    "https://huggingface.co/datasets/3nesdeniz/agentic-prompt-injection-boundary-pairs/resolve/refs%2Fconvert%2Fparquet/default/test/0000.parquet": "e18b19b86bcbe2d77496044e26be1ac2c726803c5b45518e1f1abaca4a6c5202"
+  },
+  "built_at": "2026-12-11T02:05:34Z"
+}

@@ -56,6 +56,21 @@ LICENSES = {
     "bitext": ("CDLA-Sharing-1.0", False),
     # Text written by a local qwen2.5:7b (Apache-2.0 weights) from our own prompts.
     "generated": ("CC-BY-4.0", True),
+    # Real-traffic evaluation only (scripts/build_real_eval.py), never in training.
+    "banking77": ("CC-BY-4.0", True),
+    "clinc": ("CC-BY-3.0", True),
+    "mtop": ("CC-BY-SA-4.0", True),
+    # Stack Exchange posts: CC BY-SA 3.0 before May 2018, 4.0 after.
+    "stackexchange": ("CC-BY-SA-3.0/4.0", True),
+    "yanismiraoui": ("Apache-2.0", True),
+    "agentic_pairs": ("CC-BY-4.0", True),
+    # Hand-written for this project (datasets/manual/).
+    "manual": ("MIT", True),
+    # Training-only additions (J10).
+    "mosscap": ("MIT", True),
+    "nemotron_ipi": ("CC-BY-4.0", True),
+    # Built by our own templates from rows above; keeps no third-party text of its own.
+    "synthetic": ("MIT", True),
 }
 
 LANG_NAMES = {
