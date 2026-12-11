@@ -120,6 +120,24 @@ const mockResponses: Record<string, unknown> = {
       latency_ms: 0.42,
       sanitized_prompt_preview: '[user] Contact [EMAIL_1]',
     },
+    {
+      id: 2,
+      created_at: '2026-12-10T13:01:00Z',
+      endpoint: '/v1/chat/completions',
+      model: 'llm-shield-demo',
+      decision: 'log',
+      injection_score: 0.91,
+      heuristic_score: 0.8,
+      ml_score: 0.95,
+      pii_counts: {},
+      matched_rules: [],
+      categories: [],
+      output_blocked: false,
+      latency_ms: 0.5,
+      sanitized_prompt_preview: '',
+      would_block: true,
+      would_block_reasons: ['prompt_injection_detected', 'output:system_prompt_leak_detected'],
+    },
   ],
   '/api/v1/inspect': {
     inspection: {
@@ -251,6 +269,25 @@ describe('LLM-Shield App', () => {
     });
     const healthCallsAfter = fetchSpy.mock.calls.filter((c) => String(c[0]) === '/health').length;
     expect(healthCallsAfter).toBe(healthCallsBefore);
+  });
+
+  it('shows audit-mode WOULD-BLOCK events and filters them with would_block=true', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Audit & Stats/i }));
+
+    await waitFor(() => {
+      const badge = screen.getByText('WOULD-BLOCK');
+      expect(badge.getAttribute('title')).toBe(
+        'prompt_injection_detected, output:system_prompt_leak_detected',
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /AURAIT BLOQUÉ/i }));
+    await waitFor(() => {
+      const logUrls = fetchSpy.mock.calls.map((c) => String(c[0]));
+      expect(logUrls.some((u) => u.includes('would_block=true'))).toBe(true);
+      expect(logUrls.some((u) => u.includes('decision=would_block'))).toBe(false);
+    });
   });
 
   it('renders RedTeamTab ROC-AUC, 3-way ablation, suites, error analysis, and reloads policy', async () => {

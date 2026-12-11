@@ -96,7 +96,13 @@ export interface AuditEvent {
   output_reasons?: string[];
   latency_ms: number;
   sanitized_prompt_preview: string;
+  /** Audit mode: enforce mode would have blocked the request or (reasons "output:...") the response. */
+  would_block?: boolean;
+  would_block_reasons?: string[];
 }
+
+/** Journal filter: a decision, every event, or what enforce mode would have blocked. */
+export type LogFilter = Decision | 'all' | 'would_block';
 
 export interface AuditStats {
   total_requests: number;
@@ -105,6 +111,7 @@ export interface AuditStats {
   allowed_requests: number;
   logged_requests: number;
   output_blocked_requests?: number;
+  would_block_requests?: number;
   avg_latency_ms: number;
   p95_latency_ms: number;
   by_category: Record<string, number>;
@@ -280,13 +287,14 @@ export const api = {
   logs: (opts?: {
     limit?: number;
     offset?: number;
-    decision?: Decision | 'all';
+    decision?: LogFilter;
     search?: string;
   }) => {
     const params = new URLSearchParams();
     params.set('limit', String(opts?.limit ?? 25));
     if (opts?.offset && opts.offset > 0) params.set('offset', String(opts.offset));
-    if (opts?.decision && opts.decision !== 'all') params.set('decision', opts.decision);
+    if (opts?.decision === 'would_block') params.set('would_block', 'true');
+    else if (opts?.decision && opts.decision !== 'all') params.set('decision', opts.decision);
     if (opts?.search?.trim()) params.set('search', opts.search.trim());
     return fetchJson<AuditEvent[]>(`/api/v1/logs?${params.toString()}`, 'admin');
   },
