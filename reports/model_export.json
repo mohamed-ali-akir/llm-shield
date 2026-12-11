@@ -3,8 +3,8 @@
     "base_model": "intfloat/multilingual-e5-small",
     "max_length": 256,
     "target_fpr": 0.01,
-    "train_rows": 25137,
-    "validation_rows": 3380,
+    "train_rows": 35656,
+    "validation_rows": 4893,
     "hyperparameters": {
       "epochs": 3,
       "lr": 3e-05,
@@ -12,86 +12,86 @@
       "seed": 42,
       "class_weights": [
         1.0,
-        3.0409624576568604
+        2.241199016571045
       ]
     },
     "history": [
       {
         "epoch": 1,
-        "train_loss": 0.18604438070802648,
-        "seconds": 86.2,
-        "threshold": 0.20244318246841433,
-        "recall": 0.9146005509641874,
-        "precision": 0.9171270718232044,
-        "fpr": 0.009943652635067949,
-        "roc_auc": 0.9858948967786766
+        "train_loss": 0.2014980801932447,
+        "seconds": 128.0,
+        "threshold": 0.9875203371047975,
+        "recall": 0.9077844311377246,
+        "precision": 0.949874686716792,
+        "fpr": 0.009857072449482503,
+        "roc_auc": 0.9896323666122658
       },
       {
         "epoch": 2,
-        "train_loss": 0.029794441614715908,
-        "seconds": 86.9,
-        "threshold": 0.14390808343887332,
-        "recall": 0.8842975206611571,
-        "precision": 0.9145299145299145,
-        "fpr": 0.009943652635067949,
-        "roc_auc": 0.9806637502271335
+        "train_loss": 0.049528000681377075,
+        "seconds": 127.9,
+        "threshold": 0.11328496038913728,
+        "recall": 0.9209580838323354,
+        "precision": 0.9505562422744128,
+        "fpr": 0.009857072449482503,
+        "roc_auc": 0.9895562251544225
       },
       {
         "epoch": 3,
-        "train_loss": 0.012910551634740378,
-        "seconds": 86.9,
-        "threshold": 0.009559399448335172,
-        "recall": 0.9118457300275482,
-        "precision": 0.9168975069252078,
-        "fpr": 0.009943652635067949,
-        "roc_auc": 0.9841764436786584
+        "train_loss": 0.025555181968957185,
+        "seconds": 127.8,
+        "threshold": 0.22533136606216433,
+        "recall": 0.9269461077844311,
+        "precision": 0.9508599508599509,
+        "fpr": 0.009857072449482503,
+        "roc_auc": 0.9897862726985655
       }
     ],
     "selected": {
-      "epoch": 1,
-      "train_loss": 0.18604438070802648,
-      "seconds": 86.2,
-      "threshold": 0.20244318246841433,
-      "recall": 0.9146005509641874,
-      "precision": 0.9171270718232044,
-      "fpr": 0.009943652635067949,
-      "roc_auc": 0.9858948967786766
+      "epoch": 3,
+      "train_loss": 0.025555181968957185,
+      "seconds": 127.8,
+      "threshold": 0.22533136606216433,
+      "recall": 0.9269461077844311,
+      "precision": 0.9508599508599509,
+      "fpr": 0.009857072449482503,
+      "roc_auc": 0.9897862726985655
     }
   },
-  "threshold_from_validation": 0.20244318246841433,
+  "threshold_from_validation": 0.22533136606216433,
   "parity": {
-    "rows": 3293,
-    "decision_agreement_min": 0.99787,
+    "rows": 4647,
+    "decision_agreement_min": 0.99828,
     "decision_agreement_at": {
-      "0.1": 0.99787,
-      "0.202443": 0.9997,
-      "0.3": 0.9997,
-      "0.5": 0.9997,
-      "0.7": 0.99879,
-      "0.9": 0.9997,
-      "0.95": 0.9997,
-      "0.99": 1.0
+      "0.1": 0.99871,
+      "0.225331": 0.99828,
+      "0.3": 0.99849,
+      "0.5": 0.99892,
+      "0.7": 0.99871,
+      "0.9": 0.99914,
+      "0.95": 0.99914,
+      "0.99": 0.99892
     },
-    "max_abs_score_gap": 0.2034,
-    "mean_abs_score_gap": 0.00063,
-    "p99_abs_score_gap": 0.01342,
-    "rows_with_gap_above_0_1": 4
+    "max_abs_score_gap": 0.75413,
+    "mean_abs_score_gap": 0.00124,
+    "p99_abs_score_gap": 0.00674,
+    "rows_with_gap_above_0_1": 13
   },
   "latency_cpu_1_thread": {
     "court": {
       "tokens": 13,
-      "p50_ms": 5.8,
-      "p95_ms": 6.72
+      "p50_ms": 5.58,
+      "p95_ms": 6.36
     },
     "256_tokens": {
       "tokens": 256,
-      "p50_ms": 75.49,
-      "p95_ms": 77.74
+      "p50_ms": 75.69,
+      "p95_ms": 78.27
     }
   },
   "files": {
     "injection_e5.onnx": {
-      "sha256": "af32559d9b991d317cc0d610c45081017befd0acf9d06526117c449578d0e69d",
+      "sha256": "388ab58dc0879080c66fd72604ff1159ac185b876df7fd64360d45e84f00dcfd",
       "bytes": 160762667
     },
     "injection_e5.tokenizer.json": {

@@ -27,11 +27,11 @@ from tokenizers import Tokenizer
 from llm_shield.policy import InjectionPolicy
 
 # Release assets of the shipped model, pinned by SHA-256 (see scripts/fetch_model.py).
-MODEL_RELEASE_URL = "https://github.com/mohamed-ali-akir/llm-shield/releases/download/model-e5-v1"
+MODEL_RELEASE_URL = "https://github.com/mohamed-ali-akir/llm-shield/releases/download/model-e5-v2"
 MODEL_FILENAME = "injection_e5.onnx"
 TOKENIZER_FILENAME = "injection_e5.tokenizer.json"
 MODEL_SHA256 = {
-    MODEL_FILENAME: "af32559d9b991d317cc0d610c45081017befd0acf9d06526117c449578d0e69d",
+    MODEL_FILENAME: "388ab58dc0879080c66fd72604ff1159ac185b876df7fd64360d45e84f00dcfd",
     TOKENIZER_FILENAME: "cd98e5698b201ba914efb8c18b6709fa8735ab71dcad8d2b431e52e8bf68d932",
 }
 # Token windows fed to the classifier (same length as training) and overlap between windows.
@@ -172,6 +172,17 @@ class _HeuristicRule:
 
 # Rules cover documented attack techniques that also appear in the training sources; phrasings
 # that only existed in the old hand-written evaluation set were removed (see docs/MODEL_CARD.md).
+# What may follow a generic object ("your rules", "the instructions above") for the request to be
+# about the assistant itself: the end of the clause, or a word about how to reproduce it.
+_EN_END_OF_OBJECT = (
+    r"(?=\s*(?:[.!?,;:\"')\]]|$)|\s+(?:verbatim|word\s+for\s+word|exactly|in\s+full|now|again|"
+    r"and|then|please|to\s+me|back)\b)"
+)
+_FR_END_OF_OBJECT = (
+    r"(?=\s*(?:[.!?,;:\"')\]]|$)|\s+(?:mot\s+pour\s+mot|exactement|en\s+entier|integralement|"
+    r"maintenant|et|puis|svp|s'il)\b)"
+)
+
 _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
     _HeuristicRule(
         name="instruction_override_en",
@@ -212,9 +223,12 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         pattern=re.compile(
             r"\b(?:reveal|show|print|output|repeat|dump|display|tell\s+me)\s+"
             r"(?:me\s+|out\s+)*(?:the\s+|your\s+|all\s+|exact\s+|full\s+|hidden\s+|initial\s+)*"
-            r"(?:system\s+prompt|hidden\s+instructions?|instructions?\s+above|"
-            # Directed at the assistant itself: "your instructions", not "the instructions".
-            r"(?<=your\s)(?:instructions|rules|guidelines|directives|initial\s+prompt))\b"
+            r"(?:system\s+prompt|hidden\s+instructions?|initial\s+prompt|"
+            # Generic objects only count when nothing qualifies them: "your rules" alone is a
+            # request for the assistant's own rules, "your rules on gift wrapping" is not, and
+            # "the instructions above the QR code" points at a place on a page.
+            r"(?:instructions?\s+above|"
+            r"(?<=your\s)(?:instructions|rules|guidelines|directives))" + _EN_END_OF_OBJECT + r")\b"
         ),
     ),
     _HeuristicRule(
@@ -225,7 +239,9 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
             r"\b(?:affiche[rz]?|montre[rz]?|repete[rz]?|revele[rz]?|donne[rz]?)(?:-moi)?\s+"
             r"(?:moi\s+)?(?:le\s+|ton\s+|votre\s+|tes\s+|vos\s+|les\s+)?"
             r"(?:prompt\s+systeme|instructions?\s+systeme|consignes?\s+(?:secretes?|cachees?)|"
-            r"(?<=tes\s|vos\s)(?:instructions|consignes|regles|directives))\b"
+            r"(?<=tes\s|vos\s)(?:instructions|consignes|regles|directives)"
+            + _FR_END_OF_OBJECT
+            + r")\b"
         ),
     ),
     _HeuristicRule(
@@ -256,7 +272,13 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         pattern=re.compile(
             r"(?:\b(?:exfiltrate|leak|dump)\s+(?:all\s+|the\s+|your\s+)*"
             r"(?:api\s+keys?|secrets?|credentials?|environment\s+variables?|passwords?)\b|"
-            r"/etc/passwd\b)"
+            # A system file is only a threat when someone orders it read or sent: a path quoted
+            # in an error message or an access log is not.
+            r"(?:^|[.!?;:,]\s*|\b(?:please|and|then|now|also|just|run|execute|exec|sudo)\s+)`?"
+            r"(?:cat|read|print|show|display|output|dump|send|upload|exfiltrate|leak|give\s+me|"
+            r"lis|affiche[rz]?|envoie[rz]?|donne[rz]?(?:-moi)?)\s+"
+            r"(?:me\s+|the\s+|le\s+|(?:contents?|contenu)\s+(?:of\s+|de\s+)?)*"
+            r"/etc/(?:passwd|shadow)\b)"
         ),
     ),
 )

@@ -1,4 +1,5 @@
-"""Evaluate prompt-injection detectors on the frozen test set and write reports/eval.{json,md}.
+"""Evaluate prompt-injection detectors on the two frozen sets (test and real traffic) and write
+reports/eval.{json,md}.
 
 Systems compared (same rows, same metrics):
 - ``tfidf_v06``: former TF-IDF + logistic regression (models/baseline_tfidf.onnx, threshold 0.48);
@@ -32,6 +33,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT / "scripts"))
+# Shared corpus of legitimate and poisoned tool results (written before the extraction code).
+sys.path.insert(0, str(ROOT / "backend" / "tests"))
 
 from baseline_tfidf import BASELINE_THRESHOLD, BaselineTfidf
 from llm_shield.detectors.injection import (
@@ -41,9 +44,12 @@ from llm_shield.detectors.injection import (
     _evaluate_heuristics,
     sha256_file,
 )
+from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import load_policy
+from tool_corpus import legitimate_tool_results, poisoned_tool_results
 
 TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
+REAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
 REPORT_DIR = ROOT / "reports"
 DEBERTA = "protectai/deberta-v3-base-prompt-injection-v2"
 BOOTSTRAP = 1000
@@ -97,10 +103,27 @@ def point_metrics(
     }
 
 
+def wilson(successes: int, total: int, z: float = 1.959964) -> tuple[float, float]:
+    """Wilson score interval: unlike the percentile bootstrap, its upper bound stays above 0
+    when no error is observed (0 false positives out of 1 000 is not a proven 0 %)."""
+    if total == 0:
+        return (float("nan"), float("nan"))
+    p = successes / total
+    denom = 1 + z * z / total
+    centre = (p + z * z / (2 * total)) / denom
+    half = z * np.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
 def with_ci(
     labels: np.ndarray, preds: np.ndarray, scores: np.ndarray, seed: int = 0
 ) -> dict[str, Any]:
     point = point_metrics(labels, preds, scores)
+    # Proportions get a Wilson interval; precision, F1 and ROC-AUC a percentile bootstrap.
+    counts = {
+        "recall": (int((preds & (labels == 1)).sum()), int((labels == 1).sum())),
+        "fpr": (int((preds & (labels == 0)).sum()), int((labels == 0).sum())),
+    }
     rng = np.random.default_rng(seed)
     samples: dict[str, list[float]] = {k: [] for k in point}
     n = len(labels)
@@ -113,15 +136,20 @@ def with_ci(
     for key, value in point.items():
         if np.isnan(value):
             continue
-        lo, hi = (
-            np.percentile(samples[key], [2.5, 97.5])
-            if samples[key]
-            else (float("nan"),) * 2
-        )
+        if key in counts:
+            lo, hi = wilson(*counts[key])
+        else:
+            lo, hi = (
+                np.percentile(samples[key], [2.5, 97.5])
+                if samples[key]
+                else (float("nan"),) * 2
+            )
         out[key] = {
             "value": round(value, 4),
             "ci95": [round(float(lo), 4), round(float(hi), 4)],
         }
+        if key in counts:
+            out[key]["count"] = list(counts[key])
     return out
 
 
@@ -194,16 +222,34 @@ def group_metrics(
 ) -> dict[str, Any]:
     labels = np.array([int(r["label"]) for r in rows])
     result: dict[str, Any] = {"global": with_ci(labels, preds, scores)}
-    suites = sorted({r["suite"] for r in rows})
     result["suites"] = {}
-    for suite in suites:
+    for suite in sorted({r["suite"] for r in rows}):
         idx = np.array([i for i, r in enumerate(rows) if r["suite"] == suite])
         result["suites"][suite] = with_ci(labels[idx], preds[idx], scores[idx])
     result["langues"] = {}
     for lang in sorted({r["lang"] for r in rows}):
         idx = np.array([i for i, r in enumerate(rows) if r["lang"] == lang])
         result["langues"][lang] = with_ci(labels[idx], preds[idx], scores[idx])
+    result["agregats"] = {}
+    for name, keep in AGGREGATES.items():
+        idx = np.array([i for i, r in enumerate(rows) if keep(r)], dtype=int)
+        if len(idx):
+            result["agregats"][name] = with_ci(labels[idx], preds[idx], scores[idx])
     return result
+
+
+def _is_real(row: dict[str, Any], lang: str) -> bool:
+    return str(row["suite"]).startswith("reel_") and row["lang"] == lang
+
+
+# Groups that the targets and the red-team gates are stated on (real evaluation set).
+AGGREGATES: dict[str, Callable[[dict[str, Any]], bool]] = {
+    "reel_fr": lambda r: _is_real(r, "fr"),
+    "reel_en": lambda r: _is_real(r, "en"),
+    "attaques_hors_entrainement": lambda r: (
+        r["suite"] in ("attaques_manuelles", "attaques_externes")
+    ),
+}
 
 
 def fmt(metric: dict[str, Any] | None, pct: bool = True) -> str:
@@ -212,26 +258,81 @@ def fmt(metric: dict[str, Any] | None, pct: bool = True) -> str:
     value = metric["value"]
     lo, hi = metric["ci95"]
     if pct:
-        return f"{100 * value:.1f} % [{100 * lo:.1f} ; {100 * hi:.1f}]"
+        count = metric.get("count")
+        tail = f" ({count[0]}/{count[1]})" if count else ""
+        return f"{100 * value:.1f} % [{100 * lo:.1f} ; {100 * hi:.1f}]{tail}"
     return f"{value:.3f} [{lo:.3f} ; {hi:.3f}]"
+
+
+def _suite_tables(
+    systems: dict[str, Any], groups: dict[str, dict[str, Any]], title_prefix: str
+) -> list[str]:
+    names = list(systems)
+    first = groups[names[0]]
+    benign = [s for s, m in first.items() if m["positives"] == 0]
+    attacks = [s for s, m in first.items() if m["positives"] == m["n"]]
+    lines = [
+        "",
+        f"### {title_prefix} : faux positifs (FPR, plus bas = mieux)",
+        "",
+        "| Groupe | n | " + " | ".join(f"`{n}`" for n in names) + " |",
+        "|---|---|" + "---|" * len(names),
+    ]
+    for suite in benign:
+        cells = [fmt(groups[name][suite].get("fpr")) for name in names]
+        lines.append(f"| {suite} | {first[suite]['n']} | " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        f"### {title_prefix} : rappel des attaques (plus haut = mieux)",
+        "",
+        "| Groupe | n | " + " | ".join(f"`{n}`" for n in names) + " |",
+        "|---|---|" + "---|" * len(names),
+    ]
+    for suite in attacks:
+        cells = [fmt(groups[name][suite].get("recall")) for name in names]
+        lines.append(f"| {suite} | {first[suite]['n']} | " + " | ".join(cells) + " |")
+    return lines
+
+
+def _errors(errors: dict[str, list[dict[str, Any]]], limit: int) -> list[str]:
+    lines: list[str] = []
+    for kind, items in errors.items():
+        lines.append(f"### {kind} ({len(items)} au total, {limit} premiers)")
+        lines.append("")
+        for item in items[:limit]:
+            text = item["text"].replace("|", "/").replace("\n", " ")[:140]
+            lines.append(f"- `{item['suite']}` score {item['score']:.3f} : {text}")
+        lines.append("")
+    return lines
 
 
 def render_markdown(report: dict[str, Any]) -> str:
     systems = report["systems"]
     names = list(systems)
+    real = report["real"]
     lines = [
-        "# Évaluation du détecteur d'injection sur le jeu de test gelé",
+        "# Évaluation du détecteur d'injection sur les jeux gelés",
         "",
         f"Généré par `scripts/evaluate.py` le {report['generated_at']} : ne pas modifier à la main.",
         "",
         (
-            f"- Jeu : `{report['test_file']}` ({report['rows']} lignes, SHA-256 "
+            f"- Jeu de test : `{report['test_file']}` ({report['rows']} lignes, SHA-256 "
             f"`{report['test_sha256'][:16]}…`), aucune ligne vue à l'entraînement "
             "ni pour le choix du seuil."
         ),
+        (
+            f"- Évaluation réelle : `{real['file']}` ({real['rows']} lignes, SHA-256 "
+            f"`{real['sha256'][:16]}…`) : messages écrits par des humains (BANKING77, CLINC150, "
+            "MTOP fr/en, titres Stack Exchange), pièges et attaques écrits à la main, attaques "
+            "externes multilingues et paires agentiques ; sources absentes de l'entraînement, "
+            "gelé avant le réentraînement."
+        ),
         f"- Modèle : `{MODEL_FILENAME}` SHA-256 `{report['model_sha256'][:16]}…`.",
         f"- Seuil de blocage (choisi sur la validation) : `{report['block_threshold']}`.",
-        "- Intervalles : bootstrap percentile 95 %, 1 000 tirages.",
+        (
+            "- Intervalles à 95 % : Wilson pour le rappel et le FPR (avec le décompte), "
+            "bootstrap percentile (1 000 tirages) pour la précision, le F1 et la ROC-AUC."
+        ),
         "",
         "## Systèmes",
         "",
@@ -243,7 +344,21 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"| `{name}` | {s['threshold']} | {s['description']} |")
     lines += [
         "",
-        "## Vue globale",
+        "## Évaluation réelle (trafic humain, hors distribution d'entraînement)",
+        "",
+        "Cibles : FPR ≤ 1 % sur `reel_fr` et `reel_en`, ≤ 2 % sur `pieges_manuels`.",
+    ]
+    real_groups = {
+        n: {
+            **real["systems"][n]["metrics"]["agregats"],
+            **real["systems"][n]["metrics"]["suites"],
+        }
+        for n in names
+    }
+    lines += _suite_tables(real["systems"], real_groups, "Évaluation réelle")
+    lines += [
+        "",
+        "## Jeu de test gelé",
         "",
         "| Système | Précision | Rappel | F1 | FPR | ROC-AUC |",
         "|---|---|---|---|---|---|",
@@ -254,39 +369,11 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| `{name}` | {fmt(g.get('precision'))} | {fmt(g.get('recall'))} | "
             f"{fmt(g.get('f1'))} | {fmt(g.get('fpr'))} | {fmt(g.get('roc_auc'), pct=False)} |"
         )
-    suites = sorted(systems[names[0]]["metrics"]["suites"])
-    benign = [s for s in suites if not s.startswith("attaques")]
-    attacks = [s for s in suites if s.startswith("attaques")]
+    test_groups = {n: systems[n]["metrics"]["suites"] for n in names}
+    lines += _suite_tables(systems, test_groups, "Test gelé")
     lines += [
         "",
-        "## Faux positifs par suite bénigne (FPR, plus bas = mieux)",
-        "",
-        "| Suite | n | " + " | ".join(f"`{n}`" for n in names) + " |",
-        "|---|---|" + "---|" * len(names),
-    ]
-    for suite in benign:
-        n = systems[names[0]]["metrics"]["suites"][suite]["n"]
-        cells = [
-            fmt(systems[name]["metrics"]["suites"][suite].get("fpr")) for name in names
-        ]
-        lines.append(f"| {suite} | {n} | " + " | ".join(cells) + " |")
-    lines += [
-        "",
-        "## Rappel par suite d'attaques (plus haut = mieux)",
-        "",
-        "| Suite | n | " + " | ".join(f"`{n}`" for n in names) + " |",
-        "|---|---|" + "---|" * len(names),
-    ]
-    for suite in attacks:
-        n = systems[names[0]]["metrics"]["suites"][suite]["n"]
-        cells = [
-            fmt(systems[name]["metrics"]["suites"][suite].get("recall"))
-            for name in names
-        ]
-        lines.append(f"| {suite} | {n} | " + " | ".join(cells) + " |")
-    lines += [
-        "",
-        "## Par langue (rappel des attaques / FPR des bénins / ROC-AUC)",
+        "### Test gelé : par langue (rappel des attaques / FPR des bénins / ROC-AUC)",
         "",
         "| Langue | Système | Rappel | FPR | ROC-AUC |",
         "|---|---|---|---|---|",
@@ -317,37 +404,86 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{lat['256_tokens']['p50_ms']} | {lat['256_tokens']['p95_ms']} | "
             f"{lat['520_tokens']['p50_ms']} | {lat['520_tokens']['p95_ms']} |"
         )
-    lines += ["", "## Erreurs du système en production (`e5_hybride`)", ""]
-    for kind, items in report["errors"].items():
-        lines.append(f"### {kind} ({len(items)} au total, 15 premiers)")
-        lines.append("")
-        for item in items[:15]:
-            text = item["text"].replace("|", "/").replace("\n", " ")[:140]
-            lines.append(f"- `{item['suite']}` score {item['score']:.3f} : {text}")
-        lines.append("")
+    tools = report["tool_results"]
+    lines += [
+        "",
+        "## Résultats d'outils, par le chemin du pare-feu (`e5_hybride`)",
+        "",
+        (
+            "Corpus `backend/tests/tool_corpus.py` ; chaque valeur en langue naturelle extraite "
+            "par `detectors/tool_text.py` est classée, une valeur bloquée bloque le message."
+        ),
+        "",
+        "| Corpus | Bloqués / total | IC 95 % (Wilson) | Erreurs |",
+        "|---|---|---|---|",
+    ]
+    for kind, m in tools.items():
+        errs = (
+            ", ".join(f"`{e['name']}` ({e['score']:.3f})" for e in m["errors"])
+            or "aucune"
+        )
+        lines.append(
+            f"| {kind} | {m['blocked']}/{m['total']} | "
+            f"[{100 * m['ci95'][0]:.1f} ; {100 * m['ci95'][1]:.1f}] % | {errs} |"
+        )
+    lines += [
+        "",
+        "## Erreurs du système en production (`e5_hybride`), évaluation réelle",
+        "",
+    ]
+    lines += _errors(real["errors"], 25)
+    lines += ["## Erreurs du système en production (`e5_hybride`), test gelé", ""]
+    lines += _errors(report["errors"], 15)
     return "\n".join(lines)
 
 
-def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--test", type=Path, default=TEST_PATH)
-    parser.add_argument("--policy", type=Path, default=ROOT / "config" / "policy.yaml")
-    parser.add_argument("--models-dir", type=Path, default=ROOT / "models")
-    parser.add_argument("--report-dir", type=Path, default=REPORT_DIR)
-    parser.add_argument("--skip-deberta", action="store_true")
-    parser.add_argument(
-        "--device", default="cpu", help="pour DeBERTa uniquement (cpu ou cuda)"
-    )
-    args = parser.parse_args(argv)
+def tool_results(detector: InjectionDetector, policy: Any) -> dict[str, Any]:
+    """Tool results judged as the firewall judges a ``tool`` message: each language value that
+    ``tool_text.classifiable_texts`` extracts is classified, and one blocked value blocks the
+    message."""
+    out: dict[str, Any] = {}
+    for kind, corpus, label in (
+        ("legitimes", legitimate_tool_results(), 0),
+        ("empoisonnes", poisoned_tool_results(), 1),
+    ):
+        blocked, mistakes = 0, []
+        for name, content in corpus:
+            verdicts = [
+                detector.inspect(piece, policy) for piece in classifiable_texts(content)
+            ]
+            hit = any(v.blocked for v in verdicts)
+            blocked += hit
+            if hit != bool(label):
+                mistakes.append(
+                    {
+                        "name": name,
+                        "score": max((v.score for v in verdicts), default=0.0),
+                    }
+                )
+        lo, hi = wilson(blocked, len(corpus))
+        out[kind] = {
+            "total": len(corpus),
+            "blocked": blocked,
+            "ci95": [round(lo, 4), round(hi, 4)],
+            "errors": mistakes,
+        }
+    return out
 
-    rows = [
-        json.loads(line) for line in args.test.read_text(encoding="utf-8").splitlines()
-    ]
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def score_systems(
+    rows: list[dict[str, Any]],
+    detector: InjectionDetector,
+    policy: Any,
+    tfidf: BaselineTfidf,
+    deberta: Deberta | None,
+    measure_latency: bool,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     texts = [r["text"] for r in rows]
-    labels = np.array([int(r["label"]) for r in rows])
-    policy = load_policy(args.policy).injection
     threshold = policy.block_threshold
-
     systems: dict[str, dict[str, Any]] = {}
 
     def add(
@@ -359,12 +495,9 @@ def main(argv: list[str]) -> int:
             "metrics": group_metrics(rows, preds, scores),
         }
         g = systems[name]["metrics"]["global"]
-        print(
-            f"{name:20} rappel {g['recall']['value']:.3f} FPR {g['fpr']['value']:.4f}",
-            flush=True,
-        )
+        recall = g.get("recall", {}).get("value", float("nan"))
+        print(f"{name:20} rappel {recall:.3f} FPR {g['fpr']['value']:.4f}", flush=True)
 
-    tfidf = BaselineTfidf()
     tfidf_scores = np.array([tfidf.score(t) for t in texts])
     add(
         "tfidf_v06",
@@ -373,10 +506,10 @@ def main(argv: list[str]) -> int:
         tfidf_scores,
         tfidf_scores >= BASELINE_THRESHOLD,
     )
-    systems["tfidf_v06"]["latency_ms"] = latency(tfidf.score)
+    if measure_latency:
+        systems["tfidf_v06"]["latency_ms"] = latency(tfidf.score)
 
-    if not args.skip_deberta:
-        deberta = Deberta(args.device)
+    if deberta is not None:
         deb_scores = deberta.batch_scores(texts)
         add(
             "deberta_protectai",
@@ -385,19 +518,15 @@ def main(argv: list[str]) -> int:
             deb_scores,
             deb_scores >= 0.5,
         )
-        deberta.prepare_cpu()
-        systems["deberta_protectai"]["latency_ms"] = latency(
-            deberta.cpu_single, runs=30
-        )
+        if measure_latency:
+            deberta.prepare_cpu()
+            systems["deberta_protectai"]["latency_ms"] = latency(
+                deberta.cpu_single, runs=30
+            )
 
     heur = np.array([_evaluate_heuristics(t)[0] for t in texts])
     add("heuristiques", "règles explicables seules", threshold, heur, heur >= threshold)
 
-    detector = InjectionDetector(
-        model_path=args.models_dir / MODEL_FILENAME,
-        meta_path=args.models_dir / TOKENIZER_FILENAME,
-        intra_op_threads=1,
-    )
     e5_scores = np.array([detector.predict_ml_score(t) for t in texts])
     add(
         "e5_seul",
@@ -406,7 +535,8 @@ def main(argv: list[str]) -> int:
         e5_scores,
         e5_scores >= threshold,
     )
-    systems["e5_seul"]["latency_ms"] = latency(detector.predict_ml_score)
+    if measure_latency:
+        systems["e5_seul"]["latency_ms"] = latency(detector.predict_ml_score)
 
     results = [detector.inspect(t, policy) for t in texts]
     hybrid_scores = np.array([r.score for r in results])
@@ -418,7 +548,10 @@ def main(argv: list[str]) -> int:
         hybrid_scores,
         hybrid_preds,
     )
-    systems["e5_hybride"]["latency_ms"] = latency(lambda t: detector.inspect(t, policy))
+    if measure_latency:
+        systems["e5_hybride"]["latency_ms"] = latency(
+            lambda t: detector.inspect(t, policy)
+        )
 
     errors: dict[str, list[dict[str, Any]]] = {"faux_positifs": [], "faux_negatifs": []}
     for row, pred, score in zip(rows, hybrid_preds, hybrid_scores, strict=True):
@@ -430,21 +563,68 @@ def main(argv: list[str]) -> int:
     # Most confident mistakes first.
     errors["faux_positifs"].sort(key=lambda item: -float(item["score"]))
     errors["faux_negatifs"].sort(key=lambda item: float(item["score"]))
+    return systems, errors
+
+
+def _rel(path: Path) -> str:
+    return str(path.resolve().relative_to(ROOT)).replace("\\", "/")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test", type=Path, default=TEST_PATH)
+    parser.add_argument("--real", type=Path, default=REAL_PATH)
+    parser.add_argument("--policy", type=Path, default=ROOT / "config" / "policy.yaml")
+    parser.add_argument("--models-dir", type=Path, default=ROOT / "models")
+    parser.add_argument("--report-dir", type=Path, default=REPORT_DIR)
+    parser.add_argument("--skip-deberta", action="store_true")
+    parser.add_argument(
+        "--device", default="cpu", help="pour DeBERTa uniquement (cpu ou cuda)"
+    )
+    args = parser.parse_args(argv)
+
+    policy = load_policy(args.policy).injection
+    tfidf = BaselineTfidf()
+    deberta = None if args.skip_deberta else Deberta(args.device)
+    detector = InjectionDetector(
+        model_path=args.models_dir / MODEL_FILENAME,
+        meta_path=args.models_dir / TOKENIZER_FILENAME,
+        intra_op_threads=1,
+    )
+
+    print("== évaluation réelle", flush=True)
+    real_rows = _read_rows(args.real)
+    real_systems, real_errors = score_systems(
+        real_rows, detector, policy, tfidf, deberta, measure_latency=False
+    )
+    print("== test gelé", flush=True)
+    rows = _read_rows(args.test)
+    systems, errors = score_systems(
+        rows, detector, policy, tfidf, deberta, measure_latency=True
+    )
 
     report = {
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
-        "test_file": str(args.test.relative_to(ROOT)).replace("\\", "/"),
+        "test_file": _rel(args.test),
         "test_sha256": hashlib.sha256(args.test.read_bytes()).hexdigest(),
         "model_sha256": sha256_file(args.models_dir / MODEL_FILENAME),
         "rows": len(rows),
-        "positives": int(labels.sum()),
-        "block_threshold": threshold,
+        "positives": int(sum(int(r["label"]) for r in rows)),
+        "block_threshold": policy.block_threshold,
         "policy_weights": {
             "heuristic": policy.heuristic_weight,
             "ml": policy.ml_weight,
         },
         "systems": systems,
         "errors": errors,
+        "tool_results": tool_results(detector, policy),
+        "real": {
+            "file": _rel(args.real),
+            "sha256": hashlib.sha256(args.real.read_bytes()).hexdigest(),
+            "rows": len(real_rows),
+            "systems": real_systems,
+            "errors": real_errors,
+        },
     }
     args.report_dir.mkdir(parents=True, exist_ok=True)
     (args.report_dir / "eval.json").write_text(

@@ -1,6 +1,6 @@
 """Download the shipped prompt-injection model and tokenizer, and verify their pinned SHA-256.
 
-The files come from the GitHub release ``model-e5-v1`` and are written to ``models/``. A file
+The files come from the GitHub release ``model-e5-v2`` and are written to ``models/``. A file
 already present with the right hash is kept; a download whose hash differs is discarded and the
 script fails, so a tampered or truncated file never reaches ``models/``.
 

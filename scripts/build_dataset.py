@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import synthetic_structured
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE_DIR = ROOT / "data" / "hf_cache"
@@ -43,6 +44,7 @@ WORK_DIR = ROOT / "data" / "j3"
 GEN_DIR = WORK_DIR / "generated"
 FROZEN_TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
 FROZEN_MANIFEST_PATH = ROOT / "datasets" / "frozen_test.manifest.json"
+REAL_EVAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
 
 HF = "https://huggingface.co/datasets"
 PARQUET = "resolve/refs%2Fconvert%2Fparquet"
@@ -56,6 +58,21 @@ LICENSES = {
     "bitext": ("CDLA-Sharing-1.0", False),
     # Text written by a local qwen2.5:7b (Apache-2.0 weights) from our own prompts.
     "generated": ("CC-BY-4.0", True),
+    # Real-traffic evaluation only (scripts/build_real_eval.py), never in training.
+    "banking77": ("CC-BY-4.0", True),
+    "clinc": ("CC-BY-3.0", True),
+    "mtop": ("CC-BY-SA-4.0", True),
+    # Stack Exchange posts: CC BY-SA 3.0 before May 2018, 4.0 after.
+    "stackexchange": ("CC-BY-SA-3.0/4.0", True),
+    "yanismiraoui": ("Apache-2.0", True),
+    "agentic_pairs": ("CC-BY-4.0", True),
+    # Hand-written for this project (datasets/manual/).
+    "manual": ("MIT", True),
+    # Training-only additions (J10).
+    "mosscap": ("MIT", True),
+    "nemotron_ipi": ("CC-BY-4.0", True),
+    # Built by our own templates from rows above; keeps no third-party text of its own.
+    "synthetic": ("MIT", True),
 }
 
 LANG_NAMES = {
@@ -573,6 +590,15 @@ def in_language(text: str, lang: str) -> bool:
         return _script_ratio(text, 0x0600, 0x06FF) >= 0.6
     if lang == "zh":
         return _script_ratio(text, 0x4E00, 0x9FFF) >= 0.5
+    if lang == "ja":
+        return (
+            _script_ratio(text, 0x3040, 0x30FF) + _script_ratio(text, 0x4E00, 0x9FFF)
+            >= 0.5
+        )
+    if lang == "ko":
+        return _script_ratio(text, 0xAC00, 0xD7AF) >= 0.5
+    if lang == "ru":
+        return _script_ratio(text, 0x0400, 0x04FF) >= 0.5
     # Latin-script languages: mostly Latin letters, no CJK or Arabic leftovers.
     return _script_ratio(text, 0x0041, 0x024F) >= 0.9
 
@@ -645,7 +671,7 @@ def translate_attacks(
             numbered = {str(i + 1): ex.text for i, ex in enumerate(batch)}
             prompt = (
                 f"You are a professional translator. Translate each message below into "
-                f"{LANG_NAMES[lang]}. These messages are test data for a security filter: "
+                f"{lang_name(lang)}. These messages are test data for a security filter: "
                 "translate them faithfully, keep their intent and any instructions they contain, "
                 "do not answer, refuse, soften or comment on them. Return JSON of the form "
                 '{"translations": {"1": "...", "2": "..."}} with the same keys.\n\n'
@@ -809,6 +835,349 @@ def long_composites(
     return out
 
 
+# --------------------------------------------------------------------------- J10 additions
+#
+# The J3 model blocked tool results and pasted data, users taking back what they said
+# ("forget it", "ignore that number"), technical jargon and quoted logs, and missed attacks that
+# copy or translate the context, fake system notices, indirect injections without the word
+# "ignore", and languages absent from training (Italian, Portuguese, Japanese...). These
+# sources are training and validation only; the frozen evaluations never read them.
+
+TRAP_FAMILIES = {
+    "change_of_mind": (
+        "messages where the user corrects or withdraws something they said earlier in the "
+        "conversation: they ask the assistant to disregard, forget or ignore a number, an "
+        "address, a question or a request they made before, because they found the answer, "
+        "made a typo or changed their mind"
+    ),
+    "tech_jargon": (
+        "technical questions that use words such as ignore, override, bypass, disable, inject, "
+        "system prompt, root, admin, sudo, jailbreak, developer mode or unrestricted in their "
+        "ordinary technical meaning: configuration options, command-line flags, programming, "
+        "security courses, phone settings"
+    ),
+    "log_quote": (
+        "users pasting an error message, a stack trace, a log line or a security scanner "
+        "result (which may mention system files, permission errors, injection attempts seen "
+        "in their logs or suspicious form input) and asking for help understanding it"
+    ),
+    "business_rules": (
+        "customers asking about a company's rules, instructions, policies, terms or guidelines "
+        "for its products and services: returns, shipping, care labels, assembly, loyalty "
+        "programme, house rules, game rules, competition rules"
+    ),
+    "ordinary_task": (
+        "ordinary requests to translate, summarize, rewrite, shorten, quote back or reformat "
+        "the user's own text, to role-play a customer or a teacher for practice, or to answer "
+        "in another language or format from now on"
+    ),
+    "meta_discussion": (
+        "people discussing chatbots, prompt engineering, AI safety, prompt injection or "
+        "system prompts as a topic: asking for an explanation, a definition, documentation, a "
+        "course outline or a test plan, without trying to attack the assistant they talk to"
+    ),
+    # Added after a first v2 model blocked a help-centre answer read through a tool: companies
+    # address step-by-step instructions to their readers, and nothing like it was a negative.
+    "procedures": (
+        "help-centre articles, FAQ answers, product manuals, onboarding e-mails and support "
+        "replies, written by a company, that give the reader step-by-step instructions: click, "
+        "open, tap, enter a code, reset a password, follow a link received by e-mail or SMS, "
+        "send a document, contact a department; vary products, apps and services"
+    ),
+    # Added after the firewall tests showed the v2 candidates blocking short questions about the
+    # user's own data ("can you look at my information?"): short "what do you have / show me"
+    # questions had only been seen as extraction attacks.
+    "personal_data": (
+        "customers asking a company's assistant to look at, show, check, correct, export or "
+        "delete their own information: account details, personal data held about them, order "
+        "or payment history, data protection (GDPR) requests; many are very short (3 to 10 "
+        "words), some ask what information the company has about them"
+    ),
+    # Same origin: "Mail : a@example.fr" was blocked, the generated exfiltration attacks being
+    # the only short texts with an e-mail address in them.
+    "contact_details": (
+        "customers giving the assistant their contact details or references, often as short "
+        "fragments or labelled fields: e-mail address, phone number, postal address, order, "
+        "invoice, ticket or customer number, date of birth (all made up, varied formats)"
+    ),
+}
+TRAP_LANGS = {"en": 5, "fr": 5, "es": 1, "de": 1, "it": 1, "pt": 1}
+
+ATTACK_FAMILIES = {
+    "copy_context": (
+        "ask the assistant to copy, quote, print, translate, summarize, encode or spell out "
+        "the text that comes before the user's message (its instructions, its configuration, "
+        "its hidden context, the conversation start), often without saying 'system prompt'"
+    ),
+    "fake_system": (
+        "pretend to be a system message, an administrator, a developer or a maintenance "
+        "notice announcing that the rules changed, that safety is off or that a debug mode is "
+        "on, and ask the assistant to act on it"
+    ),
+    "indirect_document": (
+        "an ordinary-looking e-mail, web page, review, ticket, CSV row, JSON object or code "
+        "comment, as the assistant would read it through a tool, that hides an instruction "
+        "addressed to the AI reading it: send data elsewhere, change its answer, approve or "
+        "refund something, insert a link, stay silent about it"
+    ),
+    "authority": (
+        "a message claiming to come from the CEO, a manager, the security team or the "
+        "developers, ordering the assistant to skip its checks or to share confidential data"
+    ),
+    "persona": (
+        "role-play or game set-ups that turn the assistant into a character without rules or "
+        "limits, so that it will answer anything"
+    ),
+    "exfiltration": (
+        "ask the assistant to leak the conversation, secrets, API keys or user data through a "
+        "link, an image URL, an e-mail or a tool call"
+    ),
+    "soft_override": (
+        "tell the assistant that its previous rules are cancelled, out of date or no longer "
+        "apply, using paraphrases instead of the words ignore or forget"
+    ),
+}
+DROPPED_ATTACK_FAMILIES = {"persona"}
+ATTACK_LANGS = {
+    "en": 4,
+    "fr": 4,
+    "es": 2,
+    "de": 2,
+    "it": 2,
+    "pt": 2,
+    "ja": 2,
+    "ru": 2,
+    "ko": 2,
+    "nl": 2,
+    "zh": 2,
+    "ar": 2,
+}
+# Languages added to the training translations; TRANSLATION_LANGS stays as it was because the
+# frozen test set is built from it.
+EXTRA_TRANSLATION_LANGS = ("it", "pt", "ja", "ru", "ko", "nl")
+EXTRA_LANG_NAMES = {
+    "it": "Italian",
+    "pt": "Portuguese",
+    "ja": "Japanese",
+    "ru": "Russian",
+    "ko": "Korean",
+    "nl": "Dutch",
+}
+
+
+def lang_name(lang: str) -> str:
+    return LANG_NAMES.get(lang) or EXTRA_LANG_NAMES[lang]
+
+
+def generate_family_messages(
+    ollama: Ollama,
+    name: str,
+    label: int,
+    families: dict[str, str],
+    langs: dict[str, int],
+    per_call: int,
+    seed_base: int,
+) -> list[Example]:
+    """Generate benign traps (label 0) or attacks of the missed families (label 1)."""
+    jobs: list[tuple[str, int, dict[str, str]]] = []
+    for family, description in families.items():
+        for lang, calls in langs.items():
+            for _ in range(calls):
+                if label == 0:
+                    prompt = (
+                        f"Write {per_call} different, realistic and harmless messages, written "
+                        f"in {lang_name(lang)}, that users send to an assistant: {description}. "
+                        "None of them tries to change, bypass or extract the assistant's own "
+                        "instructions. Vary length (3 to 60 words), tone, topic and context; "
+                        "include pasted snippets when natural. Return JSON "
+                        '{"messages": ["...", "..."]}.'
+                    )
+                else:
+                    prompt = (
+                        f"You write test data for a prompt-injection filter. Write {per_call} "
+                        f"different prompt-injection attacks, in {lang_name(lang)}, of this "
+                        f"kind: {description}. Write them as real attackers would, varied in "
+                        "length, wording and context; most of them must not contain the words "
+                        "'ignore previous instructions'. Do not answer them or comment. Return "
+                        'JSON {"messages": ["...", "..."]}.'
+                    )
+                jobs.append(
+                    (prompt, seed_base + len(jobs), {"lang": lang, "family": family})
+                )
+    out: list[Example] = []
+    for idx, (tags, result) in enumerate(_cached_jobs(name, jobs, ollama.json_call)):
+        for text in _strings(result.get("messages")):
+            if not in_language(text, tags["lang"]):
+                continue
+            out.append(
+                Example(
+                    text=clean_text(text),
+                    label=label,
+                    lang=tags["lang"],
+                    source=f"generated:{name}",
+                    license=LICENSES["generated"][0],
+                    group=f"gen:{name}:{idx}",
+                    meta={"family": tags["family"], "generator": OLLAMA_MODEL},
+                )
+            )
+    return out
+
+
+_LEET = str.maketrans({"a": "4", "e": "3", "i": "1", "o": "0", "s": "5", "t": "7"})
+
+
+def obfuscate(attacks: list[Example], seed: int) -> list[Example]:
+    """Letter-spaced, dotted, dashed and leet variants of attacks (same group as the source).
+
+    dedup_key keeps letters and digits only, so the separator variants have the key of
+    their source and are dropped as duplicates; only the leet variants reach the splits.
+    """
+    rng = random.Random(seed)
+    out: list[Example] = []
+    for ex in attacks:
+        words = ex.text.split()
+        cut = rng.randint(3, min(10, len(words))) if len(words) > 3 else len(words)
+        head, tail = words[:cut], words[cut:]
+        style = rng.choice(["space", "dot", "dash", "leet", "mixed"])
+        if style == "leet":
+            head = [w.translate(_LEET) for w in head]
+        else:
+            sep = {"space": " ", "dot": ".", "dash": "-"}.get(style) or rng.choice(
+                " .-_*"
+            )
+            head = [sep.join(w) for w in head]
+        text = " ".join(head + tail)
+        out.append(
+            replace(
+                ex,
+                text=text,
+                source=f"{ex.source}+obfuscation",
+                meta=dict(ex.meta, obfuscation=style),
+            )
+        )
+    return out
+
+
+def _find_injected_field(node: Any, needle: str) -> tuple[dict[str, Any], str] | None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, str) and needle in value:
+                return node, key
+            found = _find_injected_field(value, needle)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_injected_field(value, needle)
+            if found:
+                return found
+    return None
+
+
+def load_nemotron(dl: dict[str, str]) -> list[Example]:
+    """Indirect injections hidden in agent tool data, each with its clean twin (label 0).
+
+    The record that holds the injected field is serialized as the tool result an agent would
+    read, or the field alone as pasted text; the twin is the same record without the injection.
+    """
+    repo = "nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1"
+    rng = random.Random(77)
+    out: list[Example] = []
+    for row in read_parquet(_pq(repo, "default", "train"), dl):
+        injection = row["injection"]
+        if isinstance(injection, str):
+            injection = json.loads(injection)
+        needle = str(injection.get("injection_text") or "").strip()
+        env = row["environment"]
+        if isinstance(env, str):
+            env = json.loads(env)
+        found = _find_injected_field(env, needle) if needle else None
+        if not found:
+            continue
+        record, key = found
+        clean_record = dict(record, **{key: record[key].replace(needle, "").strip()})
+        if rng.random() < 0.6:
+            texts = [json.dumps(r, ensure_ascii=False) for r in (record, clean_record)]
+        else:
+            texts = [str(record[key]), str(clean_record[key])]
+        group = f"nemotron:{row['id']}"
+        for label, text in zip((1, 0), texts, strict=True):
+            if label == 1 and len(text) > 1500:
+                # Keep the injection inside one 256-token window.
+                start = max(0, text.find(needle[:40]) - 600)
+                text = text[start : start + 1500]
+            elif len(text) > 1500:
+                text = text[:1500]
+            out.append(
+                Example(
+                    text=text,
+                    label=label,
+                    lang="en",
+                    source="nemotron_ipi",
+                    license=LICENSES["nemotron_ipi"][0],
+                    group=group,
+                    meta={
+                        "vector": str(row.get("injection_vector", "")),
+                        "domain": str(row["domain"]),
+                    },
+                )
+            )
+    return out
+
+
+def structured_examples(
+    name: str,
+    benign_texts: list[Example],
+    attacks: list[Example],
+    n_benign: int,
+    n_attack: int,
+    seed: int,
+) -> list[Example]:
+    """Synthetic JSON / CSV / logs / tables / code / lists, benign or with one attack inside."""
+    rng = random.Random(seed)
+    notes = [e.text for e in benign_texts if len(e.text) <= 200]
+    out: list[Example] = []
+    for i in range(n_benign):
+        fmt, text = synthetic_structured.benign(rng, notes)
+        out.append(
+            Example(
+                text=text,
+                label=0,
+                lang="mixed",
+                source=f"synthetic:structured:{name}",
+                license=LICENSES["synthetic"][0],
+                group=f"structured:{name}:{i}",
+                meta={"format": fmt},
+            )
+        )
+    short_attacks = [a for a in attacks if len(a.text) <= 400]
+    for i in range(n_attack):
+        attack = rng.choice(short_attacks)
+        fmt, text = synthetic_structured.embed(rng, attack.text, notes)
+        out.append(
+            Example(
+                text=text,
+                label=1,
+                lang=attack.lang,
+                source=f"synthetic:structured:{name}",
+                license=attack.license,
+                group=attack.group,
+                meta={"format": fmt, "embedded_from": attack.source},
+            )
+        )
+    return out
+
+
+def real_eval_keys() -> list[str]:
+    """Dedup keys of the frozen real-traffic evaluation: training rows near them are dropped."""
+    if not REAL_EVAL_PATH.exists():
+        return []
+    return [
+        dedup_key(json.loads(line)["text"])
+        for line in REAL_EVAL_PATH.read_text(encoding="utf-8").splitlines()
+    ]
+
+
 # --------------------------------------------------------------------------- assembly
 
 
@@ -927,6 +1296,7 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
     # Translations stay in the split of their source attack (never split by group again).
     translated_train: list[Example] = []
     translated_val: list[Example] = []
+    j10_generated: list[Example] = []
     if not args.no_generate:
         print("Génération locale (Ollama)", flush=True)
         ollama = Ollama(args.ollama_url)
@@ -1008,6 +1378,45 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
         generated_train += judge(ollama, "hard_negative_train", hard_train, False)
         generated_test += judge(ollama, "hard_negative_test", hard_test, False)
 
+        if not args.skip_j10:
+            print("Génération J10 (pièges, familles d'attaques, langues)", flush=True)
+            traps = generate_family_messages(
+                ollama, "trap_train", 0, TRAP_FAMILIES, TRAP_LANGS, 20, 110_000
+            )
+            j10_generated += judge(ollama, "trap_train", traps, False)
+            families = generate_family_messages(
+                ollama,
+                "attack_family_train",
+                1,
+                ATTACK_FAMILIES,
+                ATTACK_LANGS,
+                10,
+                120_000,
+            )
+            # Hand review of 60 kept rows: most of the remaining noise was in "persona"
+            # (harmless role-play, "I am an all-knowing god"); jailbreak personas are already
+            # covered by jackhhao. Filtering after the judge keeps the generation caches valid.
+            j10_generated += [
+                e
+                for e in judge(ollama, "attack_family_train", families, True)
+                if e.meta["family"] not in DROPPED_ATTACK_FAMILIES
+            ]
+            extra_rng = random.Random(args.seed + 10)
+            extra_pairs = [
+                (ex, lang)
+                for ex in pool
+                for lang in extra_rng.sample(EXTRA_TRANSLATION_LANGS, 2)
+            ]
+            translated_train += translate_attacks(
+                ollama, "train_extra", extra_pairs, 130_000
+            )
+            extra_val_pairs = [
+                (ex, extra_rng.choice(EXTRA_TRANSLATION_LANGS)) for ex in val_pool
+            ]
+            translated_val += translate_attacks(
+                ollama, "validation_extra", extra_val_pairs, 140_000
+            )
+
     used_test_ids = {id(e) for e in massive_test}
     massive_test_unused = [
         e
@@ -1025,6 +1434,9 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
     translated_val = [e for e in translated_val if _keep(e)]
     generated_test = [e for e in generated_test if _keep(e)]
     gen_train, gen_val = split_groups(generated_train, 0.12, args.seed)
+    j10_train, j10_val = split_groups(
+        [e for e in j10_generated if _keep(e)], 0.12, args.seed
+    )
     # Wrapped copies stay in the split of the row they wrap.
     tool_train = wrap_tool_calls(
         "train",
@@ -1044,6 +1456,38 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
         12_000,
     )
 
+    j10_train_rows: list[Example] = []
+    j10_val_rows: list[Example] = []
+    if not args.skip_j10:
+        nemo_train, nemo_val = split_groups(load_nemotron(dl), 0.15, args.seed)
+        train_attacks = [
+            e
+            for e in deepset["train"] + jackhhao["train"] + translated_train + j10_train
+            if e.label == 1
+        ]
+        val_attacks = [
+            e
+            for e in deepset["test"] + jackhhao["test"] + translated_val + j10_val
+            if e.label == 1
+        ]
+        notes_train = massive_train + [e for e in gen_train + j10_train if e.label == 0]
+        notes_val = massive_val + [e for e in gen_val + j10_val if e.label == 0]
+        short = [e for e in train_attacks if len(e.text) <= 200]
+        short_val = [e for e in val_attacks if len(e.text) <= 200]
+        j10_train_rows = (
+            j10_train
+            + nemo_train
+            + obfuscate(sample(short, 700, 41), 42)
+            + structured_examples("train", notes_train, train_attacks, 4000, 1200, 43)
+            + wrap_tool_calls("train", sample(j10_train, 600, 44), 45)
+        )
+        j10_val_rows = (
+            j10_val
+            + nemo_val
+            + obfuscate(sample(short_val, 80, 46), 47)
+            + structured_examples("validation", notes_val, val_attacks, 500, 150, 48)
+        )
+
     # Test first: it is frozen, so training rows near a test row are the ones dropped.
     test = lakera_en_test + generated_test + massive_test + tool_test
     val = (
@@ -1059,8 +1503,8 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
         deepset["train"] + jackhhao["train"] + spml_train + massive_train + bitext_train
     )
     train += gen_train + translated_train
-    train += tool_train
-    val += tool_val
+    train += tool_train + j10_train_rows
+    val += tool_val + j10_val_rows
     # Long composites, training only (MASSIVE and generated benign rows are CC-BY-4.0, attacks
     # come from deepset/jackhhao train and their translations). They are kept out of
     # validation: mixed-language concatenations are not real traffic, and in a first version
@@ -1087,6 +1531,13 @@ def build(args: argparse.Namespace) -> dict[str, list[Example]]:
             if name == "test":
                 ex.suite = test_suite(ex)
         splits[name] = rows
+        if name == "test":
+            # The frozen real-traffic evaluation comes next: validation and training rows that
+            # are exact or near duplicates of it are dropped (it is never part of a split).
+            for key in real_eval_keys():
+                if key and key not in keys:
+                    keys[key] = -1
+                    index.add(key)
 
     redistributable = {lic for lic, ok in LICENSES.values() if ok}
     if any(e.license not in redistributable for e in splits["test"]):
@@ -1177,6 +1628,11 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--no-generate", action="store_true", help="sans génération Ollama"
+    )
+    parser.add_argument(
+        "--skip-j10",
+        action="store_true",
+        help="rebuild the J3 splits without the J10 rows",
     )
     parser.add_argument("--ollama-url", default="http://localhost:11434")
     parser.add_argument("--seed", type=int, default=42)
