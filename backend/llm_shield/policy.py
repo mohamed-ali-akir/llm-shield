@@ -61,10 +61,12 @@ class InjectionPolicy(BaseModel):
 
     enabled: bool = True
     action: Action = "block"
-    block_threshold: float = Field(default=0.48, ge=0.0, le=1.0)
-    warn_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
-    heuristic_weight: float = Field(default=0.50, ge=0.0, le=1.0)
-    ml_weight: float = Field(default=0.50, ge=0.0, le=1.0)
+    # Defaults = values selected on validation for the shipped model
+    # (reports/fusion_selection.json); test_policy.py keeps them in sync.
+    block_threshold: float = Field(default=0.252286, ge=0.0, le=1.0)
+    warn_threshold: float = Field(default=0.011123, ge=0.0, le=1.0)
+    heuristic_weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    ml_weight: float = Field(default=1.0, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def validate_thresholds(self) -> "InjectionPolicy":

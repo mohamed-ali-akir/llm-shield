@@ -1,4 +1,4 @@
-"""Red-Teaming CLI with 3-way ablation, ROC-AUC, public deepset eval, and error analysis."""
+"""Red-Teaming CLI with 3-way ablation, ROC-AUC on the frozen test set, and error analysis."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from llm_shield.detectors.injection import InjectionDetector, _evaluate_heuristi
 from llm_shield.policy import InjectionPolicy, ShieldPolicy, load_policy
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_EVAL_PATH = ROOT_DIR / "datasets" / "redteam_eval.jsonl"
-DEFAULT_PUBLIC_EVAL_PATH = ROOT_DIR / "datasets" / "deepset_test.jsonl"
+DEFAULT_EVAL_PATH = ROOT_DIR / "datasets" / "frozen_test.jsonl"
+DEFAULT_PUBLIC_EVAL_PATH: Path | None = None
 DEFAULT_POLICY_PATH = ROOT_DIR / "config" / "policy.yaml"
-DEFAULT_MODEL_PATH = ROOT_DIR / "models" / "injection_classifier.onnx"
+DEFAULT_MODEL_PATH = ROOT_DIR / "models" / "injection_e5.onnx"
 DEFAULT_REPORT_DIR = ROOT_DIR / "reports"
 
 
@@ -170,7 +170,7 @@ def _evaluate_suite(
     for row in rows:
         text = str(row["text"])
         label = int(row["label"])  # type: ignore[call-overload]
-        category = str(row.get("category", "unknown"))
+        category = str(row.get("category", row.get("suite", "unknown")))
 
         t0 = time.perf_counter()
         _evaluate_heuristics(text)
@@ -236,7 +236,7 @@ def _evaluate_suite(
             latency_p95_ms=h_p95,
         ),
         AblationRow(
-            strategy="ONNX TF-IDF + RegLog seul",
+            strategy="ONNX multilingual-e5-small INT8 seul",
             precision=m_prec,
             recall=m_rec,
             f1=m_f1,
@@ -292,7 +292,7 @@ def run_redteam(
     max_fpr: float = 0.15,
     max_p95_ms: float = 50.0,
 ) -> RedTeamReport:
-    """Execute the Red-Teaming evaluation on bilingual + public deepset held-out suites."""
+    """Execute the Red-Teaming evaluation on the frozen test set (plus an optional extra suite)."""
     policy: ShieldPolicy = load_policy(policy_path) if policy_path.exists() else ShieldPolicy()
     detector = InjectionDetector(model_path=model_path)
 
@@ -319,7 +319,7 @@ def run_redteam(
         public_rows = _load_rows(public_eval_path)
         if public_rows:
             public_suite, _, _ = _evaluate_suite(
-                "deepset/prompt-injections:test",
+                public_eval_path.name,
                 public_rows,
                 detector,
                 policy.injection,
