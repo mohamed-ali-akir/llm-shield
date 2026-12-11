@@ -14,6 +14,14 @@ limits:
   blocked_history_action: "drop"
   allowed_models: []  # vide = tous les modèles autorisés
   allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
+  # Épinglage du prompt de l'opérateur. Vide (défaut) : les messages system/developer de tête sont
+  # considérés comme le prompt de l'opérateur et ne sont pas classés ; un client qui peut les
+  # écrire (historique construit dans le navigateur) peut y placer une injection. Renseigné :
+  # empreintes SHA-256 des prompts autorisés (python scripts/pin_system_prompt.py prompt.txt) ; un
+  # system/developer de tête non reconnu est classé comme un message ordinaire (inspect) ou
+  # refuse la requête (block, raison system_prompt_not_pinned).
+  pinned_system_prompts: []
+  unpinned_system_action: "inspect"  # inspect | block
 
 pii:
   enabled: true

@@ -299,6 +299,15 @@ def _fingerprint(kind: str, text: str) -> str:
     return hashlib.sha256(f"{kind}\x00{' '.join(text.split())}".encode()).hexdigest()
 
 
+def system_prompt_fingerprint(text: str) -> str:
+    """Fingerprint of an operator prompt for `limits.pinned_system_prompts`.
+
+    SHA-256 (hex) of the UTF-8 text with every whitespace run collapsed to one space and both ends
+    stripped, so a prompt reflowed or re-indented by the application keeps its fingerprint.
+    """
+    return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+
+
 def _without_arguments(function: Any) -> Any:
     if isinstance(function, dict) and "arguments" in function:
         return {key: value for key, value in function.items() if key != "arguments"}
@@ -521,13 +530,13 @@ class FirewallEngine:
         deployments whose backend owns the conversation.
 
         The leading system messages are the operator's prompt and are skipped unless
-        `inspect_system_messages` is set; a system message anywhere else is selected. A trailing
+        `inspect_system_messages` is set, or unless the policy pins the operator prompts and the
+        message is not one of them; a system message anywhere else is selected. A trailing
         assistant message (prefill) is sent to the model as instructions and is always selected.
         """
         limits = self.policy.limits
-        leading_system = 0
-        while leading_system < len(messages) and messages[leading_system].role in SYSTEM_ROLES:
-            leading_system += 1
+        leading_system = self._leading_system_count(messages)
+        unpinned = self._unpinned_leading(messages)
         start = 0
         if limits.inspection_scope == "turn":
             for index in range(len(messages) - 1, -1, -1):
@@ -537,13 +546,38 @@ class FirewallEngine:
         selected: list[int] = []
         for index, msg in enumerate(messages):
             if msg.role in SYSTEM_ROLES:
-                if index >= leading_system or limits.inspect_system_messages:
+                if index >= leading_system or limits.inspect_system_messages or index in unpinned:
                     selected.append(index)
             elif index >= start:
                 selected.append(index)
         if messages and messages[-1].role == "assistant" and selected[-1:] != [len(messages) - 1]:
             selected.append(len(messages) - 1)
         return selected
+
+    @staticmethod
+    def _leading_system_count(messages: list[ChatMessage]) -> int:
+        count = 0
+        while count < len(messages) and messages[count].role in SYSTEM_ROLES:
+            count += 1
+        return count
+
+    def _unpinned_leading(self, messages: list[ChatMessage]) -> set[int]:
+        """Leading system/developer messages that are not a pinned operator prompt.
+
+        Empty when the policy pins nothing (the leading system messages are then trusted). A
+        message carrying any field besides its text (non-text parts, `name`...) is not pinned:
+        only the text is fingerprinted, the rest would reach the model unchecked.
+        """
+        pinned = self.policy.limits.pinned_system_prompts
+        if not pinned:
+            return set()
+        allowed = set(pinned)
+        return {
+            index
+            for index in range(self._leading_system_count(messages))
+            if _other_fields(messages[index])
+            or system_prompt_fingerprint(message_text(messages[index])) not in allowed
+        }
 
     def _message_units(self, msg: ChatMessage, trailing: bool) -> list[tuple[str, str]]:
         """(kind, text) pieces of one message to classify separately.
@@ -787,6 +821,9 @@ class FirewallEngine:
         for index, verdict in verdicts.items():
             if verdict.blocked:
                 refusals.setdefault(index, []).append("prompt_injection_detected")
+        if self.policy.limits.unpinned_system_action == "block":
+            for index in self._unpinned_leading(messages):
+                refusals.setdefault(index, []).append("system_prompt_not_pinned")
 
         # 4. A refused message the application re-sends in front of a new turn is removed from the
         # upstream request instead of blocking the conversation for good.

@@ -1,5 +1,6 @@
 """Declarative YAML security policy models and loader."""
 
+import re
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -11,6 +12,8 @@ ExfiltrationAction = Literal["sanitize", "block", "log"]
 Mode = Literal["enforce", "audit"]
 InspectionScope = Literal["turn", "conversation"]
 BlockedHistoryAction = Literal["drop", "block"]
+UnpinnedSystemAction = Literal["inspect", "block"]
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 PIIEntityType = Literal[
     "api_key",
     "credit_card",
@@ -46,6 +49,25 @@ class LimitsPolicy(BaseModel):
     blocked_history_action: BlockedHistoryAction = "drop"
     allowed_models: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
+    # Pinning of the operator prompt: SHA-256 fingerprints of the allowed leading system/developer
+    # messages (whitespace runs collapsed, see scripts/pin_system_prompt.py). Empty = no pinning:
+    # leading system messages are trusted (unless inspect_system_messages). When set, a leading
+    # system/developer message that is not pinned is classified like any other message
+    # ("inspect") or refuses the request ("block").
+    pinned_system_prompts: list[str] = Field(default_factory=list, max_length=1000)
+    unpinned_system_action: UnpinnedSystemAction = "inspect"
+
+    @field_validator("pinned_system_prompts")
+    @classmethod
+    def _fingerprints_are_sha256(cls, values: list[str]) -> list[str]:
+        cleaned = [value.strip().lower() for value in values]
+        for value in cleaned:
+            if not _SHA256_RE.fullmatch(value):
+                raise ValueError(
+                    f"pinned_system_prompts entry {value[:16]!r}... is not a SHA-256 hex digest "
+                    "(64 hexadecimal characters): compute it with scripts/pin_system_prompt.py."
+                )
+        return cleaned
 
 
 def _default_pii_entities() -> dict[PIIEntityType, Action]:
