@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -19,6 +20,41 @@ _AZURE_DEPLOYMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _AZURE_API_VERSION_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:-preview)?")
 
 
+def _check_upstream_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, host: str, allow_private: bool
+) -> None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        raise ValueError(f"Upstream URL targets a forbidden IP range: {host} ({ip})")
+    if ip.is_private and not ip.is_loopback and not allow_private:
+        raise ValueError(
+            f"Upstream URL targets a private RFC1918 or ULA IP ({host} -> {ip}); "
+            "set LLM_SHIELD_ALLOW_PRIVATE_UPSTREAM=true to allow."
+        )
+
+
+def resolve_upstream_host(url: str, allow_private: bool = False) -> list[str]:
+    """Resolve the upstream host and refuse it if any address is forbidden or private.
+
+    Names of the local whitelist (`_LOCAL_HTTP_HOSTS`, e.g. Ollama on the Docker host) are not
+    resolved. A name that does not resolve is refused: production fails closed at startup.
+    """
+    host = (urlparse(url).hostname or "").lower()
+    if host in _LOCAL_HTTP_HOSTS:
+        return []
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise ValueError(f"Upstream host does not resolve: {host} ({exc})") from exc
+    addresses = sorted({str(info[4][0]) for info in infos})
+    if not addresses:
+        raise ValueError(f"Upstream host does not resolve: {host}")
+    for address in addresses:
+        _check_upstream_ip(ipaddress.ip_address(address.split("%")[0]), host, allow_private)
+    return addresses
+
+
 def _validate_upstream_url(url: str, allow_private: bool = False) -> str:
     """Validate upstream URL scheme and block credentials, metadata, and private IP ranges."""
     parsed = urlparse(url)
@@ -31,19 +67,11 @@ def _validate_upstream_url(url: str, allow_private: bool = False) -> str:
         raise ValueError(f"Upstream URL must contain a hostname: {url}")
 
     try:
-        ip = ipaddress.ip_address(host)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            raise ValueError(f"Upstream URL targets a forbidden IP range: {host}")
-        if ip.is_private and not ip.is_loopback and not allow_private:
-            raise ValueError(
-                f"Upstream URL targets a private RFC1918 IP ({host}); "
-                "set LLM_SHIELD_ALLOW_PRIVATE_UPSTREAM=true to allow."
-            )
-    except ValueError as exc:
-        if "forbidden IP range" in str(exc) or "private RFC1918" in str(exc):
-            raise
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        _check_upstream_ip(literal, host, allow_private)
 
     if parsed.scheme == "http" and host not in _LOCAL_HTTP_HOSTS:
         raise ValueError(
@@ -172,7 +200,18 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "LLM_SHIELD_IP_HASH_SALT must be customized when LLM_SHIELD_ENV=production."
                 )
+            upstream = self.active_upstream_url()
+            if upstream:
+                resolve_upstream_host(upstream, allow_private=self.allow_private_upstream)
         return self
+
+    def active_upstream_url(self) -> str:
+        """URL of the upstream the configured provider calls ("" for the local mock)."""
+        return {
+            "openai": self.openai_base_url,
+            "ollama": self.ollama_base_url,
+            "azure": self.azure_endpoint,
+        }.get(self.provider, "")
 
     def _validate_azure(self) -> None:
         if not self.azure_endpoint.strip():
