@@ -185,6 +185,7 @@ def create_app(
             model_path=cfg.model_path,
             meta_path=cfg.model_meta_path,
             verify_sha256=cfg.verify_onnx_sha256,
+            intra_op_threads=cfg.onnx_threads,
             max_windows=cfg.max_windows_per_text,
         )
     else:
@@ -337,6 +338,21 @@ def create_app(
             payload["reasons"] = summary.reasons
             payload["injection_score"] = summary.injection.score
         return payload
+
+    def _refusal(summary: InspectionSummary, request_id: str, openai_format: bool) -> JSONResponse:
+        """403 for a security refusal; 413 for a request refused only for its size."""
+        if not summary.too_large:
+            return JSONResponse(
+                status_code=403,
+                content=_proxy_block_payload(summary, request_id, openai_format=openai_format),
+            )
+        message = "Request too large for LLM-Shield inspection."
+        body: dict[str, Any] = {"type": "llm_shield_too_large", "request_id": request_id}
+        if cfg.expose_block_details_on_proxy:
+            body["reasons"] = summary.reasons
+        if openai_format:
+            return JSONResponse(status_code=413, content={"error": {"message": message, **body}})
+        return JSONResponse(status_code=413, content={"error": message, **body})
 
     def _failure_response(exc: Exception, openai_format: bool = True) -> JSONResponse:
         status, body = upstream_failure(exc)
@@ -546,10 +562,7 @@ def create_app(
             request, req.messages, "/v1/chat/completions", req.model, req.tool_names()
         )
         if ctx.summary.blocked:
-            return JSONResponse(
-                status_code=403,
-                content=_proxy_block_payload(ctx.summary, rid, openai_format=True),
-            )
+            return _refusal(ctx.summary, rid, openai_format=True)
 
         payload: JSON = req.model_dump(exclude_unset=True)
         payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]
@@ -619,10 +632,7 @@ def create_app(
             request, messages, "/api/chat", req.model, declared_tool_names(req.tools)
         )
         if ctx.summary.blocked:
-            return JSONResponse(
-                status_code=403,
-                content=_proxy_block_payload(ctx.summary, rid, openai_format=False),
-            )
+            return _refusal(ctx.summary, rid, openai_format=False)
 
         payload = to_openai_params(req, _token_cap())
         payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]

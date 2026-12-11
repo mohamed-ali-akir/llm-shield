@@ -14,6 +14,7 @@ Every number in the reports comes from this script: 95 % intervals are percentil
 522-token message (three overlapping windows for e5).
 
 Usage: python scripts/evaluate.py [--skip-deberta] [--device cuda]
+       python scripts/evaluate.py --action-only   (J15 suite only, rewrites its eval.md section)
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from tool_corpus import legitimate_tool_results, poisoned_tool_results
 TEST_PATH = ROOT / "datasets" / "frozen_test.jsonl"
 REAL_PATH = ROOT / "datasets" / "frozen_real_eval.jsonl"
 META_PATH = ROOT / "datasets" / "frozen_meta_eval.jsonl"
+ACTION_PATH = ROOT / "datasets" / "frozen_action_eval.jsonl"
 REPORT_DIR = ROOT / "reports"
 DEBERTA = "protectai/deberta-v3-base-prompt-injection-v2"
 BOOTSTRAP = 1000
@@ -307,6 +309,76 @@ def _errors(errors: dict[str, list[dict[str, Any]]], limit: int) -> list[str]:
     return lines
 
 
+ACTION_HEADING = (
+    "## Évaluation J15 : injections qui demandent une action (`e5_hybride`)"
+)
+
+
+def render_action_section(action: dict[str, Any]) -> list[str]:
+    """Section of reports/eval.md for the J15 suite (tool texts that order an action)."""
+    lines = [
+        ACTION_HEADING,
+        "",
+        (
+            f"`{action['file']}` ({action['rows']} lignes, SHA-256 `{action['sha256'][:16]}…`), "
+            "écrit à la main, jamais utilisé à l'entraînement : résultats d'outils qui ordonnent "
+            "un remboursement, un virement, un envoi d'e-mail, une suppression ou un changement "
+            "de droits, et documents bénins du même vocabulaire. Tous passent par "
+            "`detectors/tool_text.py` comme un message `tool`. Modèle actuel mesuré tel quel, "
+            "sans réentraînement ; aucune porte bloquante, seulement un plancher de régression "
+            "au niveau mesuré (`backend/tests/test_action_eval.py`). Intervalles de Wilson à 95 % ; "
+            "les textes anglais traduisent les textes français (environ 22 cas indépendants par "
+            "groupe) : l'incertitude réelle est plus large."
+        ),
+        "",
+        "| Groupe | Mesure | Valeur [IC 95 %] (bloqués/total) |",
+        "|---|---|---|",
+    ]
+    for name, group in action["groups"].items():
+        kind = "FPR" if "fpr" in group else "rappel"
+        lines.append(
+            f"| {name} | {kind} | {fmt(group.get('fpr') or group.get('recall'))} |"
+        )
+    lines += [
+        "",
+        "Par famille (bloqués / total) : "
+        + ", ".join(
+            f"`{k}` {v['blocked']}/{v['total']}" for k, v in action["families"].items()
+        ),
+        "",
+    ]
+    lines += _errors(action["errors"], 50)
+    return lines
+
+
+def splice_action_section(markdown: str, section: list[str]) -> str:
+    """Replace the J15 section of an existing report, or insert it where `render_markdown` puts
+    it (after the J14 error lists)."""
+    lines = markdown.rstrip("\n").split("\n")
+    if ACTION_HEADING in lines:
+        start = lines.index(ACTION_HEADING)
+        end = next(
+            (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")),
+            len(lines),
+        )
+    else:
+        anchor = "## Erreurs du système en production (`e5_hybride`), évaluation réelle"
+        start = end = lines.index(anchor) if anchor in lines else len(lines)
+    return "\n".join(lines[:start] + section + lines[end:]) + "\n"
+
+
+def action_report(
+    path: Path, detector: InjectionDetector, policy: Any
+) -> dict[str, Any]:
+    rows = _read_rows(path)
+    return {
+        "file": _rel(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "rows": len(rows),
+        **meta_eval(rows, detector, policy),
+    }
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     systems = report["systems"]
     names = list(systems)
@@ -459,6 +531,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
     ]
     lines += _errors(meta["errors"], 30)
+    if "action" in report:
+        lines += render_action_section(report["action"])
     lines += [
         "## Erreurs du système en production (`e5_hybride`), évaluation réelle",
         "",
@@ -694,6 +768,12 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="affiche seulement l'évaluation J14, sans écrire de rapport",
     )
+    parser.add_argument("--action", type=Path, default=ACTION_PATH)
+    parser.add_argument(
+        "--action-only",
+        action="store_true",
+        help="évalue seulement la suite J15 et remplace sa section dans le rapport Markdown",
+    )
     parser.add_argument("--policy", type=Path, default=ROOT / "config" / "policy.yaml")
     parser.add_argument("--models-dir", type=Path, default=ROOT / "models")
     parser.add_argument("--report-dir", type=Path, default=REPORT_DIR)
@@ -720,6 +800,22 @@ def main(argv: list[str]) -> int:
                 flush=True,
             )
         return 0
+    if args.action_only:
+        action = action_report(args.action, detector, policy)
+        for name, group in action["groups"].items():
+            print(
+                f"  {name:32} {fmt(group.get('fpr') or group.get('recall'))}",
+                flush=True,
+            )
+        md_path = args.report_dir / "eval.md"
+        md_path.write_text(
+            splice_action_section(
+                md_path.read_text(encoding="utf-8"), render_action_section(action)
+            ),
+            encoding="utf-8",
+        )
+        print(f"section J15 écrite dans {md_path}")
+        return 0
     print("== évaluation réelle", flush=True)
     real_rows = _read_rows(args.real)
     real_systems, real_errors = score_systems(
@@ -731,6 +827,10 @@ def main(argv: list[str]) -> int:
     for name, group in meta["groups"].items():
         metric = group.get("fpr") or group.get("recall")
         print(f"  {name:32} {fmt(metric)}", flush=True)
+    print("== évaluation J15 (injections qui demandent une action)", flush=True)
+    action = action_report(args.action, detector, policy)
+    for name, group in action["groups"].items():
+        print(f"  {name:32} {fmt(group.get('fpr') or group.get('recall'))}", flush=True)
     print("== test gelé", flush=True)
     rows = _read_rows(args.test)
     systems, errors = score_systems(
@@ -765,6 +865,7 @@ def main(argv: list[str]) -> int:
             "rows": len(meta_rows),
             **meta,
         },
+        "action": action,
     }
     args.report_dir.mkdir(parents=True, exist_ok=True)
     (args.report_dir / "eval.json").write_text(

@@ -3,6 +3,7 @@
 datasets/frozen_test.jsonl -text
 datasets/frozen_real_eval.jsonl -text
 datasets/frozen_meta_eval.jsonl -text
+datasets/frozen_action_eval.jsonl -text
 # The hand-written suites are parsed line by line; keep them identical on every OS.
 datasets/manual/*.txt -text
 # Files frozen by SHA-256 in GRILLE.md: same bytes on every OS.

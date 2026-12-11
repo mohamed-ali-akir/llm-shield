@@ -41,6 +41,49 @@ Les messages passent par l'amont choisi : son propre traitement (rétention, loc
 5. Sauvegarder et protéger `data/audit.db` comme une donnée de sécurité (accès réservé à l'admin, chiffrement du volume).
 6. Pour une demande d'accès ou d'effacement : la base ne contient ni nom ni texte par défaut ; une ligne peut être retrouvée par l'IP hachée (même sel) ou l'identifiant de requête.
 
+## Fiche de registre (modèle)
+
+| Rubrique (article 30) | Contenu proposé, à adapter |
+|---|---|
+| Traitement | Filtrage de sécurité des échanges avec l'assistant conversationnel (LLM-Shield) |
+| Responsable | L'entreprise cliente (nom, adresse, DPO s'il existe) |
+| Sous-traitants | Fournisseur LLM amont ; prestataire de support s'il accède aux serveurs |
+| Finalités | Bloquer les injections de prompt et les fuites ; masquer les données personnelles avant l'amont ; journal de sécurité |
+| Base légale | Intérêt légitime (article 6.1.f) : sécurité du service |
+| Personnes concernées | Utilisateurs de l'assistant |
+| Données | Messages en transit (non conservés) ; journal : décision, scores, catégories, nombre de PII par type, IP hachée salée, horodatage |
+| Destinataires | Administrateurs de l'entreprise ; amont LLM (messages déjà masqués) |
+| Transferts hors UE | Selon l'amont choisi (aucun avec Ollama local) |
+| Durée | `LLM_SHIELD_AUDIT_RETENTION_DAYS` jours (30 par défaut), purge automatique |
+| Sécurité | Clés proxy et admin distinctes, sel secret, base sur volume chiffré, accès admin seulement |
+
+## Modèle de clause de sous-traitance (article 28)
+
+À insérer dans le contrat entre l'entreprise cliente (responsable) et le prestataire qui installe
+ou assure le support de LLM-Shield avec un accès aux serveurs (sous-traitant). Ce modèle ne
+remplace pas l'avis d'un juriste.
+
+1. **Objet et durée.** Le sous-traitant installe, met à jour et dépanne LLM-Shield pour le compte
+   du responsable, pendant la durée du contrat de service.
+2. **Nature et finalité.** Accès technique au serveur et au journal de sécurité, seulement pour
+   l'installation, la mise à jour et le diagnostic. Aucune autre utilisation des données.
+3. **Données et personnes.** Journal de sécurité (sans texte ni PII par défaut, IP hachée) ;
+   messages en transit visibles seulement pendant un diagnostic demandé par écrit.
+4. **Instructions documentées.** Le sous-traitant n'agit que sur instruction écrite du
+   responsable, y compris pour tout transfert hors de l'Union européenne.
+5. **Confidentialité.** Les personnes qui interviennent sont tenues au secret.
+6. **Sécurité (article 32).** Accès nominatif et journalisé, clé admin jamais copiée hors du
+   serveur, aucune extraction de la base d'audit sans accord écrit.
+7. **Sous-traitance ultérieure.** Interdite sans autorisation écrite préalable du responsable.
+8. **Aide au responsable.** Le sous-traitant aide à répondre aux demandes des personnes
+   (articles 12 à 22), aux analyses d'impact et aux notifications de violation.
+9. **Violation de données.** Notification au responsable sans délai excessif, et au plus tard
+   24 heures après sa découverte, avec les éléments connus.
+10. **Fin du contrat.** Restitution ou suppression des données et des accès, au choix du
+    responsable, avec attestation écrite.
+11. **Audit.** Le sous-traitant fournit les informations nécessaires et accepte les audits du
+    responsable ou d'un auditeur mandaté.
+
 ## Limites de la détection
 
 La détection des PII est faite par des règles locales, sans service externe. Elle couvre les e-mails (y compris obscurcis), téléphones, IBAN (clé vérifiée), cartes bancaires (Luhn), NIR, passeports français, adresses postales françaises, dates de naissance introduites comme telles, secrets en `clé=valeur`, clés d'API, et les noms précédés d'une civilité, d'une formule de présentation ou d'un prénom courant. Elle ne garantit pas de tout trouver : un nom seul, une adresse étrangère ou une date sans contexte peuvent passer. Le masquage réduit l'exposition envers l'amont ; il ne dispense pas d'un contrat de traitement avec lui.

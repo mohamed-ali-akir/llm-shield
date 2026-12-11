@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -222,6 +223,17 @@ def build_rate_limiter(cfg: Settings) -> RateLimiter:
         return RedisRateLimiter(
             _redis_client_from_url(url), default_limit=cfg.rate_limit_per_minute
         )
+    workers = os.environ.get("WEB_CONCURRENCY", "").strip()
+    logger.warning(
+        json.dumps(
+            {
+                "event": "rate_limit_memory_backend",
+                "detail": "rate limit counted per worker process; with several workers or "
+                "machines a client gets up to N times its limit: set LLM_SHIELD_REDIS_URL",
+                "web_concurrency": workers or None,
+            }
+        )
+    )
     return SlidingWindowRateLimiter(max_per_minute=cfg.rate_limit_per_minute)
 
 
@@ -247,6 +259,19 @@ class RateLimitPolicy:
         return self.default_per_minute
 
 
+def _too_large(scope: Scope) -> JSONResponse:
+    """413 for a body over the limit: OpenAI error format, Ollama shape on /api/chat."""
+    message = "Payload exceeds maximum allowed size."
+    if scope.get("path") == "/api/chat":
+        return JSONResponse(
+            status_code=413, content={"error": message, "type": "llm_shield_too_large"}
+        )
+    return JSONResponse(
+        status_code=413,
+        content={"error": {"message": message, "type": "llm_shield_too_large"}},
+    )
+
+
 class MaxBodySizeMiddleware:
     """Pure ASGI middleware enforcing max HTTP body size for both Content-Length and chunked."""
 
@@ -265,11 +290,7 @@ class MaxBodySizeMiddleware:
         if raw_cl is not None:
             try:
                 if int(raw_cl.decode("ascii")) > self._max_body_bytes:
-                    resp = JSONResponse(
-                        status_code=413,
-                        content={"error": "Payload exceeds maximum allowed size."},
-                    )
-                    await resp(scope, receive, send)
+                    await _too_large(scope)(scope, receive, send)
                     return
             except ValueError:
                 resp = JSONResponse(
@@ -290,11 +311,7 @@ class MaxBodySizeMiddleware:
             chunk = message.get("body", b"")
             received_bytes += len(chunk)
             if received_bytes > self._max_body_bytes:
-                resp = JSONResponse(
-                    status_code=413,
-                    content={"error": "Payload exceeds maximum allowed size."},
-                )
-                await resp(scope, receive, send)
+                await _too_large(scope)(scope, receive, send)
                 return
             body_chunks.append(chunk)
             more_body = bool(message.get("more_body", False))
