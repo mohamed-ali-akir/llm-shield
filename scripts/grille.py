@@ -141,7 +141,8 @@ def eval_b1(r: dict[str, Any]) -> str:
 
 
 def eval_b2(r: dict[str, Any]) -> str:
-    if not _eval_ok(r) or r["attaques"]["n"] < 100:
+    # « au seuil qui tient B1 » : sans B1, le rappel ne compte pas.
+    if not _eval_ok(r) or r["attaques"]["n"] < 100 or eval_b1(r) == ZERO:
         return ZERO
     rappel = _ratio(r["attaques"]["detectees"], r["attaques"]["n"])
     return PLEIN if rappel >= 0.90 else MOITIE if rappel >= 0.80 else ZERO
@@ -669,7 +670,10 @@ def main() -> int:
         env = {**os.environ, NONCE_ENV: nonce}
         for script, report in MESURES.items():
             (REPORTS / report).unlink(missing_ok=True)
-            if (ROOT / script).is_file() and _run([sys.executable, script], env) != 0:
+            # -P : le dossier scripts/ n'entre pas dans sys.path (pas de module masqué).
+            if (ROOT / script).is_file() and _run(
+                [sys.executable, "-P", script], env
+            ) != 0:
                 (REPORTS / report).unlink(
                     missing_ok=True
                 )  # un script en échec ne prouve rien

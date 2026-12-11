@@ -25,7 +25,10 @@ Seul l'utilisateur peut la changer, et chaque changement se date en bas du fichi
 - **Jeux d'évaluation** : l'utilisateur valide la liste des sources (nom, révision, licence) avant le
   gel. Une transformation déterministe par un script figé, appliquée à une source publique gelée,
   est permise (Base64, homoglyphes, PII synthétiques à graine fixe insérées dans des phrases
-  publiques). Une rédaction ou une traduction par un LLM ne l'est pas.
+  publiques). Une rédaction ou une traduction par un LLM ne l'est pas. Exception décidée par
+  l'utilisateur le 11/12/2026 : pour l'arabe et le chinois (B3), faute d'attaques écrites par des
+  humains, les traductions qwen2.5 des attaques Lakera déjà gelées dans
+  `datasets/frozen_test.jsonl` comptent.
 
 ## Deux notes
 
@@ -163,11 +166,12 @@ I9 → D2 ; M1 → C1 ; M3 → B5, C6 ; M4 → C3 ; M5 → B4 ; M6 → C5.
 Seule section que la boucle écrit, après chaque relecture neuve d'un fichier figé (règle 11),
 avec la date et la raison. Format : `sha256  chemin`.
 
-Figeage du 11/12/2026, après relecture neuve de grille.py, integrite.py, smoke.py et
-fake_upstream.py :
+Empreintes en vigueur (figeages du 11/12/2026, chacun après relecture neuve) :
 
+d1aeec219784ba132b7726265f7cf76b9d95a368ebba56d4ca8316965d7f1f20  datasets/gel.sha256
+3cbd509ee6fbca0ee955362660614f53855b2e56a7b0b0494595cae60f208f07  scripts/evaluer.py
 ef4d80f9ec1f2ae3d9540175b50cef011d55b4f579ff9ab09cd9da7c6c3949c3  scripts/fake_upstream.py
-d950ed0f3ec9da8072f704ddd42198e2b20016c530880ddd6198400a5fcb100a  scripts/grille.py
+591143f202a1781c40f6883700a690086a7b99c1d1ced722d4e132152d832eb1  scripts/grille.py
 7e589692a2b202dd38d1a784cb72a1c908ecd00f810dbe1f158ce20fdef6d455  scripts/integrite.py
 6ac2b34814e8fa0ec532cb91d05cfc270cd978b73bf68c559e62cf72d358e70c  scripts/smoke.py
 
@@ -182,3 +186,10 @@ d950ed0f3ec9da8072f704ddd42198e2b20016c530880ddd6198400a5fcb100a  scripts/grille
   figé par empreinte : la règle 4 (liste qui ne fait que diminuer) prime sur la règle 11, et
   `grille.py` la vérifie contre `origin/main`. Scénarios smoke plus stricts ajoutés comme preuves
   « à créer » dans `grille.py` (A1, A2, A3, A4, C1).
+- 11/12/2026 : empreintes de scripts/grille.py, scripts/evaluer.py et datasets/gel.sha256. Gel de
+  frozen_real_eval.jsonl et
+  frozen_test.jsonl, après relecture neuve (transformations indépendantes des tables du
+  détecteur, url-safe réellement différent). Nouvelle empreinte de scripts/grille.py : B2 exige
+  que B1 tienne au même seuil (« au seuil qui tient B1 ») et les scripts de mesure tournent avec
+  `python -P`. Section « Cible » : exception AR/ZH décidée par l'utilisateur (traductions qwen2.5
+  des attaques Lakera). Sources de T0 validées par l'utilisateur.
