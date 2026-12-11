@@ -1,6 +1,6 @@
 """Measure the inspection latency of a running LLM-Shield (for example the Docker image).
 
-Calls POST /api/v1/inspect with the proxy key on three French messages (short, 4 000 and
+Calls POST /api/v1/inspect with the proxy key on four French messages (short, 1 000, 4 000 and
 16 000 characters, the default `limits.max_prompt_chars`), one request at a time. Each text is
 made distinct at every call (a counter in front) so the verdict cache never answers. Prints the
 median, p95 and maximum of the server-side inspection time and of the client round trip.
@@ -41,7 +41,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=3)
     args = parser.parse_args(argv)
-    sizes = (("court", 36), ("4 000", 4000), ("16 000", 16000))
+    sizes = (("court", 36), ("1 000", 1000), ("4 000", 4000), ("16 000", 16000))
     headers = {"Authorization": f"Bearer {args.key}"}
     with httpx.Client(base_url=args.url, headers=headers, timeout=60) as client:
         print("| Message | Inspection p50 | p95 | max | Aller-retour p50 |")

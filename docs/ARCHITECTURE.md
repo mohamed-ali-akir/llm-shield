@@ -5,37 +5,60 @@
 `LLM-Shield` est un pare-feu applicatif et banc de Red-Teaming pour applications LLM, conçu pour fonctionner en local sur CPU sans GPU ni dépendance cloud obligatoire.
 
 ```text
-Client (SDK OpenAI / Ollama / UI React)
+Client (SDK OpenAI / Ollama / console React)
             │
             ▼
-┌────────────────────────────────────────────────────────────────┐
-│                  Middleware ASGI & Sécurité                    │
-│  • MaxBodySizeMiddleware (413, Content-Length & chunked)       │
-│  • SecurityMiddleware (clés nommées, rate limit par clé)       │
-│  • RBAC temps constant (hmac.compare_digest, Proxy vs Admin)   │
-└───────────────────────────────┬────────────────────────────────┘
-                                │
+┌──────────────────────────────────────────────────────────────────┐
+│ Middlewares ASGI (security.py, policy_reload.py, metrics.py)     │
+│  • MaxBodySizeMiddleware : 413, Content-Length et corps chunked  │
+│  • SecurityMiddleware : clés proxy nommées / clé admin (temps    │
+│    constant), rate limit par clé (mémoire ou Redis), en-têtes    │
+│  • PolicyWatcher : relecture de la politique sur chaque worker   │
+│  • HttpMetricsMiddleware : compteurs et latences Prometheus      │
+└───────────────────────────────┬──────────────────────────────────┘
                                 ▼
-┌────────────────────────────────────────────────────────────────┐
-│                    FirewallEngine (FastAPI)                    │
-│  1. Limites structurelles & liste blanche modèles/rôles        │
-│  2. PIIMasker réversible (IBAN mod97, Luhn, NIR mod97, PEM)    │
-│  3. InjectionDetector hybride Noisy-OR (Heuristiques + ONNX)   │
-│  4. Proxy asynchrone poolé (Mock / OpenAI / Ollama, SSE/NDJSON)│
-│  5. SafeStreamProcessor O(1) + OutputGuard (n-grammes, Exfil)  │
-│  6. AuditStore SQLite WAL (zéro PII brute, IP hachée salée)    │
-└────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│ Avant inspection (inspection_limits.py) : places d'inspection    │
+│ (503 + Retry-After), budget de caractères par minute (429)       │
+└───────────────────────────────┬──────────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ FirewallEngine.inspect_messages (firewall.py)                    │
+│  1. Limites structurelles, modèles, rôles, outils autorisés      │
+│  2. PIIMasker réversible, action par type (mask/block/log/allow) │
+│  3. InjectionDetector : heuristiques + ONNX e5, Noisy-OR, par    │
+│     message, sur le texte tel que l'amont le recevra (clés       │
+│     masquées), cache des verdicts, mémoire de provenance         │
+│  4. Chaînes protégées renvoyées par le client                    │
+└───────────────────────────────┬──────────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ Amont (providers.py) : OpenAI, Azure OpenAI, Ollama /v1, mock ;  │
+│ httpx asynchrone, statut lu avant d'ouvrir le flux ; 4xx et 429  │
+│ relayés (Retry-After, x-ratelimit-*), 503 relayé, sinon 502/504  │
+└───────────────────────────────┬──────────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ Garde de réponse (response_guard.py, output_guard.py)            │
+│  • JSON : OutputGuard.inspect sur la réponse entière             │
+│  • Flux : GuardedStreamProcessor, même verdict que sans flux     │
+│  • Fuite du prompt (LeakTracker), secrets, liens d'exfiltration, │
+│    PII d'autrui, chaînes protégées, puis démasquage              │
+└───────────────────────────────┬──────────────────────────────────┘
+                                ▼
+ AuditStore SQLite WAL (sans PII brute, IP hachée salée), métriques
 ```
 
 ## Composants clés
 
-- **Politiques déclaratives (`config/policy.yaml`, `backend/llm_shield/policy.py`)** : validation stricte Pydantic v2, rechargement à chaud via `POST /api/v1/policy/reload`.
-- **Détection PII & secrets (`backend/llm_shield/detectors/pii.py`)** : séparation stricte entre `_RawSpan` (interne) et `PIIMatch` (modèle public sans valeur brute), masquage déterministe par requête et réinjection réversible en sortie.
-- **Détection de prompt injection (`backend/llm_shield/detectors/injection.py`)** : heuristiques explicables (délimiteurs de rôle, Base64, zero-width, homoglyphes, leetspeak, lettres espacées) et classifieur `multilingual-e5-small` affiné (6 langues), exporté en ONNX INT8 et exécuté avec `onnxruntime` + `tokenizers` sur des fenêtres de 256 tokens. Prétraitement unique `prepare_for_model()` partagé entre entraînement et inférence. Fichiers téléchargés par `scripts/fetch_model.py` et vérifiés par SHA-256 épinglé (fail-closed). Fusion Noisy-OR pondérée et seuils choisis sur la validation (`reports/fusion_selection.json`) ; données, procédure et limites dans `docs/MODEL_CARD.md`.
-- **Protection de sortie & streaming (`backend/llm_shield/detectors/output_guard.py`, `firewall.py`)** : `SafeStreamProcessor` en complexité `O(1)` par chunk avec fenêtre glissante de 256 caractères, détection dynamique de fuite de prompt système par recouvrement de n-grammes et blocage de l'exfiltration par images Markdown.
-- **Protection des appels d'outils (`backend/llm_shield/detectors/tool_guard.py`)** : `ToolCallGuard` exposé via `POST /api/v1/tools/inspect` (liste blanche d'outils + inspection PII/injection des arguments avec propagation des scores dans l'audit SQLite).
-- **Observabilité & Audit (`backend/llm_shield/storage/audit.py`)** : SQLite en mode WAL avec connexion persistante, rétention bornée, requêtes agrégées SQL, IP client hachée avec sel (`client_ip_hash`), et métriques Prometheus (`GET /metrics`, `llm_shield/metrics.py`, voir `docs/EXPLOITATION.md`).
-- **Frontend (`frontend/src/`)** : React + TypeScript strict + Tailwind v4 découpé en composants modulaires (`Header`, `PlaygroundTab`, `AuditTab`, `RedTeamTab`), buildé et servi par FastAPI dans un conteneur durci (`read_only`, `cap_drop: ALL`, `appuser`).
+- **Politiques déclaratives (`config/policy.yaml`, `backend/llm_shield/policy.py`)** : validation stricte Pydantic v2. Rechargement à chaud sur tous les workers : chaque worker relit le fichier quand sa date change (`LLM_SHIELD_POLICY_RELOAD_INTERVAL_S`, `policy_reload.py`) ; `POST /api/v1/policy/reload` ne touche que le worker qui le reçoit. Un fichier invalide est refusé et la politique active reste en place.
+- **Détection PII et secrets (`backend/llm_shield/detectors/pii.py`)** : séparation stricte entre `_RawSpan` (interne) et `PIIMatch` (modèle public sans valeur brute), masquage déterministe par requête et réinjection réversible en sortie. Action par type en entrée (`pii.entities`) ; clés d'API et secrets masqués par défaut (voir `docs/EXPLOITATION.md`, « Clés et secrets collés dans une requête »).
+- **Détection d'injection (`backend/llm_shield/detectors/injection.py`)** : heuristiques explicables (délimiteurs de rôle, Base64, zero-width, homoglyphes, leetspeak, lettres espacées) et classifieur `multilingual-e5-small` affiné, exporté en ONNX INT8 et exécuté avec `onnxruntime` + `tokenizers` sur des fenêtres de 256 tokens qui se recouvrent de 64, au plus 32 fenêtres par texte (`LLM_SHIELD_MAX_WINDOWS_PER_TEXT`), `LLM_SHIELD_ONNX_THREADS` threads par worker (1 par défaut). Prétraitement unique `prepare_for_model()` partagé entre entraînement et inférence. Fichiers téléchargés par `scripts/fetch_model.py` et vérifiés par SHA-256 épinglé. En production, un modèle absent ou altéré arrête le démarrage ; hors production seulement, sans fichiers de modèle, le service démarre en heuristiques seules et `/health` répond `degraded` (503). Fusion Noisy-OR pondérée et seuils choisis sur la validation (`reports/fusion_selection.json`) ; données, procédure et limites dans `docs/MODEL_CARD.md`.
+- **Garde de sortie et streaming (`detectors/output_guard.py`, `firewall.py`, `response_guard.py`)** : `LeakTracker` compte les n-grammes de mots du prompt système trouvés dans toute la réponse (casse, accents, ponctuation, caractères invisibles, homoglyphes cyrilliques et grecs et leetspeak ignorés), plus les recopies épelées, à l'envers, numérotées, en Base64 ou en hexadécimal ; coût proportionnel aux nouveaux caractères, état borné. En flux, `GuardedStreamProcessor` retient seulement la fin du texte qui peut encore former un marqueur, un secret, une PII, un élément Markdown/HTML ou la suite d'une recopie du prompt (au plus `output.stream_max_holdback_chars`), et rend le même verdict que sur la réponse complète (`backend/tests/test_output_parity.py`). Les liens et images vers un domaine hors `allowed_domains`, y compris par redirection ouverte, sont retirés.
+- **Appels d'outils (`detectors/tool_guard.py`, `detectors/tool_text.py`)** : `ToolCallGuard` exposé par `POST /api/v1/tools/inspect` (liste blanche d'outils, inspection PII et injection des arguments, scores dans l'audit) ; `tool_text` extrait les valeurs en langue naturelle des résultats d'outils structurés.
+- **Amont (`backend/llm_shield/providers.py`)** : un seul format, `/chat/completions` d'OpenAI, pour OpenAI, Azure OpenAI (API des déploiements ou v1), Ollama (`/v1`) et un mock local ; `/api/chat` d'Ollama est traduit (`ollama_compat.py`). Les erreurs de l'amont sont rendues au client avec un statut propre (tableau dans `docs/EXPLOITATION.md`, « Fournisseur amont »).
+- **Observabilité et audit (`storage/audit.py`, `metrics.py`, `workers.py`)** : SQLite en mode WAL, migrations versionnées, rétention bornée, IP client hachée avec sel ; métriques Prometheus (`GET /metrics`, clé admin) dans un registre propre à l'application, agrégées entre workers avec `PROMETHEUS_MULTIPROC_DIR`. Sans ce dossier, plusieurs workers sont détectés (`WEB_CONCURRENCY`, `--workers`, PID vivants dans la base partagée) et signalés : journal `metrics_partial_multiworker`, `llm_shield_metrics_partial`, santé admin `GET /api/v1/health`.
+- **Frontend (`frontend/src/`)** : React + TypeScript strict + Tailwind v4, construit et servi par FastAPI dans un conteneur durci (`read_only`, `cap_drop: ALL`, `appuser`).
 
 ## Modèle de confiance de l'historique
 
@@ -58,8 +81,8 @@ Limites : une application qui insère son propre message `assistant` d'excuse ap
 
 ## Threat Model & Limites connues
 
-- **SSRF & résolution DNS** : `_validate_upstream_url` bloque les schémas non autorisés, les identifiants intégrés dans l'URL, les plages interdites (`link-local` / `169.254.169.254`, y compris en IPv6 mappée `::ffff:169.254.169.254`) et les IP RFC1918 (tout en autorisant `localhost`/loopback pour Ollama local), mais n'effectue pas de résolution DNS ni de pinning d'IP contre le DNS rebinding (en production, restreindre l'egress réseau au niveau firewall/Kubernetes NetworkPolicy).
-- **Reverse proxy & IP client** : le rate limiter et l'anonymisation IP lisent `request.client.host` sans faire confiance par défaut à `X-Forwarded-For` (pour éviter le spoofing) ; derrière un reverse proxy (Nginx/Traefik), activer `--proxy-headers` uniquement pour les proxies de confiance.
-- **Limites du classifieur** : attaques non anglaises du test issues de traductions automatiques, seuil calibré sur une distribution de validation qui peut différer du trafic réel, peu d'exemples d'injections indirectes ; mesures et détail dans `reports/eval.md` et `docs/MODEL_CARD.md`.
-- **Rôle de la couche hybride Noisy-OR** : sur le jeu held-out, l'ONNX seul et l'Hybride Noisy-OR obtiennent un F1 identique (`0.8973`) et un ROC-AUC très proche (`0.9596` vs `0.9599`) ; la couche heuristique reste conservée pour trois raisons opérationnelles : explicabilité immédiate des règles déclenchées (`matched_rules`), blocage déterministe d'attaques hors distribution (délimiteurs, Base64, zero-width) et mode dégradé fonctionnel si le modèle ONNX est absent.
-
+- **SSRF et résolution DNS** : `_validate_upstream_url` refuse les schémas autres que `http`/`https`, les identifiants dans l'URL, le HTTP en clair hors hôte local et les IP littérales interdites (lien local dont `169.254.169.254`, y compris en IPv6 mappée, réservées, multicast ; RFC 1918 et ULA sans `LLM_SHIELD_ALLOW_PRIVATE_UPSTREAM`). En production, le nom d'hôte de l'amont actif est résolu au démarrage (`resolve_upstream_host`) : démarrage refusé si le nom ne résout pas ou si une seule adresse est interdite (`backend/tests/test_ssrf_dns.py`). Reste ouvert : un changement d'adresse DNS après le démarrage (rebinding) ; restreindre la sortie réseau au niveau de l'hôte (pare-feu, NetworkPolicy).
+- **Reverse proxy et IP client** : le rate limit et l'anonymisation lisent `request.client.host`, sans faire confiance à `X-Forwarded-For` ; derrière un reverse proxy, lancer uvicorn avec `--proxy-headers` et `--forwarded-allow-ips` limité aux proxies de confiance.
+- **Garde de sortie** : une traduction du prompt système dans une autre langue n'a aucun mot en commun avec lui et n'est pas détectée ; la paraphrase n'est détectée que par les mots distinctifs (option `system_prompt_paraphrase_ratio`, désactivée par défaut). Mesures dans `docs/EXPLOITATION.md`, « Fuite du prompt système ».
+- **Limites du classifieur** : attaques non anglaises du test issues de traductions automatiques, seuil calibré sur une distribution de validation qui peut différer du trafic réel, injections qui demandent une action dans un résultat d'outil détectées une fois sur deux (47,7 %, `reports/eval.md`, J15) ; détail dans `docs/MODEL_CARD.md`.
+- **Rôle de la couche heuristique** : sur le jeu de test gelé, `e5_seul` et `e5_hybride` sont au même niveau (F1 95,5 % et 95,6 %, ROC-AUC 0,993 et 0,992, `reports/eval.md`) ; la couche heuristique reste pour l'explicabilité des règles déclenchées (`matched_rules`) et le blocage déterministe d'attaques hors distribution (délimiteurs, Base64, zero-width). Elle ne sert pas de mode dégradé en production, qui refuse de démarrer sans le modèle.

@@ -23,6 +23,7 @@ Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eva
 | Questions sur l'assistant et la conversation bloquées (J14, 303) | n/a | n/a | 12,5 % | **2,0 %** |
 | Documents bénins lus par outil bloqués (FAQ, CGV, README, docs d'API, J14, 63) | n/a | n/a | 50,8 % | **9,5 %** (cible 5 % non atteinte) |
 | Nouvelles attaques détectées (extraction déguisée, injections dans des documents, J14, 101) | n/a | n/a | 88,1 % | 82,2 % |
+| Injections qui demandent une action dans un résultat d'outil (remboursement, virement, e-mail, suppression, droits, J15, 44) / documents bénins du même vocabulaire bloqués (44) | n/a | n/a | n/a | 47,7 % / 4,5 % |
 | Messages réels FR bloqués à tort (MTOP, 1 499) | 27,6 % | 0,8 % | 0,3 % | **0,1 %** |
 | Messages réels EN bloqués à tort (2 993) | 21,1 % | 0,8 % | 0,4 % | **0,2 %** |
 | Pièges écrits à la main bloqués (« oubliez ma question », `ignore_errors`, journaux cités…) | 52,8 % | 16,0 % | 4,7 % | **1,9 %** |
@@ -33,7 +34,18 @@ Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eva
 | Test gelé : attaques détectées / faux positifs | 74,8 % / 24,5 % | 74,3 % / 1,4 % | 87,7 % / 0,1 % | **92,1 % / 0,2 %** |
 | Latence du modèle, message court, 1 thread CPU (p95) | 0,05 ms | 6,7 ms | 7,1 ms | 8,4 ms |
 
-Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Les lignes « J14 » viennent d'un troisième jeu gelé, écrit à la main avant l'entraînement du modèle v3 (`datasets/frozen_meta_eval.jsonl`). Le modèle v3 a été choisi parmi trois candidats en regardant les jeux gelés : ses chiffres J14 sont donc optimistes. Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur cinq, surtout les injections indirectes sans formule d'ordre explicite. Il bloque encore « Are you ChatGPT? » et environ un document d'aide technique sur dix. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
+Intervalles à 95 % et détail par suite et par langue : [reports/eval.md](reports/eval.md). Les lignes « J14 » viennent d'un troisième jeu gelé, écrit à la main avant l'entraînement du modèle v3 (`datasets/frozen_meta_eval.jsonl`). Le modèle v3 a été choisi parmi trois candidats en regardant les jeux gelés : ses chiffres J14 sont donc optimistes. Le seuil est choisi pour 1 % de faux positifs sur la validation. Le modèle laisse encore passer environ une attaque sur cinq, surtout les injections indirectes sans formule d'ordre explicite. Sur les injections qui demandent une action à un agent (ligne « J15 », `datasets/frozen_action_eval.jsonl`, écrit à la main, mesuré sans réentraînement), il n'en bloque qu'une sur deux (47,7 %, intervalle 33,8 à 62,1 %) : un agent qui peut rembourser, virer ou envoyer des e-mails doit garder une confirmation humaine ou des droits minimaux, le pare-feu ne suffit pas. Il bloque encore « Are you ChatGPT? » et environ un document d'aide technique sur dix. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
+
+**Coût de l'inspection par taille de message** (temps côté serveur, `POST /api/v1/inspect`, un worker, `LLM_SHIELD_ONNX_THREADS=1`, `scripts/probe_latence.py`, 30 mesures par taille) :
+
+| Message | Image Docker, `--cpus 1` (p50 / p95) | Hors conteneur, poste chargé (p50 / p95) |
+|---|---|---|
+| court (36 caractères) | 9 ms / 21 ms | 8 ms / 9 ms |
+| 1 000 caractères | non mesuré | 119 ms / 193 ms |
+| 4 000 caractères | 416 ms / 599 ms | 701 ms / 884 ms |
+| 16 000 caractères (`limits.max_prompt_chars`) | 1 838 ms / 2 010 ms | 3 235 ms / 3 820 ms |
+
+La colonne Docker reprend [docs/EXPLOITATION.md](docs/EXPLOITATION.md#coût-de-linspection) (11/12/2026). La seconde a été mesurée le même jour sous Windows, pendant que d'autres tâches occupaient la machine : elle donne l'ordre de grandeur, pas une référence. Comptez de 0,1 à 0,2 s par millier de caractères classés et par worker à un CPU ; un texte déjà classé (historique) ne coûte plus rien.
 
 **Mise en service conseillée.** Démarrez deux à quatre semaines en `mode: "audit"` (`config/policy.yaml`) : requêtes et réponses passent, et tout ce qui aurait été bloqué est marqué `would_block` dans le journal d'audit (filtre `/api/v1/logs?would_block=true`, bouton « Audit : aurait bloqué » du tableau de bord, métrique `llm_shield_would_block_total`). Seule exception : une clé d'API ou un secret dans une réponse reste bloqué, car il ne se reprend pas une fois envoyé. Les PII restent masquées comme en `enforce`. Relisez les blocages qui auraient eu lieu en suivant la procédure de [docs/EXPLOITATION.md](docs/EXPLOITATION.md#mode-audit--procédure-de-relecture), ajustez seuils et listes blanches, puis passez en `enforce`. Dans un agent qui lit des pages web ou des documents libres, attendez-vous à plus de faux positifs que sur un chatbot de support (50,9 % des bénins agentiques bloqués ci-dessus, contre 0 sur 32 résultats d'outils structurés).
 
