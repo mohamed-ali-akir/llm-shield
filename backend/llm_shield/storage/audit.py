@@ -17,6 +17,103 @@ from pydantic import BaseModel, Field
 # Expired rows are deleted at most once an hour on write, and at startup.
 _PURGE_INTERVAL_S = 3600.0
 
+
+class AuditSchemaError(RuntimeError):
+    """The audit database was written by a newer LLM-Shield: refuse to open it."""
+
+
+def _columns(conn: sqlite3.Connection) -> set[str]:
+    return {str(r[1]) for r in conn.execute("PRAGMA table_info(audit_events)").fetchall()}
+
+
+def _add_column(conn: sqlite3.Connection, name: str, ddl: str) -> None:
+    if name not in _columns(conn):
+        conn.execute(f"ALTER TABLE audit_events ADD COLUMN {name} {ddl}")
+
+
+def _migration_1_base(conn: sqlite3.Connection) -> None:
+    """Schéma de la version 0.6.1 (et rattrapage des bases antérieures)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            request_id TEXT NOT NULL DEFAULT '',
+            client_ip_hash TEXT NOT NULL DEFAULT '',
+            endpoint TEXT NOT NULL,
+            model TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            injection_score REAL NOT NULL,
+            heuristic_score REAL NOT NULL,
+            ml_score REAL NOT NULL,
+            pii_counts_json TEXT NOT NULL,
+            matched_rules_json TEXT NOT NULL,
+            categories_json TEXT NOT NULL,
+            output_blocked INTEGER NOT NULL,
+            output_reasons_json TEXT NOT NULL DEFAULT '[]',
+            latency_ms REAL NOT NULL,
+            sanitized_prompt_preview TEXT NOT NULL
+        )
+        """
+    )
+    _add_column(conn, "request_id", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "client_ip_hash", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "output_reasons_json", "TEXT NOT NULL DEFAULT '[]'")
+
+
+def _migration_2_audit_mode(conn: sqlite3.Connection) -> None:
+    """Version 1.0 : mode audit (would_block)."""
+    _add_column(conn, "would_block", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "would_block_reasons_json", "TEXT NOT NULL DEFAULT '[]'")
+
+
+def _migration_3_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_events(created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_decision ON audit_events(decision)")
+
+
+# Versioned migrations of the audit database, applied in order; PRAGMA user_version holds the
+# last one applied. Never edit a published migration: append a new one.
+MIGRATIONS = (
+    (1, _migration_1_base),
+    (2, _migration_2_audit_mode),
+    (3, _migration_3_indexes),
+)
+SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def migrate(conn: sqlite3.Connection) -> list[int]:
+    """Bring the audit database to SCHEMA_VERSION, each migration in its own transaction."""
+    current = schema_version(conn)
+    if current > SCHEMA_VERSION:
+        raise AuditSchemaError(
+            f"audit database schema v{current} is newer than this LLM-Shield (v{SCHEMA_VERSION}): "
+            "restore the backup taken before the upgrade, or run the newer version"
+        )
+    applied = []
+    for version, step in MIGRATIONS:
+        if version <= current:
+            continue
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Another worker may have applied it while this one waited for the lock.
+            if schema_version(conn) >= version:
+                conn.execute("COMMIT")
+                continue
+            step(conn)
+            conn.execute(f"PRAGMA user_version = {version}")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        applied.append(version)
+    return applied
+
+
 Decision = Literal["allow", "mask", "log", "block"]
 
 
@@ -132,62 +229,7 @@ class AuditStore:
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS audit_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT NOT NULL,
-                    request_id TEXT NOT NULL DEFAULT '',
-                    client_ip_hash TEXT NOT NULL DEFAULT '',
-                    endpoint TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    decision TEXT NOT NULL,
-                    injection_score REAL NOT NULL,
-                    heuristic_score REAL NOT NULL,
-                    ml_score REAL NOT NULL,
-                    pii_counts_json TEXT NOT NULL,
-                    matched_rules_json TEXT NOT NULL,
-                    categories_json TEXT NOT NULL,
-                    output_blocked INTEGER NOT NULL,
-                    output_reasons_json TEXT NOT NULL DEFAULT '[]',
-                    latency_ms REAL NOT NULL,
-                    sanitized_prompt_preview TEXT NOT NULL
-                )
-                """
-            )
-            existing_cols = {
-                str(r["name"])
-                for r in self._conn.execute("PRAGMA table_info(audit_events)").fetchall()
-            }
-            if "request_id" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE audit_events ADD COLUMN request_id TEXT NOT NULL DEFAULT ''"
-                )
-            if "client_ip_hash" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE audit_events ADD COLUMN client_ip_hash TEXT NOT NULL DEFAULT ''"
-                )
-            if "output_reasons_json" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE audit_events ADD COLUMN "
-                    "output_reasons_json TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "would_block" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE audit_events ADD COLUMN would_block INTEGER NOT NULL DEFAULT 0"
-                )
-            if "would_block_reasons_json" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE audit_events ADD COLUMN "
-                    "would_block_reasons_json TEXT NOT NULL DEFAULT '[]'"
-                )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_events(created_at DESC)"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_audit_decision ON audit_events(decision)"
-            )
-            self._conn.commit()
+            migrate(self._conn)
 
     def record(self, event: AuditEvent) -> AuditEvent:
         """Persist a sanitized audit event, enforce retention, and return it with id."""
