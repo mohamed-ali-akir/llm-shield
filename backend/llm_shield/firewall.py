@@ -58,7 +58,6 @@ REMOVED_CONTENT = "[Contenu retiré par LLM-Shield]"
 # their place, so the injection classifier reads the text that way too (a JWT pasted by a
 # developer is classified as « [API_KEY] », not as a random Base64 blob).
 _CREDENTIAL_TYPES: frozenset[PIIEntityType] = frozenset({"api_key", "secret"})
-_MAIN_TEXT_KINDS = frozenset({"user", "system", "developer", "assistant"})
 
 
 def _without_values(text: str, types: set[PIIEntityType], values: set[str]) -> str:
@@ -338,10 +337,12 @@ class SafeStreamProcessor:
 def _mask_message(
     msg: ChatMessage, masker: PIIMasker, mask_types: set[PIIEntityType]
 ) -> tuple[ChatMessage, list[MaskResult], str]:
-    """Mask every text part of a message and the arguments of its tool calls.
+    """Mask every text a message relays: its text parts, the strings of its other content parts
+    (`input_text`, `refusal`, unknown types, a text file's `file_data`, see `_mask_part`) and the
+    arguments of its tool calls.
 
-    Image, audio and file parts and every other field are kept as they are. Also returns the
-    message text with every detected value replaced (audit preview), built from the same
+    Image and sound bytes, binary files and the other fields are kept as they are. Also returns
+    the message text with every detected value replaced (audit preview), built from the same
     detection.
     """
     results: list[MaskResult] = []
@@ -363,9 +364,9 @@ def _mask_message(
         data["content"] = mask_content(content)
     elif isinstance(content, list):
         data["content"] = [
-            {**part, "text": mask_content(part["text"])}
+            _mask_part(part, mask, text=mask_content)
             if part.get("type") == "text" and isinstance(part.get("text"), str)
-            else part
+            else _mask_part(part, mask)
             for part in content
         ]
     if msg.tool_calls:
@@ -374,6 +375,70 @@ def _mask_message(
     if isinstance(legacy_call, dict):
         data["function_call"] = _mask_function(legacy_call, mask)
     return ChatMessage.model_validate(data), results, "\n".join(previews)
+
+
+# Start of a URL the upstream fetches (image, sound or file link): relayed as it is, since a
+# presigned or tokenised URL only works with its query string intact.
+_FETCHED_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+
+
+def _mask_part(
+    part: Any, mask: Callable[[str], str], text: Callable[[str], str] | None = None
+) -> Any:
+    """A content part with every text it carries masked (`text` masks the `text` field of a
+    `text` part, which feeds the audit preview; its other fields go through `mask`).
+
+    Read as `_part_content` reads it: every string value is masked (`input_text`, `refusal`,
+    unknown types, a file name, the extra fields of a `text` part), except in a part meant for
+    encoded data (image, sound, file). There a payload that decodes to text is masked and written
+    back in the same encoding (data URL or bare Base64, same alphabet); image and sound bytes,
+    binary files, a Base64 data URL that does not decode, file references (`file_id`,
+    `file_url`) and fetched URLs (`http(s)://`) are kept as they are. Only the part's own `type`
+    is never masked.
+    """
+    if not isinstance(part, dict):
+        return part
+    encoded = part.get("type") in _ENCODED_PARTS
+
+    def encoded_value(value: str) -> str:
+        if _FETCHED_URL_RE.match(value):
+            return value
+        how, decoded = _inline_data(value, encoded_field=True)
+        if how != "text":
+            return value
+        match = _DATA_URL_RE.match(value)
+        if decoded == value:
+            if match is not None and ";base64" in (match.group(2) or "").lower():
+                return value  # Base64 that does not decode: relayed untouched, as before
+            return mask(value)
+        masked = mask(decoded)
+        if masked == decoded:
+            return value
+        payload = base64.b64encode(masked.encode()).decode()
+        compact = value[match.end() :] if match else value
+        if "-" in compact or "_" in compact:
+            payload = payload.translate(str.maketrans("+/", "-_"))
+        return value[: match.end()] + payload if match else payload
+
+    def walk(value: Any, key: str | None) -> Any:
+        if isinstance(value, dict):
+            return {k: walk(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(item, key) for item in value]
+        if not isinstance(value, str):
+            return value
+        if not encoded:
+            return mask(value)
+        return value if key in ("file_id", "file_url") else encoded_value(value)
+
+    return {
+        key: value
+        if key == "type"
+        else text(value)
+        if key == "text" and text is not None
+        else walk(value, key)
+        for key, value in part.items()
+    }
 
 
 def _mask_function(function: dict[str, Any], mask: Callable[[str], str]) -> dict[str, Any]:
@@ -414,11 +479,13 @@ def _without_arguments(function: Any) -> Any:
 
 
 def _other_fields(msg: ChatMessage) -> dict[str, Any]:
-    """Every field of a message except `role`, the text parts and the tool-call arguments.
+    """Every field of a message except `role`, the text of its text parts and the tool-call
+    arguments.
 
     Tool calls keep their other fields (`function.name`, unknown keys, non-object entries), and
-    content parts that are not `text` parts give every text they carry (`_part_content`): all of
-    it is relayed to the upstream, so all of it is read as data.
+    content parts give every other text they carry (`_part_content`; for a `text` part, its
+    fields besides `type` and `text`): all of it is relayed to the upstream, so all of it is
+    read as data.
     """
     fields: dict[str, Any] = dict(msg.model_extra or {})
     if "tool_calls" in fields:
@@ -432,13 +499,12 @@ def _other_fields(msg: ChatMessage) -> dict[str, Any]:
         fields["function_call"] = _without_arguments(fields["function_call"])
     if isinstance(msg.content, list):
         parts = [
-            part
+            {key: value for key, value in part.items() if key not in ("type", "text")}
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            else part
             for part in msg.content
-            if not (
-                isinstance(part, dict)
-                and part.get("type") == "text"
-                and isinstance(part.get("text"), str)
-            )
         ]
         texts = [_part_content(part)[0] for part in parts]
         if any(texts):
@@ -1009,11 +1075,11 @@ class FirewallEngine:
     ) -> _Plan:
         """`plan` where the credentials step 2 masked are replaced by their type, as sent.
 
-        Only the main text of a `user`, `system`, `developer` or `assistant` message is read this
-        way, the text step 2 masked as a whole: never a decoded tool value, tool-call arguments
-        or another field (which may hold the same value in clear or escaped). A value is replaced
-        only if the masker replaced it and it appears nowhere in the message sent upstream. A text
-        whose raw form already has a verdict keeps it (the character budget counted it so).
+        A value is replaced only if the masker replaced it and it is found nowhere in the message
+        sent upstream, neither in its JSON nor in any piece the classifier would read from it
+        (decoded tool values, other content parts, files): a value masked in one place and sent
+        in clear, escaped or encoded in another stays visible to the classifier. A text whose raw
+        form already has a verdict keeps it (the character budget counted it so).
         """
         if not indices:
             return plan
@@ -1028,12 +1094,13 @@ class FirewallEngine:
                 masked.append((index, units))
                 continue
             wire = sanitized[index].to_wire()
-            sent = json.dumps(wire, ensure_ascii=False) + json.dumps(wire)
+            read = [text for _, text in self._message_units(sanitized[index], True)]
+            sent = "\n".join([json.dumps(wire, ensure_ascii=False), json.dumps(wire), *read])
             replaceable = {value for value in values if value not in sent}
             viewed: list[_Unit] = []
             for kind, text, key, cached in units:
                 view = text
-                if cached is None and kind in _MAIN_TEXT_KINDS and replaceable:
+                if cached is None and replaceable:
                     view = _without_values(text, types, replaceable)
                 if view == text:
                     viewed.append((kind, text, key, cached))
