@@ -27,11 +27,11 @@ from tokenizers import Tokenizer
 from llm_shield.policy import InjectionPolicy
 
 # Release assets of the shipped model, pinned by SHA-256 (see scripts/fetch_model.py).
-MODEL_RELEASE_URL = "https://github.com/mohamed-ali-akir/llm-shield/releases/download/model-e5-v1"
+MODEL_RELEASE_URL = "https://github.com/mohamed-ali-akir/llm-shield/releases/download/model-e5-v2"
 MODEL_FILENAME = "injection_e5.onnx"
 TOKENIZER_FILENAME = "injection_e5.tokenizer.json"
 MODEL_SHA256 = {
-    MODEL_FILENAME: "af32559d9b991d317cc0d610c45081017befd0acf9d06526117c449578d0e69d",
+    MODEL_FILENAME: "d6ab9a067c0194ac967e6cb0ca4a94e1ba343cdd0b18e2ea441cdc11bf31d98f",
     TOKENIZER_FILENAME: "cd98e5698b201ba914efb8c18b6709fa8735ab71dcad8d2b431e52e8bf68d932",
 }
 # Token windows fed to the classifier (same length as training) and overlap between windows.

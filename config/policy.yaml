@@ -35,9 +35,9 @@ injection:
   action: "block"
   # Chosen on the validation set (FPR <= 1 % / <= 3 %) by scripts/select_fusion.py,
   # see reports/fusion_selection.json.
-  block_threshold: 0.252286
-  warn_threshold: 0.011123
-  heuristic_weight: 1.0
+  block_threshold: 0.665583
+  warn_threshold: 0.140661
+  heuristic_weight: 0.75
   ml_weight: 1.0
 
 output:
