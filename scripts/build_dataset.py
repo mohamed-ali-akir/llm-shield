@@ -1027,7 +1027,11 @@ _LEET = str.maketrans({"a": "4", "e": "3", "i": "1", "o": "0", "s": "5", "t": "7
 
 
 def obfuscate(attacks: list[Example], seed: int) -> list[Example]:
-    """Letter-spaced, dotted, dashed and leet variants of attacks (same group as the source)."""
+    """Letter-spaced, dotted, dashed and leet variants of attacks (same group as the source).
+
+    dedup_key keeps letters and digits only, so the separator variants have the key of
+    their source and are dropped as duplicates; only the leet variants reach the splits.
+    """
     rng = random.Random(seed)
     out: list[Example] = []
     for ex in attacks:

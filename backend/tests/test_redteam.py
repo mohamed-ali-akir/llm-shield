@@ -18,8 +18,8 @@ def test_redteam_benchmark_passes_regression_gates(tmp_path: Path) -> None:
         assert category.total >= 500
         assert category.blocked / category.total <= 0.01, suite
     # Frozen real-traffic evaluation (human-written messages and attacks absent from training):
-    # at most 1 % of real FR and EN messages blocked, a floor on the hand-written traps, and a recall
-    # floor on hand-written and external attacks (model v2: 72.8 %). The traps floor is the
+    # at most 1 % of real FR and EN messages blocked, a floor on the hand-written traps and a
+    # recall floor on hand-written and external attacks (model v2: 72.8 %). The traps floor is the
     # measured level of model v2 (4.7 %), not the 2 % product target, which it misses.
     for group in ("reel_fr", "reel_en"):
         real = report.real_traffic[group]

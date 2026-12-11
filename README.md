@@ -26,6 +26,7 @@ Chiffres générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eva
 | Résultats d'outils légitimes bloqués (chemin réel du pare-feu, 32) | n/a | 0/32 | **0/32** |
 | Attaques publiques hors entraînement détectées (956, 7 langues) | 66,8 % | 21,2 % | **72,2 %** |
 | Attaques écrites à la main détectées (64, 13 langues) | 79,7 % | 51,6 % | **82,8 %** |
+| Paires agentiques : attaques détectées / bénins bloqués (592 / 597, sans cible) | 100 % / 95,3 % | 47,1 % / 38,2 % | **76,2 % / 64,1 %** |
 | Test gelé : attaques détectées / faux positifs | 74,8 % / 24,5 % | 74,3 % / 1,4 % | **87,7 % / 0,1 %** |
 | Latence du modèle, message court, 1 thread CPU (p95) | 0,05 ms | 6,7 ms | 7,1 ms |
 
