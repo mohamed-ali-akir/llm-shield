@@ -9,6 +9,9 @@ limits:
   allow_client_system_role: true
   inspect_system_messages: false
   inspection_scope: "conversation"  # conversation (défaut, historique non fiable) | turn
+  # Message utilisateur ou d'outil refusé que l'application renvoie devant un nouveau tour :
+  # drop (retiré de la requête transmise, contenu d'outil vidé) | block (requête refusée).
+  blocked_history_action: "drop"
   allowed_models: []  # vide = tous les modèles autorisés
   allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
 
