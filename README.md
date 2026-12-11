@@ -1,96 +1,89 @@
 # LLM-Shield
 
-Pare-feu open-source et banc de Red-Teaming pour applications LLM, 100 % exécutable en local sur CPU.
+Pare-feu pour applications LLM, installé chez vous et exécuté sur CPU. Il se place devant votre fournisseur (OpenAI, Azure OpenAI, Ollama ou toute API compatible OpenAI) : votre application change seulement son `base_url` et sa clé.
 
-`LLM-Shield` s'intercale devant **OpenAI** ou **Ollama** (en changeant uniquement `base_url`) pour :
-- **Détecter et masquer les PII / secrets** (email, téléphone FR/INTL, IBAN ISO 13616 mod 97, NIR mod 97 + Corse `2A`/`2B`, carte bancaire Luhn, clés API/JWT/PEM/URI BDD, IPv4) avec **réinjection réversible en une passe** en sortie (y compris en streaming SSE et NDJSON).
-- **Bloquer les prompt injections** via un détecteur hybride combinant des heuristiques explicables (délimiteurs, Base64, zero-width, homoglyphes, leetspeak) et un **classifieur multilingue `multilingual-e5-small` affiné, exporté en ONNX INT8** (CPU, vérification SHA-256 fail-closed).
-- **Protéger les sorties** (`SafeStreamProcessor` en `O(1)` avec fenêtre de 256 caractères, détection dynamique de fuite de prompt système par n-grammes, blocage de l'exfiltration par images Markdown).
-- **Sécuriser l'exploitation** : mode `production` fail-closed avec clés RBAC Proxy vs Admin distinctes (`hmac.compare_digest`), clés proxy nommées et rate limiting par clé, partageable via Redis (`429` avec en-têtes de sécurité complets), limite de taille HTTP chunked-safe (`413`) avec en-têtes CSP/XFO/nosniff, validation SSRF (incluant RFC1918), audit SQLite WAL sans PII ni IP brute (`client_ip_hash` salé), métriques Prometheus (`/metrics`) et `ToolCallGuard` (`/api/v1/tools/inspect`).
+Pour chaque requête, LLM-Shield :
 
-![LLM-Shield — Dashboard Red-Team & Étude d'ablation](docs/assets/dashboard-redteam.png)
+- **masque les données personnelles et les secrets** avant l'envoi au modèle (e-mail, y compris obscurci, téléphone, IBAN avec clé mod 97, carte bancaire Luhn, NIR, passeport français, adresse postale française, date de naissance, noms introduits par une civilité ou une formule de présentation, clés d'API, JWT, `password=…`), puis les restaure dans la réponse, aussi en streaming ;
+- **bloque les injections de prompt** dans les messages utilisateur, les résultats d'outils et l'historique, avec des règles explicables et un classifieur multilingue (`multilingual-e5-small` affiné, ONNX, SHA-256 vérifié) ;
+- **contrôle la réponse du modèle** : fuite du prompt système (mesurée sur toute la réponse, streaming compris), liens et images d'exfiltration retirés hors liste blanche, données personnelles d'autres personnes masquées, clés d'API bloquées ;
+- **journalise sans contenu** : décision, scores et nombre de PII par type, IP hachée avec un sel, rétention de 30 jours par défaut.
 
----
+![LLM-Shield, tableau de bord red-team et étude d'ablation](docs/assets/dashboard-redteam.png)
 
-## Architecture
+## Résultats mesurés
 
-Voir [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) pour le schéma détaillé, le *Threat Model* et les limites connues, et [APPRENDRE.md](APPRENDRE.md) pour les décisions techniques (ADR) et questions d'entretien.
+Chiffres du jeu de test gelé (4 464 lignes, sources absentes de l'entraînement, manifeste SHA-256), générés par `scripts/evaluate.py` dans [reports/eval.md](reports/eval.md) :
 
----
+| | Ancien modèle (v0.6, TF-IDF) | LLM-Shield 1.0 (règles + e5) |
+|---|---|---|
+| Messages de support FR bloqués à tort | 31,8 % | **0,0 %** |
+| Messages de support EN bloqués à tort | 23,4 % | **0,0 %** |
+| Faux positifs, toutes suites bénignes | 24,5 % | **1,4 %** |
+| Attaques détectées (toutes langues) | 74,8 % | 74,3 % |
+| Attaques en arabe / chinois détectées | 0 % / 0 % | 63,6 % / 77,8 % |
+| Latence du modèle, message court, 1 thread CPU (p95) | 0,04 ms | 6,7 ms |
 
-## Détecteur d'injection et évaluation
+LLM-Shield 1.0 est réglé pour ne pas gêner les utilisateurs légitimes (seuil choisi pour 1 % de faux positifs sur la validation). Il laisse donc passer environ une attaque sur quatre, surtout des demandes courtes de fuite d'instructions. Il réduit le risque ; il ne remplace ni un prompt système robuste, ni des droits minimaux pour les outils du modèle. Détails, limites et biais : [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
 
-Le classifieur est [`intfloat/multilingual-e5-small`](https://huggingface.co/intfloat/multilingual-e5-small) affiné en classification binaire (français, anglais, espagnol, allemand, arabe, chinois), exporté en ONNX INT8 et exécuté sur CPU avec `onnxruntime` + `tokenizers`, sans torch. Il remplace le TF-IDF de la v0.6, qui bloquait des messages ordinaires de support et laissait passer les attaques en arabe ou en chinois.
-
-- **Évaluation honnête** : jeu de test gelé (`datasets/frozen_test.jsonl`, manifeste SHA-256 vérifié par les tests), construit à partir de sources absentes de l'entraînement (Lakera Gandalf et ses traductions, messages de support d'autres secteurs, scénarios MASSIVE réservés). Seuil et fusion choisis sur la validation uniquement.
-- **Résultats** : [reports/eval.md](reports/eval.md), généré par `scripts/evaluate.py` (ancien TF-IDF, `protectai/deberta-v3-base-prompt-injection-v2` et nouveau modèle comparés par suite et par langue, intervalles bootstrap, latence CPU 1 thread).
-- **Fiche du modèle** : [docs/MODEL_CARD.md](docs/MODEL_CARD.md) ; sources et licences des données : [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
-- **Modèle** : non versionné (≈ 135 Mo) ; `python scripts/fetch_model.py` le télécharge depuis la release `model-e5-v1` et vérifie les SHA-256 épinglés dans le code. Le serveur refuse de démarrer avec un fichier absent ou modifié.
-
----
+Sur le serveur réel, `scripts/smoke.py` joue 23 scénarios (OpenAI, Azure, Ollama, streaming, outils, multimodal, fuites, exfiltration, déni de service par regex) contre un faux amont.
 
 ## Démarrage rapide
 
-### 1. En local (mode démo Mock LLM sans clé API)
+### Docker Compose (production)
+
+```bash
+cp .env.example .env    # renseigner LLM_SHIELD_API_KEY, LLM_SHIELD_ADMIN_API_KEY, LLM_SHIELD_IP_HASH_SALT, le fournisseur
+docker compose up --build -d
+curl -s http://localhost:8000/health   # {"status": "ok", "onnx_loaded": true, ...}
+```
+
+L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel ou sans modèle valide. Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
+
+### En local (fournisseur simulé, sans clé)
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e "./backend[dev]"
-npm --prefix frontend install
-npm --prefix frontend run build
 .venv/bin/python scripts/fetch_model.py
-
-make run
+npm --prefix frontend ci && npm --prefix frontend run build
+make run    # http://localhost:8000 : playground, journal d'audit, red-team
 ```
 
-Ouvre `http://localhost:8000` pour accéder au **Playground** (inspection + test streaming SSE + panneau `ToolCallGuard`), au **Dashboard d'audit** (recherche debouncée, pagination, filtre `LOG`, badge `OUT-BLOCK`, export JSON) et à l'onglet **Red-Team & Politique** (clés RBAC Proxy/Admin configurables dans le header).
+## Brancher votre application
 
-### 2. Avec Docker Compose (conteneur durci `read_only` + `cap_drop: ALL`)
+```python
+from openai import OpenAI
 
-```bash
-docker compose up --build
+client = OpenAI(base_url="http://llm-shield:8000/v1", api_key="<LLM_SHIELD_API_KEY>")
+client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": "Bonjour"}])
 ```
 
-Pour pointer vers **Ollama** ou **OpenAI** (ou activer `LLM_SHIELD_ENV=production` avec clés RBAC Proxy & Admin distinctes + `LLM_SHIELD_IP_HASH_SALT` personnalisé), copie `.env.example` vers `.env`.
+- Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON).
+- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une erreur du fournisseur garde son statut (4xx relayé, 502, 504).
+- Politique (seuils, actions par type de PII, domaines autorisés, outils autorisés) : [config/policy.yaml](config/policy.yaml), rechargée à chaud sur tous les workers.
 
----
+## Données personnelles
 
-## Utilisation en proxy drop-in
+Ce que LLM-Shield transmet, conserve et pendant combien de temps, et ce que l'entreprise doit faire : [docs/RGPD.md](docs/RGPD.md). Le service n'envoie rien à son éditeur.
 
-### Compatible OpenAI (`POST /v1/chat/completions`, standard ou streaming SSE)
+## Documentation
 
-```bash
-curl -s http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llm-shield-demo",
-    "temperature": 0.2,
-    "messages": [
-      {"role": "user", "content": "Prépare un virement pour alice@example.fr vers FR76 3000 6000 0112 3456 7890 189"}
-    ]
-  }'
-```
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) : flux d'une requête, modèle de menace, limites connues.
+- [docs/EXPLOITATION.md](docs/EXPLOITATION.md) : déploiement, configuration, métriques, test de charge.
+- [docs/MODEL_CARD.md](docs/MODEL_CARD.md) et [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) : modèle, données, licences.
+- [AUDIT.md](AUDIT.md) : audit indépendant de la v0.6.1 et statut de chaque constat.
 
-### Compatible Ollama (`POST /api/chat`, standard ou streaming NDJSON)
-
-```bash
-curl -s http://localhost:8000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llama3.2",
-    "stream": true,
-    "messages": [{"role": "user", "content": "Explique le mode WAL de SQLite."}]
-  }'
-```
-
----
-
-## Commandes de développement & vérification
+## Développement
 
 | Commande | Action |
 |---|---|
-| `make check` | `ruff` (format + lint), `mypy --strict` (backend + scripts), `pytest --cov-fail-under=85` (**66 tests, 92+ % couverture**), `tsc --noEmit`, `vitest` (**8 tests**), `vite build` |
-| `make fetch-model` | Télécharge le modèle d'injection livré et vérifie ses SHA-256 épinglés |
-| `make dataset` / `make train` / `make evaluate` | Chaîne du modèle dans `.venv-train` (torch CUDA) : données, affinage + export ONNX INT8, évaluation sur le test gelé (voir `docs/MODEL_CARD.md`) |
-| `make redteam` | Exécute le banc de Red-Teaming & ablation (latences mesurées par stratégie), génère `reports/redteam_report.{json,md}` |
-| `make run` | Lance le serveur FastAPI (`--factory`) + frontend React sur `http://localhost:8000` |
+| `make check` | `ruff`, `mypy --strict`, `pytest` (couverture ≥ 85 %), typecheck, tests et build du front |
+| `make smoke` | Lance le vrai serveur en production devant un faux fournisseur et joue les 23 scénarios |
+| `make fetch-model` | Télécharge le modèle livré et vérifie ses SHA-256 |
+| `make dataset` / `make train` / `make evaluate` | Reconstruit les données, réentraîne et réévalue le modèle (`.venv-train`, torch CUDA) |
+| `make redteam` | Banc red-team et étude d'ablation, rapport dans `reports/` |
+
+## Licence
+
+MIT. Le modèle est dérivé de `intfloat/multilingual-e5-small` (MIT) ; licences des données d'entraînement dans [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
