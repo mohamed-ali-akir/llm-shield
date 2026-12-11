@@ -19,7 +19,7 @@ from typing import Any, Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from llm_shield.metrics import ShieldMetrics
-from llm_shield.policy import ShieldPolicy, load_policy
+from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
 
 logger = logging.getLogger("llm_shield.policy")
 
@@ -49,7 +49,11 @@ class PolicyWatcher:
         interval_s: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
         metrics: ShieldMetrics | None = None,
+        require_choices: bool = False,
     ) -> None:
+        # Production: a new policy that leaves a required choice unset is refused like an
+        # invalid one (the running policy stays).
+        self._require_choices = require_choices
         self._path = path
         self._interval = interval_s
         self._clock = clock
@@ -83,6 +87,8 @@ class PolicyWatcher:
                 return False
             try:
                 policy = await asyncio.to_thread(load_policy, self._path)
+                if self._require_choices and (error := production_choices_error(policy)):
+                    raise ValueError(error)
             except OSError as exc:
                 # Transient read failure (lock, antivirus, file being replaced): retry at the
                 # next interval instead of treating this version as seen.
