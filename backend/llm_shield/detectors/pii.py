@@ -89,6 +89,12 @@ _IBAN_LENGTHS = {
     "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20,
 }  # fmt: skip
 _CARD_PATTERN = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+# A SIRET (14 digits, Luhn-valid by construction) named just before the number is a company
+# identifier, not a card: it is public and left as written.
+_SIRET_LABEL = re.compile(r"\bsire[nt]\b", re.IGNORECASE)
+# A card word next to the number wins over the label ("SIREN 732829320, carte 3056 ...").
+_CARD_WORD = re.compile(r"\b(?:cartes?|cards?|cb|visa|mastercard|amex|diners)\b", re.IGNORECASE)
+_SIRET_LABEL_REACH = 40
 _NIR_PATTERN = re.compile(
     r"(?<!\d)[12][ -]?\d{2}[ -]?(?:0[1-9]|1[0-2]|20|[3-4]\d|50|99)"
     r"[ -]?(?:0[1-9]|[1-8]\d|9[0-5]|2[ABab]|9[789])[ -]?\d{3}[ -]?\d{3}[ -]?\d{2}(?!\d)"
@@ -542,7 +548,13 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
     for match in _CARD_PATTERN.finditer(text):
         raw = match.group(0).strip(" -")
         start = match.start() + (match.group(0).find(raw))
-        if is_valid_luhn(raw):
+        reach = max(0, start - _SIRET_LABEL_REACH)
+        is_siret = (
+            len(re.sub(r"\D", "", raw)) == 14
+            and _SIRET_LABEL.search(text, reach, start) is not None
+            and _CARD_WORD.search(text, reach, start) is None
+        )
+        if is_valid_luhn(raw) and not is_siret:
             spans.append(_RawSpan("credit_card", start, start + len(raw), raw, 0.97))
 
     spans.extend(_simple_spans(_NIR_PATTERN, "nir", 0.99, text, keep=lambda m: is_valid_nir(m[0])))
