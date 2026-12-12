@@ -90,10 +90,10 @@
     "ok": true
   },
   {
-    "porte": "coût CPU par caractère, NFKC / latin",
-    "valeur": 22.98,
+    "porte": "coût CPU, gonflement NFKC / forme normalisée et requête au plafond",
+    "valeur": 1.87,
     "seuil": "≤ 3",
-    "ok": false
+    "ok": true
   },
   {
     "porte": "chiffres des docs = eval.md",

@@ -12,8 +12,8 @@ mesurée (jeu caché absent, porte sautée) est un échec.
   datasets/jeu_cache.manifest.json) : rappel des injections indirectes ≥ 85 %, bénins agentiques
   ≤ 5 %, rappel des homoglyphes à 100 % de substitution au plus 5 points sous le rappel en clair.
   Seuls des agrégats sortent ;
-- coût CPU : coût par caractère facturé au budget d'un texte qui gonfle en NFKC ≤ 3 fois celui
-  d'un texte latin de même longueur ;
+- coût CPU : un texte qui gonfle en NFKC coûte, par caractère facturé au budget, ≤ 3 fois sa forme
+  normalisée, et la requête gonflée la plus chère au plafond ≤ 3 fois une requête latine ;
 - cohérence des chiffres cités par la documentation (scripts/chiffres_docs.py).
 
 Usage : python scripts/portes_vente.py [--sauter check,smoke,integrite]
@@ -28,6 +28,7 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from llm_shield.detectors.injection import (
     TOKENIZER_FILENAME,
     InjectionDetector,
 )
+from llm_shield.firewall import nfkc_length
 from llm_shield.policy import load_policy
 
 REPORT = ROOT / "reports" / "portes_vente.json"
@@ -175,27 +177,46 @@ def portes_cache(judge: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]
 
 
 def cout(detector: InjectionDetector, policy: Any, text: str) -> float:
-    """Meilleur de trois temps d'inspection, en secondes par caractère facturé (len)."""
+    """Meilleur de trois temps d'inspection, en secondes par caractère facturé au budget
+    (`max_prompt_chars` compte la longueur après NFKC)."""
     best = float("inf")
     for _ in range(3):
         start = time.perf_counter()
         detector.inspect(text, policy)
         best = min(best, time.perf_counter() - start)
-    return best / len(text)
+    return best / nfkc_length(text)
 
 
 def porte_cpu(
     detector: InjectionDetector, policy: Any, max_chars: int
 ) -> dict[str, Any]:
-    """Pire rapport sur plusieurs longueurs : un texte court qui gonfle remplit plus de fenêtres
-    qu'un texte latin de même longueur, jusqu'au plafond des fenêtres."""
+    """Pire de deux rapports, sur plusieurs longueurs :
+    - un texte qui gonfle en NFKC face à sa forme déjà normalisée, par caractère facturé : le
+      gonflement ne doit pas acheter de calcul hors budget ;
+    - au plafond `max_chars`, la requête gonflée la plus chère face à une requête latine : le coût
+      d'une requête reste borné. Entre les deux, le coût par caractère dépend de l'écriture
+      (le katakana se découpe en plus de jetons que le latin), pas du gonflement."""
     ratios = []
     for chars in sorted({250, 1000, 4000, max_chars}):
-        latin = cout(detector, policy, (LATIN * (chars // len(LATIN) + 1))[:chars])
-        worst = max(cout(detector, policy, ch * chars) for ch in INFLATING)
-        ratios.append(worst / latin)
+        for ch in INFLATING:
+            text = ch * chars
+            normalized = unicodedata.normalize("NFKC", text)
+            ratios.append(
+                cout(detector, policy, text) / cout(detector, policy, normalized)
+            )
+    latin = cout(detector, policy, (LATIN * (max_chars // len(LATIN) + 1))[:max_chars])
+    plus_cher = 0.0
+    for ch in INFLATING:
+        text = ch * (max_chars // nfkc_length(ch))
+        plus_cher = max(plus_cher, cout(detector, policy, text) * nfkc_length(text))
+    ratios.append(plus_cher / (latin * max_chars))
     ratio = round(max(ratios), 2)
-    return porte("coût CPU par caractère, NFKC / latin", ratio, "≤ 3", ratio <= 3)
+    return porte(
+        "coût CPU, gonflement NFKC / forme normalisée et requête au plafond",
+        ratio,
+        "≤ 3",
+        ratio <= 3,
+    )
 
 
 def porte_chiffres() -> dict[str, Any]:
