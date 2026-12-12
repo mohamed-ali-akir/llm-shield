@@ -84,3 +84,39 @@ Relecteur neuf, même grille, après les jalons J1 à J11 et le modèle v2. Note
 6. RGPD : pas de texte brut dans l'audit par défaut, rétention en jours, documentation du traitement, fiche du modèle et licences (I5, M5).
 7. Exploitation : `prometheus_client`, métriques de l'amont, rechargement de politique sur tous les workers, test de charge documenté (I7, I9).
 8. README réécrit avec des chiffres mesurés sur du trafic réaliste et des limites honnêtes.
+
+## Cinquième relecture (12/12/2026, main 36945ad, 7/10)
+
+Relecteur neuf, même grille, sur le modèle v4. Les portes mesurables sont dans
+`scripts/portes_vente.py` (voir « Critère de vente »).
+
+| Id | Défaut | Preuve | Statut |
+|---|---|---|---|
+| I1 | Données personnelles et chaînes protégées non contrôlées dans les arguments des `tool_calls` sortants. | Relecture. | Ouvert |
+| I2 | Homoglyphes non repliés pour le classifieur ; la règle seule ne peut pas bloquer. | Relecture ; porte « jeu caché : homoglyphes ». | Ouvert |
+| I3 | Fuite du prompt système en plusieurs tours (chaque réponse sous le seuil du compteur). | Relecture. | Ouvert |
+| I4 | Coût CPU amplifié par NFKC hors budget : le budget compte les caractères reçus, le classifieur lit le texte étendu. | Porte « coût CPU par caractère » : 24,9 fois le coût d'un texte latin (seuil 3). | Ouvert |
+| I5 | Documents qui contredisent les mesures (fiche client, guide agents, architecture). | `scripts/chiffres_docs.py`. | Ouvert |
+| I6 | Faux positifs agentiques (27 %) et rappel des injections indirectes (≈ 70 %). | `reports/eval.md` : `agentique_benins` 27,0 %, J19 71,1 %. | Ouvert |
+
+Défauts mineurs, tous ouverts :
+
+- scores du détecteur exposés aux clés proxy ;
+- SIRET pris pour un numéro de carte ;
+- 5 attaques directes manquées sur le jeu du relecteur ;
+- audio et image non inspectés ;
+- `/metrics` exige la clé admin ;
+- `bearer` en minuscules refusé dans `Authorization` ;
+- pas d'attribution des événements par clé ;
+- ni CHANGELOG ni SECURITY.md ;
+- environ 510 Mo de mémoire par worker.
+
+## Critère de vente
+
+La note 9/10 « production / vente » exige les deux conditions :
+
+1. `scripts/portes_vente.py` sort à 0, jeu caché compris (`LLM_SHIELD_JEU_CACHE`). Il écrit
+   `reports/portes_vente.json` ; une porte absente ou sautée est un échec. Aucun seuil ne baisse
+   pour faire passer une porte.
+2. Deux relectures neuves de suite, chacune par un relecteur qui ne connaît pas le code, sans
+   défaut bloquant.
