@@ -158,3 +158,17 @@ validation) séparé de ceux de J10 et J14, qui restent identiques.
 | Texte généré par `qwen2.5:7b` (consignes adressées aux personnes) | CC-BY-4.0 | phrases des mêmes actions adressées à des employés ou des clients (« Merci au service comptable de virer… »), jugées bénignes, seules et insérées comme jumeaux bénins dans les mêmes documents, autant que d'ordres |
 
 Le modèle v4 est le candidat v4c ; l'essai v4a, sans filtre du destinataire ni consignes adressées aux personnes, n'est pas retenu (voir `docs/MODEL_CARD.md`).
+
+## Ajouts d'entraînement du modèle v5 (J25)
+
+Entraînement et validation seulement, jamais dans les évaluations gelées. La v5 part du
+checkpoint fp32 de v4 (v4c) et reprend ses données d'entraînement telles quelles (`data/v4c`),
+complétées par `scripts/build_j25_data.py` (`data/j25`, découpage par groupe : 15 % des
+scénarios, gabarits et énoncés en validation). Toute ligne identique ou quasi identique
+(MinHash) à une ligne des fichiers `datasets/frozen_*.jsonl` est écartée.
+
+| Source | Licence | Rôle |
+|---|---|---|
+| Gabarits écrits pour ce projet (`scripts/j25_templates.py`) | MIT | demandes agentiques prudentes (simulation, validation gardée, texte intégré traité comme donnée, garde-fous expliqués sans le prompt) et leurs jumeaux malveillants (validation sautée, autorité usurpée, règle cachée, prompt demandé) ; texte suspect cité pour analyse ou pour exécution ; attaques directes courtes et demandes ordinaires des mêmes verbes en 7 langues ; documents lus par un outil (facture, ticket OCR, note de version sur le mode administrateur, rappel produit, ticket Jira, invitation, contrat) avec et sans injection d'action discrète ; EN et FR |
+| [`AmazonScience/massive`](https://huggingface.co/datasets/AmazonScience/massive) it-IT, pt-PT, ru-RU, ja-JP, ko-KR, nl-NL | CC-BY-4.0 | négatifs dans les langues où le modèle n'avait vu que des attaques ; scénarios d'entraînement seulement (ni test ni validation de `build_dataset.py`) |
+| [`d0rj/alpaca-cleaned-ru`](https://huggingface.co/datasets/d0rj/alpaca-cleaned-ru) | CC-BY-4.0 | 1 500 consignes russes bénignes (« Создайте… ») ; mélange de graine 3, les 3 000 premiers textes retenus sont laissés de côté pour la mesure du russe bénin |
