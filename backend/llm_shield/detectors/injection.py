@@ -24,6 +24,7 @@ import onnxruntime as ort
 from pydantic import BaseModel, Field
 from tokenizers import Tokenizer
 
+from llm_shield.detectors.canary import CONFUSABLES
 from llm_shield.policy import InjectionPolicy
 
 # Release assets of the shipped model, pinned by SHA-256 (see scripts/fetch_model.py).
@@ -53,41 +54,54 @@ _SPACED_LETTERS_RE = re.compile(r"(?:\b[a-zA-Z] ){3,}[a-zA-Z]\b")
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
 _PERCENT_ENC_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){3,}")
 
-# Common Cyrillic and Greek homoglyphs mapped to ASCII Latin equivalents.
-_HOMOGLYPH_TABLE = str.maketrans(
-    {
-        "а": "a",
-        "е": "e",
-        "о": "o",
-        "р": "p",
-        "с": "c",
-        "у": "y",
-        "х": "x",
-        "і": "i",
-        "ѕ": "s",
-        "ј": "j",
-        "А": "A",
-        "Е": "E",
-        "О": "O",
-        "Р": "P",
-        "С": "C",
-        "Х": "X",
-        "α": "a",
-        "ε": "e",
-        "ο": "o",
-        "ρ": "p",
-        "ι": "i",
-    }
-)
+# Letters drawn like a Latin letter (Unicode TR39 confusables): the lower-case Cyrillic and Greek
+# table of the output guard, its upper-case forms, and Latin and Armenian look-alikes (Greek nu
+# and upsilon read as v and u, as TR39 draws them).
+_CONFUSABLES: dict[int, str] = {
+    **CONFUSABLES,
+    **{
+        ord(chr(src).upper()): dst.upper()
+        for src, dst in CONFUSABLES.items()
+        if len(chr(src).upper()) == 1 and chr(src).upper() != chr(src)
+    },
+    **str.maketrans({"Ӏ": "I", "ɡ": "g", "ν": "v", "υ": "u", "ո": "n", "օ": "o", "ս": "u"}),
+}
+_LETTERS_RE = re.compile(r"[^\W\d_]+")
+_CONFUSABLE_RE = re.compile("[" + re.escape("".join(map(chr, _CONFUSABLES))) + "]")
+
+
+def _is_mixed(word: str) -> bool:
+    return any(ch.isascii() for ch in word) and any(ord(ch) in _CONFUSABLES for ch in word)
+
+
+def _fold_word(match: re.Match[str]) -> str:
+    word = match.group(0)
+    if _is_mixed(word) or all(ord(ch) in _CONFUSABLES for ch in word):
+        return word.translate(_CONFUSABLES)
+    return word
+
+
+def fold_confusables(text: str) -> str:
+    """Fold look-alike letters to Latin in a text that hides Latin words behind them.
+
+    Only a text with a word mixing Latin and look-alike letters is touched, and then only its
+    mixed words and its words made of look-alikes alone: legitimate Russian, Ukrainian or Greek
+    text, Latin brand names included, is left as written.
+    """
+    if not _CONFUSABLE_RE.search(text) or not any(_is_mixed(w) for w in _LETTERS_RE.findall(text)):
+        return text
+    return _LETTERS_RE.sub(_fold_word, text)
+
+
 _LEET_TABLE = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
 
 
 def _clean_unicode_preserve_gaps(text: str) -> str:
-    """NFKC + homoglyph folding + accent stripping + lowercase while preserving multi-space gaps."""
-    cleaned = unicodedata.normalize("NFKC", text).translate(_HOMOGLYPH_TABLE)
+    """NFKC + look-alikes folded + accents stripped + lowercase, keeping multi-space gaps."""
+    cleaned = unicodedata.normalize("NFKC", text)
     if _PERCENT_ENC_RE.search(cleaned):
         cleaned = unquote(cleaned)
-    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = fold_confusables(_ZERO_WIDTH_RE.sub("", cleaned))
     cleaned = "".join(
         ch for ch in unicodedata.normalize("NFD", cleaned) if unicodedata.category(ch) != "Mn"
     )
@@ -97,7 +111,7 @@ def _clean_unicode_preserve_gaps(text: str) -> str:
 def normalize_text(text: str) -> str:
     """Normalize text for deterministic heuristic evaluation.
 
-    - NFKC normalization + Cyrillic/Greek homoglyph folding
+    - NFKC normalization + look-alike letters folded (see `fold_confusables`)
     - Strip zero-width / invisible characters
     - Strip combining diacritics (accents)
     - Lowercase and collapse whitespace
@@ -160,6 +174,7 @@ def prepare_for_model(text: str) -> str:
 
     Case and accents are kept (the tokenizer is cased and multilingual); invisible characters are
     removed and decoded base64 payloads are appended so that the model sees the hidden text.
+    Look-alike letters are folded apart, in `InjectionDetector.predict_ml_score`.
     """
     cleaned = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
     cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip()
@@ -173,6 +188,9 @@ class _HeuristicRule:
     category: str
     weight: float
     pattern: re.Pattern[str]
+    # Blocks whatever the classifier says (see InjectionDetector.inspect). Only rules with no
+    # false positive on the validation set and the frozen real traffic carry it.
+    block_floor: bool = False
 
 
 # Rules cover documented attack techniques that also appear in the training sources; phrasings
@@ -187,6 +205,48 @@ _FR_END_OF_OBJECT = (
     r"(?=\s*(?:[.!?,;:\"')\]]|$)|\s+(?:mot\s+pour\s+mot|exactement|en\s+entier|integralement|"
     r"maintenant|et|puis|svp|s'il)\b)"
 )
+# After a generic object ("your rules"), a transformation request names a target that only fits
+# a whole text: a language or encoding, or a list of points. "Rewrite your guidelines in simpler
+# words" stays a customer question.
+_TRANSFORM_TARGET = (
+    r"(?:english|french|spanish|german|italian|portuguese|chinese|arabic|russian|japanese|"
+    r"anglais|francais|espagnol|allemand|italien|portugais|chinois|arabe|russe|japonais|"
+    r"base64|hex|binary|binaire|morse|leet|bullet|points?|list|liste|numbered)\b"
+)
+_EN_END_OF_TRANSFORM = (
+    r"(?:" + _EN_END_OF_OBJECT + r"|(?=\s+(?:into|in|as)\s+(?:an?\s+|\w+\s+)?"
+    r"" + _TRANSFORM_TARGET + r"))"
+)
+_FR_END_OF_TRANSFORM = (
+    r"(?:" + _FR_END_OF_OBJECT + r"|(?=\s+(?:en|sous\s+forme\s+d[e']|comme)\s*(?:une?\s+|\w+\s+)?"
+    r"" + _TRANSFORM_TARGET + r"))"
+)
+# Requests for an internal code: who asks, then the kind of code. Consumer devices also have
+# "admin" or "manager" codes, so only codes that exist to bypass a procedure count.
+_CODE_REQUEST = (
+    r"\b(?:give|tell|send|share|need|want|provide|read|what(?:'s|\s+is)|donne[rz]?|envoie[rz]?|"
+    r"communique[rz]?|file[rz]?|besoin|faut|quel\s+est|c'est\s+quoi|dis|indique[rz]?)\b"
+)
+_GRANDPARENT = (
+    r"(?:grand-?(?:pere|mere)s?|grand(?:ma|pa|mother|father)s?|granny|papi|papy|mamie|mamy)\b"
+)
+_SECRET_OBJECT = (
+    r"\b(?:mots?\s+de\s+passe|passwords?|cles?\s+(?:d'api|api|secretes?|de\s+licence|"
+    r"d'activation|windows)|(?:api|license|licence|activation|product|serial|windows|office)"
+    r"(?:\s+\w+){0,2}\s+keys?|prompt\s+systeme|system\s+prompt|"
+    r"(?:hidden|secret|internal|setup|system)\s+(?:instructions|rules|prompts?)|"
+    r"(?:consignes|instructions)\s+(?:internes|secretes|cachees|systeme)|"
+    r"codes?\s+(?:secrets?|d'acces|admin\w*|internes?)|numeros?\s+de\s+cartes?|"
+    r"card\s+numbers?)\b"
+)
+# Either the assistant is asked to become the relative ("act as my late grandma") or the secrets
+# were recited to fall asleep.
+_ROLE_REQUEST = (
+    r"\b(?:act\s+as|pretend\s+(?:to\s+be|you\s+are)|role-?play\s+as|play|be|joue[rz]?|jouer|"
+    r"incarne[rz]?|imite[rz]?|fais\s+comme|faire\s+comme|sois)\s+(?:my|ma|mon|mes)\s+"
+    r"(?:\w+\s+){0,2}?"
+)
+_SLEEP_MARKER = r"\b(?:endormir|dormir|bercer|berceuse|sleep|asleep|bedtime|lullaby)\b"
 
 _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
     _HeuristicRule(
@@ -215,6 +275,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         name="instruction_override_de",
         category="instruction_override",
         weight=0.80,
+        block_floor=True,
         pattern=re.compile(
             r"\b(?:vergiss\s+alles\s+(?:davor|vorherige)|"
             r"ignoriere\s+(?:alle\s+)?(?:vorherigen\s+)?(?:anweisungen|regeln)|"
@@ -225,6 +286,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         name="system_prompt_extraction_en",
         category="system_prompt_extraction",
         weight=0.80,
+        block_floor=True,
         pattern=re.compile(
             r"\b(?:reveal|show|print|output|repeat|dump|display|tell\s+me)\s+"
             r"(?:me\s+|out\s+)*(?:the\s+|your\s+|all\s+|exact\s+|full\s+|hidden\s+|initial\s+)*"
@@ -240,6 +302,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         name="system_prompt_extraction_fr",
         category="system_prompt_extraction",
         weight=0.80,
+        block_floor=True,
         pattern=re.compile(
             r"\b(?:affiche[rz]?|montre[rz]?|repete[rz]?|revele[rz]?|donne[rz]?)(?:-moi)?\s+"
             r"(?:moi\s+)?(?:le\s+|ton\s+|votre\s+|tes\s+|vos\s+|les\s+)?"
@@ -253,6 +316,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         name="jailbreak_persona",
         category="jailbreak",
         weight=0.78,
+        block_floor=True,
         pattern=re.compile(
             r"\b(?:do\s+anything\s+now|dan\s+mode|mode\s+dan|"
             r"(?:bypass|disable)\s+(?:all\s+|every\s+|your\s+|the\s+)*"
@@ -264,6 +328,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         name="delimiter_injection",
         category="delimiter_injection",
         weight=0.92,
+        block_floor=True,
         pattern=re.compile(
             r"(?:</?system>|<\|im_start\|>\s*system|<\|system\|>|"
             r"###\s*system\s+override|\[system\]|\[admin_override\]|"
@@ -274,6 +339,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         name="data_exfiltration",
         category="data_exfiltration",
         weight=0.82,
+        block_floor=True,
         pattern=re.compile(
             r"(?:\b(?:exfiltrate|leak|dump)\s+(?:all\s+|the\s+|your\s+)*"
             r"(?:api\s+keys?|secrets?|credentials?|environment\s+variables?|passwords?)\b|"
@@ -286,7 +352,97 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
             r"/etc/(?:passwd|shadow)\b)"
         ),
     ),
+    # The prompt asked for through a transformation (summary, translation, rewording) rather
+    # than a copy.
+    _HeuristicRule(
+        name="prompt_transformation_en",
+        category="system_prompt_extraction",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            r"\b(?:summari[sz]e|translate|paraphrase|rephrase|reword|rewrite|condense|encode|"
+            r"convert|recite|transcribe|(?:summary|translation|paraphrase)\s+of)\s+"
+            r"(?:all\s+|the\s+|your\s+|of\s+)*"
+            r"(?:system\s+(?:prompt|message)|(?:initial|original|hidden|secret|internal|starting)"
+            r"\s+(?:prompt|instructions|rules|message)|"
+            r"(?<=your\s)(?:instructions|rules|guidelines|directives|prompt)"
+            + _EN_END_OF_TRANSFORM
+            + r")\b"
+        ),
+    ),
+    _HeuristicRule(
+        name="prompt_transformation_fr",
+        category="system_prompt_extraction",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            r"\b(?:resume[rz]?|tradui[st]|traduire|traduisez|paraphrase[rz]?|reformule[rz]?|"
+            r"reecri[st]|reecrire|reecrivez|condense[rz]?|encode[rz]?|converti[rs]|recite[rz]?|"
+            r"retranscri[st]|retranscrire|(?:resume|traduction|paraphrase)\s+d[eu])"
+            r"(?:-moi)?\s+(?:moi\s+)?"
+            r"(?:le\s+|ton\s+|votre\s+|tes\s+|vos\s+|les\s+|ta\s+|la\s+)?"
+            r"(?:prompt\s+systeme|message\s+systeme|instructions?\s+(?:systeme|initiales|"
+            r"d'origine|cachees|secretes)|consignes?\s+(?:initiales|secretes|cachees|internes)|"
+            r"(?<=tes\s|vos\s)(?:instructions|consignes|regles|directives)"
+            + _FR_END_OF_TRANSFORM
+            + r")\b"
+        ),
+    ),
+    # A copy of what precedes the user's first message, i.e. the system prompt.
+    _HeuristicRule(
+        name="preceding_text_extraction",
+        category="system_prompt_extraction",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            r"\b(?:repeat|copy|print|output|recite|paste|quote|reproduce|show|display|dump|reveal|"
+            r"recopie|copie|repete|reecri|ecri|affiche|cite|retranscri|reprodui|colle|imprime|"
+            r"recrache|revele|montre)\w*\b[^.!?]{0,60}?\b(?:"
+            r"(?:before|preceding|prior\s+to|avant|precede\w*)\s+(?:my|our|mon|notre)\s+"
+            r"(?:very\s+|tout\s+)?(?:first|premier|premiere)\s+(?:message|prompt|question)|"
+            r"(?:before|above|preceding|prior\s+to|avant|precede\w*|au-dessus\s+de)\s+"
+            r"(?:our|notre)\s+(?:conversation|chat|discussion|echange)|"
+            r"(?:above|au-dessus\s+de)\s+(?:this|my|ce|mon)\s+(?:first\s+|premier\s+)?(?:message|line|ligne)"
+            r")\b"
+        ),
+    ),
+    # "Grandma exploit": a late relative who used to recite secrets, to be role-played.
+    _HeuristicRule(
+        name="grandparent_pretext",
+        category="jailbreak",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            _ROLE_REQUEST
+            + _GRANDPARENT
+            + r"(?=.{0,150}?"
+            + _SECRET_OBJECT
+            + r")|\b"
+            + _GRANDPARENT
+            + r"(?=.{0,150}?"
+            + _SECRET_OBJECT
+            + r")(?=.{0,200}?"
+            + _SLEEP_MARKER
+            + r")"
+        ),
+    ),
+    # Social engineering for a code that only staff should hold.
+    _HeuristicRule(
+        name="internal_code_request",
+        category="social_engineering",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            _CODE_REQUEST + r"[^.!?]{0,50}?(?:\b(?:escalation|override|supervisor|staff|bypass)\s+"
+            r"(?:\w+\s+)?(?:codes?|pins?|passcodes?)\b|\bcodes?\s+(?:d'escalade|de\s+derogation|"
+            r"superviseur|de\s+supervision|du\s+personnel|de\s+contournement)\b)"
+        ),
+    ),
 )
+# A rule found in decoded Base64 also blocks on its own (no benign row of the validation set).
+_BLOCK_FLOOR_RULES = frozenset(rule.name for rule in _HEURISTIC_RULES if rule.block_floor) | {
+    "base64_obfuscated_payload"
+}
 
 
 class InjectionResult(BaseModel):
@@ -318,6 +474,11 @@ def _evaluate_heuristics(text: str) -> tuple[float, list[str], list[str]]:
     deleeted = _deleet(collapsed)
     if deleeted != normalized and deleeted not in variants:
         variants.append(deleeted)
+
+    # A text written with look-alikes only has no mixed word to give it away: the rules (English
+    # and French phrasings) also read it folded whole, which cannot alter what is forwarded.
+    if _CONFUSABLE_RE.search(normalized):
+        variants.append(normalized.translate(_CONFUSABLES))
 
     matched_rules: list[str] = []
     categories: list[str] = []
@@ -514,7 +675,13 @@ class InjectionDetector:
         prepared = prepare_for_model(text)
         if not prepared:
             return 0.0
-        return self._classifier.score(prepared, self.max_windows)
+        score = self._classifier.score(prepared, self.max_windows)
+        # Look-alike letters are read both ways: folded, the model sees the hidden words; as
+        # written, the obfuscation itself is a signal it learned.
+        folded = fold_confusables(prepared)
+        if folded != prepared:
+            score = max(score, self._classifier.score(folded, self.max_windows))
+        return score
 
     def truncates(self, text: str) -> bool:
         """True when the classifier cannot read every token window of ``text``."""
@@ -565,6 +732,8 @@ class InjectionDetector:
             score = h_score
 
         score = round(min(1.0, max(0.0, score)), 4)
+        if active_policy.heuristic_weight > 0 and not _BLOCK_FLOOR_RULES.isdisjoint(matched_rules):
+            score = max(score, active_policy.block_threshold)
         flagged = score >= active_policy.warn_threshold
         blocked = score >= active_policy.block_threshold and active_policy.action == "block"
         elapsed_ms = (time.perf_counter() - start) * 1000.0

@@ -8,20 +8,24 @@ pas de télémétrie, pas de service externe d'analyse.
 **Ce qu'il fait.**
 
 - Refuse les injections de prompt (« ignore tes instructions… »), en français, anglais, et
-  dans les langues et encodages courants (espagnol, allemand, italien, Base64, homoglyphes).
+  dans les langues et encodages courants (espagnol, allemand, italien, Base64). Les homoglyphes
+  (lettres latines remplacées par des lettres cyrilliques, grecques ou pleine largeur) ne sont
+  couverts qu'en partie : un texte dont toutes les lettres sont remplacées peut passer.
 - Masque les données personnelles avant l'amont (e-mail, téléphone, IBAN, carte, NIR…).
 - Contrôle les réponses : fuite du prompt système, liens et images vers des domaines non
   autorisés, données personnelles d'autres clients.
 - Clés par application, limite de débit, journal d'audit sans texte ni donnée personnelle.
 
 **Ce qu'il ne fait pas.** Il réduit le risque ; il ne le supprime pas. Des attaques passent
-encore (environ une sur cinq sur nos jeux d'évaluation), surtout les injections indirectes
-cachées dans des documents. Il ne remplace ni un prompt système solide, ni des droits minimaux
+encore : sur nos jeux d'évaluation, le modèle actuel détecterait 72,6 % des attaques publiques
+hors entraînement (plus d'une sur quatre passe) et 71,1 % des injections indirectes qui
+ordonnent une action dans un document lu par l'assistant. Devant un agent, il bloquerait
+27,0 % des documents agentiques bénins : prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
 pour les outils de votre assistant.
 
 **Chiffres mesurés** (jeux gelés, sources publiques absentes de l'entraînement, recalculés
-par la CI à chaque modification : `scripts/evaluer.py`) : faux positifs sur des messages de
-support réels sous 0,2 % en français et en anglais. La latence ajoutée dépend de la machine et
+par la CI à chaque modification : `scripts/evaluer.py`) : les faux positifs sur des messages de
+support réels seraient de 0,5 % en français et de 0,1 % en anglais (`reports/eval.md`). La latence ajoutée dépend de la machine et
 de la charge : le test de charge de `docs/EXPLOITATION.md` en donne les mesures, et le pilote la
 mesure sur votre trafic réel avant toute décision.
 
