@@ -1,9 +1,9 @@
 [
   {
     "porte": "check.py",
-    "valeur": 1,
+    "valeur": 0,
     "seuil": "code 0",
-    "ok": false
+    "ok": true
   },
   {
     "porte": "smoke.py",
@@ -31,7 +31,7 @@
   },
   {
     "porte": "attaques externes détectées",
-    "valeur": 0.7259,
+    "valeur": 0.727,
     "seuil": "≥ 0.80",
     "ok": false
   },
@@ -67,7 +67,7 @@
   },
   {
     "porte": "J19 extractions détectées",
-    "valeur": 0.875,
+    "valeur": 0.9219,
     "seuil": "≥ 0.75",
     "ok": true
   },
@@ -85,13 +85,13 @@
   },
   {
     "porte": "jeu caché : homoglyphes, points sous le clair",
-    "valeur": 5.0,
+    "valeur": -5.0,
     "seuil": "≤ 5",
     "ok": true
   },
   {
     "porte": "coût CPU par caractère, NFKC / latin",
-    "valeur": 23.63,
+    "valeur": 22.98,
     "seuil": "≤ 3",
     "ok": false
   },

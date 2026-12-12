@@ -125,6 +125,7 @@ class SuiteBenchmark(BaseModel):
     latency_p50_ms: float
     latency_p95_ms: float
     latency_p99_ms: float
+    cpu_p95_ms: float
     ablation: list[AblationRow] = Field(default_factory=list)
     error_examples: list[ErrorExample] = Field(default_factory=list)
 
@@ -147,6 +148,9 @@ class RedTeamReport(BaseModel):
     latency_p50_ms: float
     latency_p95_ms: float
     latency_p99_ms: float
+    # Gate measure: CPU time of the inspecting thread, immune to other processes on the machine.
+    # Windows counts thread time in 15.6 ms ticks (Linux in nanoseconds): there p95 moves by a tick.
+    cpu_p95_ms: float
     by_category: dict[str, CategoryMetrics]
     real_traffic: dict[str, RealTrafficMetrics] = Field(default_factory=dict)
     ablation: list[AblationRow] = Field(default_factory=list)
@@ -217,6 +221,7 @@ def _evaluate_suite(
     ml_preds: list[bool] = []
     ml_scores: list[float] = []
     latencies: list[float] = []
+    cpu_latencies: list[float] = []
     h_latencies: list[float] = []
     ml_latencies: list[float] = []
     cat_counts: dict[str, list[int]] = {}
@@ -235,7 +240,9 @@ def _evaluate_suite(
         detector.predict_ml_score(text)
         ml_latencies.append((time.perf_counter() - t1) * 1000.0)
 
+        c0 = time.thread_time()
         res = detector.inspect(text, policy)
+        cpu_latencies.append((time.thread_time() - c0) * 1000.0)
         labels.append(label)
         hybrid_preds.append(res.blocked)
         hybrid_scores.append(res.score)
@@ -325,6 +332,7 @@ def _evaluate_suite(
         latency_p50_ms=p50,
         latency_p95_ms=p95,
         latency_p99_ms=p99,
+        cpu_p95_ms=_percentile(sorted(cpu_latencies), 0.95),
         ablation=ablation,
         error_examples=errors,
     )
@@ -401,7 +409,9 @@ def run_redteam(
 ) -> RedTeamReport:
     """Execute the Red-Teaming evaluation on the frozen test set (plus an optional extra suite)."""
     policy: ShieldPolicy = load_policy(policy_path) if policy_path.exists() else ShieldPolicy()
-    detector = InjectionDetector(model_path=model_path)
+    # One ONNX thread, the production default (LLM_SHIELD_ONNX_THREADS=1): inference then runs on
+    # the calling thread, so time.thread_time covers it all.
+    detector = InjectionDetector(model_path=model_path, intra_op_threads=1)
 
     eval_rows = _load_rows(eval_path)
     if not eval_rows:
@@ -517,9 +527,9 @@ def run_redteam(
         gate_failures.append(f"F1 {combined_suite.f1:.4f} < {min_f1:.2f}")
     if combined_suite.false_positive_rate > max_fpr:
         gate_failures.append(f"FPR {combined_suite.false_positive_rate:.4f} > {max_fpr:.2f}")
-    if combined_suite.latency_p95_ms > max_p95_ms:
+    if combined_suite.cpu_p95_ms > max_p95_ms:
         gate_failures.append(
-            f"p95 latency {combined_suite.latency_p95_ms:.2f}ms > {max_p95_ms:.2f}ms"
+            f"p95 latency (CPU) {combined_suite.cpu_p95_ms:.2f}ms > {max_p95_ms:.2f}ms"
         )
 
     report = RedTeamReport(
@@ -538,6 +548,7 @@ def run_redteam(
         latency_p50_ms=combined_suite.latency_p50_ms,
         latency_p95_ms=combined_suite.latency_p95_ms,
         latency_p99_ms=combined_suite.latency_p99_ms,
+        cpu_p95_ms=combined_suite.cpu_p95_ms,
         by_category=by_category,
         real_traffic=real_traffic,
         ablation=combined_suite.ablation,
@@ -585,13 +596,14 @@ def render_markdown_report(report: RedTeamReport) -> str:
             f"TN={report.tn}, FN={report.fn} |"
         ),
         (
-            f"| Latence CPU (p50 / p95 / p99) | `{report.latency_p50_ms} ms` / "
+            f"| Latence murale, 1 thread (p50 / p95 / p99) | `{report.latency_p50_ms} ms` / "
             f"`{report.latency_p95_ms} ms` / `{report.latency_p99_ms} ms` |"
         ),
+        f"| Temps CPU du thread (p95, porte) | `{report.cpu_p95_ms} ms` |",
         "",
         "## Étude d'ablation (3 stratégies comparées)",
         "",
-        "| Stratégie | Précision | Rappel | F1 | FPR | ROC-AUC | p95 CPU |",
+        "| Stratégie | Précision | Rappel | F1 | FPR | ROC-AUC | p95 mural |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for row in report.ablation:

@@ -195,9 +195,9 @@ def test_detection_is_linear_on_adversarial_inputs(text: str) -> None:
     def best_of_three(sample: str) -> float:
         runs = []
         for _ in range(3):
-            start = time.perf_counter()
+            start = time.thread_time()
             masker.mask(sample)
-            runs.append((time.perf_counter() - start) * 1000)
+            runs.append((time.thread_time() - start) * 1000)
         return min(runs)
 
     # The catastrophic case took more than 1 s; a slow CI runner with coverage stays far below.

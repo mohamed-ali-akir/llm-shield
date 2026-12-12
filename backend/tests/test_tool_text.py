@@ -123,7 +123,9 @@ def test_worst_case_cost_is_bounded(tmp_path: Path) -> None:
     cfg = Settings()
     if not cfg.model_path.exists():
         pytest.skip("modèle ONNX absent")
-    detector = InjectionDetector(model_path=cfg.model_path, meta_path=cfg.model_meta_path)
+    detector = InjectionDetector(
+        model_path=cfg.model_path, meta_path=cfg.model_meta_path, intra_op_threads=1
+    )
     policy = ShieldPolicy()
     engine = FirewallEngine(policy, detector, OutputGuard(), AuditStore(tmp_path / "a.db"))
     rows: list[dict[str, object]] = []
@@ -133,12 +135,12 @@ def test_worst_case_cost_is_bounded(tmp_path: Path) -> None:
             {"id": i, "comment": f"Le client {i} signale un retard de livraison de {i % 9} jours"}
         )
     messages = [ChatMessage.model_validate(m) for m in tool_turn(json.dumps(rows))]
-    start = time.perf_counter()
+    start = time.thread_time()
     ctx = engine.inspect_messages(messages, "/v1/chat/completions", "demo")
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
     assert not ctx.summary.blocked
     assert ctx.inspected_chars > 0.6 * policy.limits.max_prompt_chars  # nothing skipped
-    assert elapsed < 10.0  # 1.9 s on a loaded development machine: a bound, not a benchmark
+    assert elapsed < 10.0  # CPU time of this thread, one ONNX thread: a bound, not a benchmark
 
 
 @pytest.mark.parametrize(
