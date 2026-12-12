@@ -131,8 +131,15 @@ def test_audit_mode_counts_would_block_in_prometheus(tmp_path: Path) -> None:
     )
 
 
+def _allow_only(client: TestClient, tools: list[str]) -> TestClient:
+    # An empty allowlist allows every tool (J24): the refusal needs a listed one.
+    policy = client.app.state.engine.policy  # type: ignore[attr-defined]
+    policy.limits.allowed_tools = tools
+    return client
+
+
 def test_tool_inspect_respects_audit_mode(tmp_path: Path) -> None:
-    client = _client(tmp_path, "ok")
+    client = _allow_only(_client(tmp_path, "ok"), ["lire_commande"])
     resp = client.post(
         "/api/v1/tools/inspect", json={"tool_name": "drop_database", "arguments": {}}
     )
@@ -142,7 +149,7 @@ def test_tool_inspect_respects_audit_mode(tmp_path: Path) -> None:
     assert [e["endpoint"] for e in marked] == ["/api/v1/tools/inspect"]
     assert marked[0]["decision"] == "log"
 
-    enforce = _client(tmp_path / "enforce", "ok", mode="enforce")
+    enforce = _allow_only(_client(tmp_path / "enforce", "ok", mode="enforce"), ["lire_commande"])
     denied = enforce.post(
         "/api/v1/tools/inspect", json={"tool_name": "drop_database", "arguments": {}}
     )

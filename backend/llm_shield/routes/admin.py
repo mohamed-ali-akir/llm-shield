@@ -13,7 +13,12 @@ from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.firewall import FirewallEngine
 from llm_shield.metrics import ShieldMetrics
-from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
+from llm_shield.policy import (
+    ShieldPolicy,
+    load_policy,
+    production_choices_error,
+    with_leading_system,
+)
 from llm_shield.storage.audit import AuditEvent, AuditStats, AuditStore, Decision
 from llm_shield.workers import WorkerCheck
 
@@ -56,7 +61,9 @@ def build_admin_router(
         if not cfg.policy_path.exists():
             raise HTTPException(status_code=404, detail="Policy file not found")
         try:
-            reloaded = await asyncio.to_thread(load_policy, cfg.policy_path)
+            reloaded = await asyncio.to_thread(
+                lambda: with_leading_system(load_policy(cfg.policy_path), cfg.leading_system_policy)
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid policy file: {exc}") from exc
         if cfg.env == "production" and (error := production_choices_error(reloaded)):

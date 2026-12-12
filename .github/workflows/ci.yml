@@ -63,11 +63,13 @@ jobs:
           LLM_SHIELD_API_KEY: ci-proxy-key
           LLM_SHIELD_ADMIN_API_KEY: ci-admin-key
           LLM_SHIELD_IP_HASH_SALT: ci-salt-0123456789abcdef
+          LLM_SHIELD_LEADING_SYSTEM_POLICY: trusted
         run: |
           docker compose config -q
           docker run -d --name shield-ci -p 127.0.0.1:8001:8000 \
             -e LLM_SHIELD_ENV=production -e LLM_SHIELD_PROVIDER \
             -e LLM_SHIELD_API_KEY -e LLM_SHIELD_ADMIN_API_KEY -e LLM_SHIELD_IP_HASH_SALT \
+            -e LLM_SHIELD_LEADING_SYSTEM_POLICY \
             -v shield-ci-data:/app/data --read-only --tmpfs /tmp llm-shield:ci
           for _ in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8001/health; then exit 0; fi
@@ -84,6 +86,7 @@ jobs:
           LLM_SHIELD_API_KEY: ci-compose-proxy-key
           LLM_SHIELD_ADMIN_API_KEY: ci-compose-admin-key
           LLM_SHIELD_IP_HASH_SALT: ci-compose-salt-0123456789abcdef
+          LLM_SHIELD_LEADING_SYSTEM_POLICY: trusted
         run: |
           .venv/bin/python -m uvicorn scripts.fake_upstream:app --host 0.0.0.0 --port 9100 \
             > fake-upstream.log 2>&1 &

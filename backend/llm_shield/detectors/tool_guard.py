@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from llm_shield.detectors.injection import InjectionDetector
-from llm_shield.detectors.output_guard import OutputGuard
+from llm_shield.detectors.output_guard import OutputGuard, sanitize_links
 from llm_shield.detectors.pii import PIIMasker, detect_pii
 from llm_shield.policy import OutputPolicy, ShieldPolicy
 
@@ -85,6 +85,23 @@ def tool_argument_pii(
     return masked, reasons, blocked
 
 
+TOOL_URL_REASON = "tool_argument_url_not_allowed"
+
+
+def foreign_argument_url(value: Any, output: OutputPolicy) -> bool:
+    """True when a decoded string of `value` holds a URL to a host outside `allowed_domains`.
+
+    Same detection as the links of a response (`sanitize_links`), nested URLs included when
+    `block_nested_urls` is set. Off when the output policy or `tool_argument_urls` is off.
+    """
+    if not output.enabled or output.tool_argument_urls == "allow":
+        return False
+    text = argument_text(value)
+    return (
+        bool(text) and sanitize_links(text, output.allowed_domains, output.block_nested_urls)[1] > 0
+    )
+
+
 class ToolCallDecision(BaseModel):
     """Decision for a single LLM tool call.
 
@@ -122,7 +139,8 @@ class ToolCallGuard:
         active_policy = policy or ShieldPolicy()
         reasons: list[str] = []
 
-        if tool_name not in self._allowed_tools:
+        # Empty allowlist: every tool, as on the proxy (`limits.allowed_tools`).
+        if self._allowed_tools and tool_name not in self._allowed_tools:
             reasons.append(f"tool_not_allowed:{tool_name}")
 
         serialized = arguments if isinstance(arguments, str) else json.dumps(arguments)
@@ -137,13 +155,19 @@ class ToolCallGuard:
         if checked.blocked:
             reasons += checked.reasons
         notes: list[str] = []
+        if foreign_argument_url(parsed, output):
+            if output.tool_argument_urls == "block":
+                reasons.append(TOOL_URL_REASON)
+            else:
+                notes.append(TOOL_URL_REASON)
         safe: Any = arguments
         if output.enabled and active_policy.pii.enabled:
             # No request here: every value is someone else's.
             masker = PIIMasker().for_output(output.output_pii_actions(), output.pii_allowlist)
-            masked, notes, pii_blocked = tool_argument_pii(parsed, masker, output)
+            masked, pii_notes, pii_blocked = tool_argument_pii(parsed, masker, output)
+            notes += pii_notes
             if pii_blocked:
-                reasons += [f"tool_argument_pii:{note.split(':', 1)[1]}" for note in notes]
+                reasons += [f"tool_argument_pii:{note.split(':', 1)[1]}" for note in pii_notes]
             if masked != parsed:
                 safe = json.dumps(masked, ensure_ascii=False) if parsed is not arguments else masked
 

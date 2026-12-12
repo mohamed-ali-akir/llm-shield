@@ -19,7 +19,13 @@ from typing import Any, Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from llm_shield.metrics import ShieldMetrics
-from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
+from llm_shield.policy import (
+    LeadingSystemPolicy,
+    ShieldPolicy,
+    load_policy,
+    production_choices_error,
+    with_leading_system,
+)
 
 logger = logging.getLogger("llm_shield.policy")
 
@@ -50,7 +56,10 @@ class PolicyWatcher:
         clock: Callable[[], float] = time.monotonic,
         metrics: ShieldMetrics | None = None,
         require_choices: bool = False,
+        leading_system: LeadingSystemPolicy | None = None,
     ) -> None:
+        # Choice imposed by the environment (LLM_SHIELD_LEADING_SYSTEM_POLICY), kept on reload.
+        self._leading_system = leading_system
         # Production: a new policy that leaves a required choice unset is refused like an
         # invalid one (the running policy stays).
         self._require_choices = require_choices
@@ -86,7 +95,9 @@ class PolicyWatcher:
                 )
                 return False
             try:
-                policy = await asyncio.to_thread(load_policy, self._path)
+                policy = await asyncio.to_thread(
+                    lambda: with_leading_system(load_policy(self._path), self._leading_system)
+                )
                 if self._require_choices and (error := production_choices_error(policy)):
                     raise ValueError(error)
             except OSError as exc:

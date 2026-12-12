@@ -21,6 +21,14 @@ services:
       LLM_SHIELD_REDIS_URL: "${LLM_SHIELD_REDIS_URL:-}"
       LLM_SHIELD_ADMIN_API_KEY: "${LLM_SHIELD_ADMIN_API_KEY:?définir LLM_SHIELD_ADMIN_API_KEY (clé admin, distincte)}"
       LLM_SHIELD_IP_HASH_SALT: "${LLM_SHIELD_IP_HASH_SALT:?définir LLM_SHIELD_IP_HASH_SALT (32 caractères aléatoires)}"
+      # Choix explicite du prompt système de tête (docs/EXPLOITATION.md, « Choix obligatoires en
+      # production ») : pinned si le client construit l'historique, trusted si votre serveur
+      # écrit seul le prompt système. Remplace limits.leading_system_policy du fichier.
+      LLM_SHIELD_LEADING_SYSTEM_POLICY: "${LLM_SHIELD_LEADING_SYSTEM_POLICY:?choisir LLM_SHIELD_LEADING_SYSTEM_POLICY (pinned ou trusted)}"
+      # Adresse du proxy inverse dont uvicorn croit X-Forwarded-For (IP du client pour le rate
+      # limit et l'audit). 127.0.0.1 = aucun proxy de confiance. Jamais * si le port est
+      # joignable sans passer par le proxy (docs/EXPLOITATION.md, « Derrière un proxy inverse »).
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
       LLM_SHIELD_CORS_ORIGINS: "${LLM_SHIELD_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
       # Threads ONNX par worker : 1 pour cpus: 1.0 (à relever avec le quota CPU).
       LLM_SHIELD_ONNX_THREADS: "${LLM_SHIELD_ONNX_THREADS:-1}"

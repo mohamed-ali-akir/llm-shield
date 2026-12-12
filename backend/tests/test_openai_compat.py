@@ -233,7 +233,9 @@ def test_model_is_required(tmp_path: Path) -> None:
     resp = _client(tmp_path, FakeUpstream()).post(
         "/v1/chat/completions", json={"messages": [_user("Bonjour")]}
     )
-    assert resp.status_code == 422
+    # OpenAI format (J24): 400 invalid_request_error naming the field.
+    assert resp.status_code == 400
+    assert resp.json()["error"]["param"] == "model"
 
 
 def test_unknown_fields_are_relayed_and_messages_replaced(tmp_path: Path) -> None:

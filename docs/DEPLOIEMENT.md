@@ -38,6 +38,8 @@ Renseigner dans `.env` :
 | `LLM_SHIELD_ADMIN_API_KEY` | deuxième valeur : clé admin, à ne jamais donner à l'application |
 | `LLM_SHIELD_METRICS_API_KEY` | facultative : clé de lecture seule de `/metrics` pour Prometheus, distincte des autres |
 | `LLM_SHIELD_IP_HASH_SALT` | troisième valeur : sel de hachage des IP, à garder secret |
+| `LLM_SHIELD_LEADING_SYSTEM_POLICY` | `pinned` si le navigateur ou un tiers construit l'historique, `trusted` si votre serveur écrit seul le prompt système ; exigée par `docker-compose.yml` ([EXPLOITATION.md](EXPLOITATION.md#choix-obligatoires-en-production)) |
+| `FORWARDED_ALLOW_IPS` | facultative : adresse du proxy inverse dont l'en-tête `X-Forwarded-For` est cru ([EXPLOITATION.md](EXPLOITATION.md#derrière-un-proxy-inverse-ip-du-client)) |
 
 Puis, dans `config/policy.yaml` :
 

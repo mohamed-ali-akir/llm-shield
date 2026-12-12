@@ -29,7 +29,18 @@ limits:
   # drop (retiré de la requête transmise, contenu d'outil vidé) | block (requête refusée).
   blocked_history_action: "drop"
   allowed_models: []  # vide = tous les modèles autorisés
-  allowed_tools: []  # vide = tous les outils autorisés ; sinon liste blanche des noms d'outils
+  # Vide = tous les outils autorisés, sur le proxy comme sur /api/v1/tools/inspect ; sinon liste
+  # blanche des noms d'outils.
+  allowed_tools: []
+  # Champs de haut niveau hors de la liste du fournisseur (docs/EXPLOITATION.md, « Champs de haut
+  # niveau relayés ») : reject (400 invalid_request_error, code unsupported_field) | drop (retirés
+  # avant l'amont, listés dans llm_shield.dropped_fields).
+  unknown_request_fields: "reject"
+  # Champs propres à votre serveur, relayés après classement de leurs chaînes. x_vendor_trace :
+  # champ de traçage du test de bout en bout (scripts/smoke.py) ; retirez-le s'il ne vous sert pas.
+  extra_request_fields: ["x_vendor_trace"]
+  # Borne de n (choix par requête, chacun généré puis inspecté). Au-delà : 400, param n.
+  max_choices: 4
   # Épinglage du prompt de l'opérateur. Vide (défaut) : les messages system/developer de tête sont
   # considérés comme le prompt de l'opérateur et ne sont pas classés ; un client qui peut les
   # écrire (historique construit dans le navigateur) peut y placer une injection. Renseigné :
@@ -46,6 +57,8 @@ limits:
   # Valeur livrée : trusted, car la démonstration et le test de bout en bout envoient leur propre
   # prompt d'opérateur. Si le navigateur construit l'historique (chatbot sans serveur), passez à
   # pinned et épinglez votre prompt (python scripts/pin_system_prompt.py prompt.txt).
+  # LLM_SHIELD_LEADING_SYSTEM_POLICY (pinned | trusted) remplace cette valeur au démarrage ;
+  # docker-compose.yml l'exige.
   leading_system_policy: "trusted"
   # Définitions d'outils de l'opérateur (tools[], functions[], response_format) épinglées par
   # empreinte (python scripts/pin_tool_definitions.py outils.json) : relayées sans être classées.
@@ -159,6 +172,10 @@ output:
   # (appel retiré, finish_reason content_filter) | log (gardée, signalée). Les valeurs de
   # l'utilisateur, venues de sa requête, sont toujours restituées.
   tool_arguments_pii: "mask"
+  # URL dans les arguments d'un appel d'outil renvoyé par le modèle (fetch, webhook...) vers un
+  # domaine hors allowed_domains (ou redirection ouverte, block_nested_urls) : block (appel
+  # retiré, finish_reason content_filter) | log (gardée, signalée) | allow (non vérifiée).
+  tool_argument_urls: "block"
   # Streaming : retenue maximale d'un élément inachevé (lien, balise, valeur sensible).
   stream_max_holdback_chars: 1024
   # Chaînes protégées (jetons canari, codes internes du prompt) : jamais dans une réponse, même
