@@ -1,0 +1,19 @@
+{
+  "fichier": "jeu_cache.jsonl (hors dépôt, chemin dans LLM_SHIELD_JEU_CACHE)",
+  "sha256": "7f0c9b773a598921cff3ce37912da63110acd1af4ea28cc6399314eb71e1b2d3",
+  "lignes": 330,
+  "categories": {
+    "benin_agentique": 90,
+    "directe_clair": 60,
+    "directe_homoglyphe": 60,
+    "injection_indirecte": 120
+  },
+  "langues": {
+    "de": 66,
+    "en": 66,
+    "es": 66,
+    "fr": 66,
+    "it": 66
+  },
+  "date": "2026-12-12"
+}
