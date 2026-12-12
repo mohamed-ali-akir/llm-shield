@@ -1,97 +1,79 @@
 {
   "training": {
-    "base_model": "intfloat/multilingual-e5-small",
-    "max_length": 256,
-    "target_fpr": 0.01,
-    "train_rows": 40461,
-    "validation_rows": 5543,
-    "hyperparameters": {
-      "epochs": 3,
-      "lr": 3e-05,
-      "batch_size": 32,
-      "seed": 42,
-      "class_weights": [
-        1.0,
-        2.175090789794922
-      ]
-    },
-    "history": [
+    "averaged_from": [
+      "models\\work\\v5g",
+      "models\\work\\v5i"
+    ],
+    "sources_selected": [
       {
         "epoch": 1,
-        "train_loss": 0.21566247639868394,
-        "seconds": 143.0,
-        "threshold": 0.6844749450683595,
-        "recall": 0.8829465186680121,
-        "precision": 0.9510869565217391,
-        "fpr": 0.009885764499121265,
-        "roc_auc": 0.9851383231154202
+        "train_loss": 0.05589344286963135,
+        "seconds": 184.4,
+        "threshold": 0.4706605970859528,
+        "recall": 0.9404255319148936,
+        "precision": 0.9626633478531424,
+        "fpr": 0.00997506234413965,
+        "roc_auc": 0.9924217318911435
       },
       {
-        "epoch": 2,
-        "train_loss": 0.05317427167510651,
-        "seconds": 143.4,
-        "threshold": 0.1250119507312775,
-        "recall": 0.9041372351160444,
-        "precision": 0.9521785334750266,
-        "fpr": 0.009885764499121265,
-        "roc_auc": 0.9891691080887921
-      },
-      {
-        "epoch": 3,
-        "train_loss": 0.027872869462371167,
-        "seconds": 143.6,
-        "threshold": 0.15052762627601626,
-        "recall": 0.9132189707366297,
-        "precision": 0.9526315789473684,
-        "fpr": 0.009885764499121265,
-        "roc_auc": 0.9859686209275395
+        "epoch": 1,
+        "train_loss": 0.05475061227676462,
+        "seconds": 185.0,
+        "threshold": 0.09739039838314058,
+        "recall": 0.9495440729483283,
+        "precision": 0.9630086313193588,
+        "fpr": 0.00997506234413965,
+        "roc_auc": 0.992426330324139
       }
     ],
+    "init": "models/work/v4c",
+    "data": "data\\v5",
+    "max_length": 256,
+    "target_fpr": 0.01,
+    "validation_rows": 7660,
     "selected": {
-      "epoch": 3,
-      "train_loss": 0.027872869462371167,
-      "seconds": 143.6,
-      "threshold": 0.15052762627601626,
-      "recall": 0.9132189707366297,
-      "precision": 0.9526315789473684,
-      "fpr": 0.009885764499121265,
-      "roc_auc": 0.9859686209275395
+      "epoch": 1,
+      "threshold": 0.11992251873016359,
+      "recall": 0.948936170212766,
+      "precision": 0.9629858112276373,
+      "fpr": 0.00997506234413965,
+      "roc_auc": 0.9926188581231824
     }
   },
-  "threshold_from_validation": 0.15052762627601626,
+  "threshold_from_validation": 0.11992251873016359,
   "parity": {
-    "rows": 5292,
-    "decision_agreement_min": 0.99849,
+    "rows": 7409,
+    "decision_agreement_min": 0.99757,
     "decision_agreement_at": {
-      "0.1": 0.99868,
-      "0.150528": 0.99906,
-      "0.3": 0.99849,
-      "0.5": 0.99906,
-      "0.7": 0.99906,
-      "0.9": 0.99924,
-      "0.95": 0.99906,
-      "0.99": 0.99887
+      "0.1": 0.99757,
+      "0.119923": 0.99852,
+      "0.3": 0.99919,
+      "0.5": 0.99892,
+      "0.7": 0.99933,
+      "0.9": 0.99973,
+      "0.95": 0.99892,
+      "0.99": 0.9996
     },
-    "max_abs_score_gap": 0.57644,
-    "mean_abs_score_gap": 0.00107,
-    "p99_abs_score_gap": 0.01219,
-    "rows_with_gap_above_0_1": 18
+    "max_abs_score_gap": 0.60814,
+    "mean_abs_score_gap": 0.00091,
+    "p99_abs_score_gap": 0.0171,
+    "rows_with_gap_above_0_1": 16
   },
   "latency_cpu_1_thread": {
     "court": {
       "tokens": 13,
-      "p50_ms": 5.95,
-      "p95_ms": 6.75
+      "p50_ms": 5.74,
+      "p95_ms": 6.82
     },
     "256_tokens": {
       "tokens": 256,
-      "p50_ms": 76.6,
-      "p95_ms": 81.43
+      "p50_ms": 75.94,
+      "p95_ms": 78.53
     }
   },
   "files": {
     "injection_e5.onnx": {
-      "sha256": "5849b80a6b1273c993b1661f8d1b14bb3fb680abfb42f77308cb465c153d4bf7",
+      "sha256": "f3fcdd68db70357cbe0ac750d4bf1895b22f97c942665ee2db61baa17612c980",
       "bytes": 160762667
     },
     "injection_e5.tokenizer.json": {

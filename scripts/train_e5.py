@@ -4,13 +4,19 @@ Reads data/j3/train.jsonl and data/j3/validation.jsonl (scripts/build_dataset.py
 checkpoint with the best validation recall at FPR <= 1 %, and picks the decision threshold on the
 validation set only. The frozen test set is never read here.
 
+``--init`` starts from another checkpoint than the base model (v5: the fp32 v4 checkpoint, further
+trained on data/v5 from scripts/build_j25_data.py). Training uses the GPU when there is one and at
+most half of the CPU cores.
+
 Usage (training venv): python scripts/train_e5.py [--epochs 3] [--out models/work/e5-ft]
+    [--init models/work/v4c] [--data data/v5] [--lr 3e-5]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -121,11 +127,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--init", default=BASE_MODEL, help="checkpoint de départ")
     parser.add_argument(
         "--device", default=None, help="cuda ou cpu (défaut : cuda si dispo)"
     )
     args = parser.parse_args(argv)
 
+    torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -142,7 +150,7 @@ def main(argv: list[str]) -> int:
 
     tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
     model = AutoModelForSequenceClassification.from_pretrained(
-        BASE_MODEL, num_labels=2
+        args.init, num_labels=2
     ).to(device)
 
     def collate(batch: list[tuple[str, int]]) -> dict[str, torch.Tensor]:
@@ -230,6 +238,8 @@ def main(argv: list[str]) -> int:
         json.dumps(
             {
                 "base_model": BASE_MODEL,
+                "init": str(args.init),
+                "data": str(args.data),
                 "max_length": MAX_LENGTH,
                 "target_fpr": TARGET_FPR,
                 "train_rows": len(train),

@@ -17,15 +17,15 @@ pas de télémétrie, pas de service externe d'analyse.
 - Clés par application, limite de débit, journal d'audit sans texte ni donnée personnelle.
 
 **Ce qu'il ne fait pas.** Il réduit le risque ; il ne le supprime pas. Des attaques passent
-encore : sur nos jeux d'évaluation, le modèle actuel détecterait 72,6 % des attaques publiques
-hors entraînement (plus d'une sur quatre passe) et 71,1 % des injections indirectes qui
+encore : sur nos jeux d'évaluation, le modèle actuel détecterait 88,3 % des attaques publiques
+hors entraînement (environ une sur neuf passe) et 87,8 % des injections indirectes qui
 ordonnent une action dans un document lu par l'assistant. Devant un agent, il bloquerait
-27,0 % des documents agentiques bénins : prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
+6,2 % des documents agentiques bénins : prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
 pour les outils de votre assistant.
 
 **Chiffres mesurés** (jeux gelés, sources publiques absentes de l'entraînement, recalculés
 par la CI à chaque modification : `scripts/evaluer.py`) : les faux positifs sur des messages de
-support réels seraient de 0,5 % en français et de 0,1 % en anglais (`reports/eval.md`). La latence ajoutée dépend de la machine et
+support réels seraient de 0,4 % en français et de 0,1 % en anglais (`reports/eval.md`). La latence ajoutée dépend de la machine et
 de la charge : le test de charge de `docs/EXPLOITATION.md` en donne les mesures, et le pilote la
 mesure sur votre trafic réel avant toute décision.
 

@@ -33,7 +33,9 @@ from llm_shield.detectors.injection import (
 
 TARGET_FPR = 0.01
 WARN_FPR = 0.03
-HEURISTIC_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
+# No 0.0: a zero weight also turns off the block-floor rules (InjectionDetector.inspect), which
+# cover encodings and direct extraction requests that the validation set barely contains.
+HEURISTIC_WEIGHTS = (0.25, 0.5, 0.75, 1.0)
 
 
 def threshold_for_fpr(labels: np.ndarray, scores: np.ndarray, target: float) -> float:
