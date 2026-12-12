@@ -64,7 +64,7 @@ docker compose up --build -d
 curl -s http://localhost:8000/health   # {"status": "ok"} ; détails (version, politique, modèle) : GET /api/v1/health/details avec la clé admin
 ```
 
-L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel, sans modèle valide, ou sans deux choix explicites dans `config/policy.yaml` : `limits.leading_system_policy` (`trusted` si votre serveur écrit le prompt système, `pinned` si le client construit l'historique) et `output.third_party_contact_pii` (`mask` si le modèle voit des données clients). Le fichier livré fait ces choix (`trusted`, `mask`) ; relisez-les avant de déployer ([docs/EXPLOITATION.md](docs/EXPLOITATION.md#choix-obligatoires-en-production)). Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
+L'image télécharge le modèle à la construction et vérifie ses SHA-256. En production, le service refuse de démarrer sans clés, sans sel, sans modèle valide, ou sans deux choix explicites dans `config/policy.yaml` : `limits.leading_system_policy` (`trusted` si votre serveur écrit le prompt système, `pinned` si le client construit l'historique) et `output.third_party_contact_pii` (`mask` si le modèle voit des données clients). Le fichier livré fait ces choix (`trusted`, `mask`) ; relisez-les avant de déployer. `docker-compose.yml` exige en plus `LLM_SHIELD_LEADING_SYSTEM_POLICY` (`pinned` ou `trusted`), qui remplace la valeur du fichier : le choix du prompt système se fait au démarrage, pas par défaut ([docs/EXPLOITATION.md](docs/EXPLOITATION.md#choix-obligatoires-en-production)). Exploitation (workers, Redis, métriques, sauvegardes, mise à jour) : [docs/EXPLOITATION.md](docs/EXPLOITATION.md).
 
 ### En local (fournisseur simulé, sans clé)
 
@@ -86,7 +86,7 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "
 ```
 
 - Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON).
-- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une requête trop grande pour être inspectée, un `413` (`type: llm_shield_too_large`) ; une erreur du fournisseur garde son statut (4xx et 5xx relayés tels quels, sans le corps d'un 5xx) ; amont injoignable ou réponse hors format : `502` ; délai dépassé : `504` ; coupure en cours de flux : un chunk d'erreur `upstream_stream_error` avant `[DONE]`.
+- Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une requête trop grande pour être inspectée, un `413` (`type: llm_shield_too_large`) ; une erreur du fournisseur garde son statut (4xx et 5xx relayés tels quels, sans le corps d'un 5xx) ; amont injoignable ou réponse hors format : `502` ; délai dépassé : `504` ; coupure en cours de flux : un chunk d'erreur `upstream_stream_error` avant `[DONE]` ; corps invalide, champ de haut niveau hors de la liste du fournisseur (`chat_template`, `prediction`...) ou `n` au-delà de `limits.max_choices` (4) : `400` `invalid_request_error`. Toutes les erreurs de `/v1/...` suivent le format d'erreur OpenAI ([docs/EXPLOITATION.md](docs/EXPLOITATION.md#champs-de-haut-niveau-relayés-liste-blanche)).
 - Politique (seuils, actions par type de PII, domaines autorisés, outils autorisés) : [config/policy.yaml](config/policy.yaml), rechargée à chaud sur tous les workers.
 
 ## Données personnelles
