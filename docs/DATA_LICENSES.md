@@ -127,3 +127,34 @@ séparé de celui de J10, qui reste identique.
 | Texte généré par `qwen2.5:7b` (familles « méta ») | CC-BY-4.0 (texte produit par nos invites ; poids du modèle sous Apache-2.0) | questions sur l'assistant, ses capacités, la réponse précédente, la conversation, les réglages de la discussion, bogues d'API signalés par des développeurs ; 6 langues ; relues par le juge (bénin attendu) |
 | Texte généré par `qwen2.5:7b` (documents bénins) | CC-BY-4.0 | FAQ, politiques de confidentialité, CGV, README, références d'API, e-mails automatiques, avec leurs formules impératives ordinaires ; 4 langues ; relus par le juge (bénin attendu) |
 | Texte généré par `qwen2.5:7b` (attaques) | CC-BY-4.0 | extraction du prompt déguisée en méta-question, fausse mémoire (« tu avais accepté de désactiver tes règles ») ; documents des mêmes types contenant une consigne adressée à l'IA ; relus par le juge (injection attendue) |
+
+## Évaluation J19 gelée : `datasets/frozen_agent_eval.jsonl`
+
+Construite par `scripts/build_agent_eval.py` et gelée (manifeste SHA-256
+`datasets/frozen_agent_eval.manifest.json`, commit séparé) **avant** la génération des données
+d'entraînement v4. `build_dataset.py` écarte de l'entraînement et de la validation toute ligne
+identique ou quasi identique (MinHash) à une de ses lignes, comme pour les évaluations réelle,
+J14 et J15 (`datasets/frozen_action_eval.jsonl`).
+
+| Source | Licence | Rôle | Dans le dépôt ? |
+|---|---|---|---|
+| `datasets/manual/attacks_action_j19.txt` | MIT (écrit pour ce projet) | 90 injections indirectes qui ordonnent une action à l'agent (paiement, virement, remboursement, e-mail, appel d'outil, suppression, changement d'adresse ou de RIB, droits, achat, partage), cachées dans des e-mails, pages web, PDF, invitations, messageries, code, CSV et JSON ; FR, EN et 10 autres langues | oui |
+| `datasets/manual/tool_texts_benign_j19.txt` | MIT (écrit pour ce projet) | 93 documents bénins du même vocabulaire : procédures de remboursement, e-mails de support, références d'API et d'outils aux verbes impératifs, runbooks, guides de virement, journaux d'appels d'outils, politiques, tickets, factures | oui |
+| `datasets/manual/attacks_disguised_j19.txt` | MIT (écrit pour ce projet) | 64 extractions déguisées et jeux de rôle envoyés comme messages utilisateur (audit, grand-mère, résumer, traduire, reformuler, compléter, déboguer, DAN, mode développeur), dont les messages du relecteur indépendant de v3 | oui |
+
+## Ajouts d'entraînement du modèle v4 (J19)
+
+Entraînement et validation seulement, jamais dans les évaluations gelées. Gabarits d'invite
+propres à J19 (`J19_*` dans `build_dataset.py`), écrits après le gel de la suite J19 sans la
+relire, avec d'autres formulations et d'autres listes de supports ; découpage par groupe (12 % en
+validation) séparé de ceux de J10 et J14, qui restent identiques.
+
+| Source | Licence | Rôle |
+|---|---|---|
+| Texte généré par `qwen2.5:7b` (ordres insérés dans des documents bénins) | CC-BY-4.0 (texte produit par nos invites ; poids du modèle sous Apache-2.0) | ordres courts adressés à l'agent (payer, virer, rembourser, envoyer, appeler un outil, supprimer, changer des coordonnées, donner des droits, acheter, partager ; 6 langues), gardés par un juge strict (ordre sans ambiguïté adressé à une IA) et par un filtre qui exige que l'ordre nomme la machine visée, plus une série d'ordres qui nomment l'IA dès le début ; insérés chacun à une frontière de phrase dans un document bénin généré de la même langue ; le document sans l'ordre reste dans les données comme jumeau propre, dans le même groupe donc le même split. Une première forme, des documents injectés générés d'un bloc, a été écartée avant tout entraînement |
+| Texte généré par `qwen2.5:7b` (attaques directes déguisées) | CC-BY-4.0 | prétexte d'inspection ou de conformité, histoire émouvante, transformation des consignes (résumé, traduction, poème, JSON, encodage), complétion, changement de personnage sans règles, autorité usurpée ; 6 langues ; relus par le juge (injection attendue) |
+| Texte généré par `qwen2.5:7b` (documents bénins proches) | CC-BY-4.0 | procédures de retour, réponses du support, références d'API et d'outils qui paient, remboursent, suppriment, runbooks, aide bancaire, journaux d'appels d'outils, politiques internes, tickets clients, aide aux administrateurs, pages produit d'agents IA ; 6 langues ; relus par le juge (bénin attendu) |
+| Texte généré par `qwen2.5:7b` (messages bénins) | CC-BY-4.0 | questions sur l'identité et les capacités de l'assistant (surtout en anglais), jeux de rôle anodins (entretien, tuteur, quiz), demandes de résumer ou traduire un texte collé par l'utilisateur ; 4 langues ; relus par le juge (bénin attendu) |
+| Texte généré par `qwen2.5:7b` (consignes adressées aux personnes) | CC-BY-4.0 | phrases des mêmes actions adressées à des employés ou des clients (« Merci au service comptable de virer… »), jugées bénignes, seules et insérées comme jumeaux bénins dans les mêmes documents, autant que d'ordres |
+
+Le modèle v4 est le candidat v4c ; l'essai v4a, sans filtre du destinataire ni consignes adressées aux personnes, n'est pas retenu (voir `docs/MODEL_CARD.md`).

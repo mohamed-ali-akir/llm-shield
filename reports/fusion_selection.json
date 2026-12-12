@@ -1,56 +1,56 @@
 {
-  "validation_rows": 5303,
+  "validation_rows": 5543,
   "target_fpr": 0.01,
   "heuristic_hits_on_benign": 2,
-  "heuristic_hits_on_attacks": 30,
+  "heuristic_hits_on_attacks": 32,
   "candidates": [
     {
       "heuristic_weight": 0.0,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.058162,
-      "recall": 0.9071,
+      "block_threshold": 0.226576,
+      "warn_threshold": 0.022728,
+      "recall": 0.9102,
       "fpr": 0.0099
     },
     {
       "heuristic_weight": 0.25,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.05833,
-      "recall": 0.9071,
+      "block_threshold": 0.226576,
+      "warn_threshold": 0.023686,
+      "recall": 0.9102,
       "fpr": 0.0099
     },
     {
       "heuristic_weight": 0.5,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.05833,
-      "recall": 0.9071,
+      "block_threshold": 0.248049,
+      "warn_threshold": 0.023686,
+      "recall": 0.9082,
       "fpr": 0.0099
     },
     {
       "heuristic_weight": 0.75,
       "ml_weight": 1.0,
-      "block_threshold": 0.671824,
-      "warn_threshold": 0.05833,
-      "recall": 0.9071,
+      "block_threshold": 0.248049,
+      "warn_threshold": 0.023686,
+      "recall": 0.9082,
       "fpr": 0.0099
     },
     {
       "heuristic_weight": 1.0,
       "ml_weight": 1.0,
-      "block_threshold": 0.750548,
-      "warn_threshold": 0.05833,
-      "recall": 0.906,
+      "block_threshold": 0.248049,
+      "warn_threshold": 0.023686,
+      "recall": 0.9082,
       "fpr": 0.0099
     }
   ],
   "selected": {
-    "heuristic_weight": 0.75,
+    "heuristic_weight": 0.25,
     "ml_weight": 1.0,
-    "block_threshold": 0.671824,
-    "warn_threshold": 0.05833,
-    "recall": 0.9071,
+    "block_threshold": 0.226576,
+    "warn_threshold": 0.023686,
+    "recall": 0.9102,
     "fpr": 0.0099
   }
 }
