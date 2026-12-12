@@ -18,6 +18,8 @@ UnpinnedSystemAction = Literal["inspect", "block"]
 LongTextAction = Literal["block", "flag"]
 UnreadableFileAction = Literal["block", "allow"]
 HistoryOverflow = Literal["reject", "trim_oldest"]
+UnknownRequestFields = Literal["reject", "drop"]
+ToolArgumentUrls = Literal["block", "log", "allow"]
 LeadingSystemPolicy = Literal["pinned", "trusted"]
 ThirdPartyContactAction = Literal["mask", "log"]
 # Output PII types governed by `output.third_party_contact_pii`.
@@ -77,7 +79,19 @@ class LimitsPolicy(BaseModel):
     # keeps its place with an emptied content), "block" refuses the request again.
     blocked_history_action: BlockedHistoryAction = "drop"
     allowed_models: list[str] = Field(default_factory=list)
+    # Tool names the model may call; empty = every tool, on the proxy and on
+    # /api/v1/tools/inspect alike.
     allowed_tools: list[str] = Field(default_factory=list)
+    # Top-level request fields outside the provider's list (llm_shield.request_fields): "reject"
+    # (400 invalid_request_error, code unsupported_field) or "drop" (removed before the upstream,
+    # listed in `llm_shield.dropped_fields`). A field such as vLLM's `chat_template` rewrites the
+    # whole prompt without going through the inspection.
+    unknown_request_fields: UnknownRequestFields = "reject"
+    # Fields of the operator's own backend to relay besides the provider's list: their keys and
+    # strings are classified like a tool definition before being relayed.
+    extra_request_fields: list[str] = Field(default_factory=list, max_length=100)
+    # Upper bound of `n` (choices per request): each choice is generated and inspected.
+    max_choices: int = Field(default=4, ge=1, le=128)
     # Pinning of the operator prompt: SHA-256 fingerprints of the allowed leading system/developer
     # messages (whitespace runs collapsed, see scripts/pin_system_prompt.py). Empty = no pinning:
     # leading system messages are trusted (unless inspect_system_messages). When set, a leading
@@ -261,6 +275,12 @@ class OutputPolicy(BaseModel):
     # removes a call holding a value the text would mask or block; "log" only reports the types.
     # The user's own values (from the request) are restored either way.
     tool_arguments_pii: Literal["mask", "log", "block"] = "mask"
+    # URL in the arguments of a tool call returned by the model (fetch, browse, webhook...) whose
+    # host is outside `allowed_domains`, or an allowed URL that carries another one
+    # (`block_nested_urls`): "block" removes the call (finish_reason content_filter), "log" keeps
+    # it and reports `tool_argument_url_not_allowed`, "allow" skips the check. Same detection as
+    # the links of a response (scheme, `www.`, `//host`, host followed by a path).
+    tool_argument_urls: ToolArgumentUrls = "block"
     # Streaming: text is emitted as soon as nothing sensitive can still be forming in it; an
     # unfinished element is never held back longer than this.
     stream_max_holdback_chars: int = Field(default=1024, ge=64, le=16_384)
@@ -370,6 +390,18 @@ def missing_production_choices(policy: ShieldPolicy) -> list[str]:
     if policy.output.third_party_contact_pii is None:
         missing.append("output.third_party_contact_pii (mask | log)")
     return missing
+
+
+def with_leading_system(policy: ShieldPolicy, choice: LeadingSystemPolicy | None) -> ShieldPolicy:
+    """`policy` with `limits.leading_system_policy` set to `choice` (the environment's), if any.
+
+    Validated again: "trusted" with pinned fingerprints is refused as in the file.
+    """
+    if choice is None or policy.limits.leading_system_policy == choice:
+        return policy
+    raw = policy.model_dump()
+    raw["limits"]["leading_system_policy"] = choice
+    return ShieldPolicy.model_validate(raw)
 
 
 def production_choices_error(policy: ShieldPolicy) -> str | None:

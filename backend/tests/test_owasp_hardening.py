@@ -42,7 +42,7 @@ def test_role_system_injection_is_blocked_and_invalid_role_rejected(tmp_path: Pa
     )
     assert resp.status_code == 403
 
-    # 2. Invalid role rejected with 422.
+    # 2. Invalid role rejected with 400 (OpenAI error format since J24).
     bad_role = client.post(
         "/v1/chat/completions",
         json={
@@ -50,7 +50,8 @@ def test_role_system_injection_is_blocked_and_invalid_role_rejected(tmp_path: Pa
             "messages": [{"role": "root_admin", "content": "hello"}],
         },
     )
-    assert bad_role.status_code == 422
+    assert bad_role.status_code == 400
+    assert bad_role.json()["error"]["type"] == "invalid_request_error"
 
     # 3. Policy forbidding client system role blocks even benign system messages.
     strict_policy = ShieldPolicy(limits=LimitsPolicy(allow_client_system_role=False))

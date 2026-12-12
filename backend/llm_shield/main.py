@@ -15,10 +15,16 @@ from typing import Annotated, Any, TypeVar
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from llm_shield import __version__
 from llm_shield.config import Settings
@@ -43,7 +49,12 @@ from llm_shield.ollama_compat import (
     to_openai_messages,
     to_openai_params,
 )
-from llm_shield.policy import ShieldPolicy, load_policy, production_choices_error
+from llm_shield.policy import (
+    ShieldPolicy,
+    load_policy,
+    production_choices_error,
+    with_leading_system,
+)
 from llm_shield.policy_reload import PolicyReloadMiddleware, PolicyWatcher
 from llm_shield.providers import (
     ChatMessage,
@@ -54,6 +65,7 @@ from llm_shield.providers import (
     build_upstream,
     content_text,
 )
+from llm_shield.request_fields import allowed_fields
 from llm_shield.response_guard import ResponseGuard
 from llm_shield.routes.admin import build_admin_router
 from llm_shield.security import (
@@ -64,6 +76,8 @@ from llm_shield.security import (
     SecurityMiddleware,
     bearer_token,
     build_rate_limiter,
+    error_response,
+    is_proxy_path,
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
 from llm_shield.storage.provenance import build_provenance_store
@@ -77,7 +91,11 @@ _T = TypeVar("_T")
 
 
 class OpenAIChatRequest(BaseModel):
-    """OpenAI `/v1/chat/completions` request: unknown fields are kept and relayed upstream."""
+    """OpenAI `/v1/chat/completions` request.
+
+    Fields outside the model are kept in `model_extra`; the route checks them against the
+    provider's allowlist (`llm_shield.request_fields`) before anything is relayed.
+    """
 
     model_config = ConfigDict(extra="allow")
 
@@ -88,7 +106,8 @@ class OpenAIChatRequest(BaseModel):
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, ge=1, le=128_000)
     max_completion_tokens: int | None = Field(default=None, ge=1)
-    n: int | None = Field(default=None, ge=1, le=128)
+    # Upper bound set by the policy (`limits.max_choices`), checked by the route.
+    n: int | None = Field(default=None, ge=1)
     tools: list[JSON] | None = None
     functions: list[JSON] | None = None
 
@@ -163,6 +182,31 @@ def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) ->
     return hmac.compare_digest(token.encode("utf-8"), expected_secret.encode("utf-8"))
 
 
+def _too_large_message(limit: JSON) -> str:
+    """413 message naming the limit that was reached and how it is counted."""
+    code, value, bound = limit.get("code"), limit.get("value"), limit.get("limit")
+    if code == "max_prompt_chars_exceeded":
+        return (
+            f"Request too large for LLM-Shield inspection: {value} characters to classify, "
+            f"over limits.max_prompt_chars={bound}. They are counted after Unicode NFKC "
+            "normalization (an ellipsis or a ligature counts several characters), over the "
+            "texts not inspected yet (the operator prompt, released assistant replies and "
+            "texts already classified are not counted)."
+        )
+    if code == "max_total_chars_exceeded":
+        return (
+            f"Request too large for LLM-Shield inspection: {value} characters readable by the "
+            f"inspection (history, system prompt, tool arguments and definitions included), "
+            f"over limits.max_total_chars={bound}."
+        )
+    if code == "max_messages_exceeded":
+        return (
+            f"Request too large for LLM-Shield inspection: {value} messages, over "
+            f"limits.max_messages={bound}."
+        )
+    return "Request too large for LLM-Shield inspection."
+
+
 def upstream_failure(exc: Exception) -> tuple[int, JSON]:
     """Map an upstream failure to the status and OpenAI error object returned to the client.
 
@@ -175,6 +219,8 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
             "error": {
                 "message": f"Upstream LLM error (HTTP {exc.status_code}).",
                 "type": "upstream_error",
+                "param": None,
+                "code": None,
             }
         }
     if isinstance(exc, UpstreamStatusError) and 400 <= exc.status_code < 500:
@@ -193,9 +239,21 @@ def upstream_failure(exc: Exception) -> tuple[int, JSON]:
         return exc.status_code, {"error": error}
     if isinstance(exc, httpx.TimeoutException):
         return 504, {
-            "error": {"message": "Upstream LLM request timed out", "type": "upstream_timeout"}
+            "error": {
+                "message": "Upstream LLM request timed out",
+                "type": "upstream_timeout",
+                "param": None,
+                "code": None,
+            }
         }
-    return 502, {"error": {"message": "Upstream LLM error", "type": "bad_gateway"}}
+    return 502, {
+        "error": {
+            "message": "Upstream LLM error",
+            "type": "bad_gateway",
+            "param": None,
+            "code": None,
+        }
+    }
 
 
 UPSTREAM_STATUS_HEADER = "X-LLM-Shield-Upstream-Status"
@@ -253,12 +311,24 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the hardened LLM-Shield FastAPI application."""
     cfg = settings or Settings()
-    active_policy = policy or (
-        load_policy(cfg.policy_path) if cfg.policy_path.exists() else ShieldPolicy()
+    active_policy = with_leading_system(
+        policy or (load_policy(cfg.policy_path) if cfg.policy_path.exists() else ShieldPolicy()),
+        cfg.leading_system_policy,
     )
     if cfg.env == "production" and (error := production_choices_error(active_policy)):
         # Settings dangerous for a RAG application are never left to a default in production.
         raise RuntimeError(error)
+    if cfg.env == "production" and cfg.leading_system_policy is None:
+        # docker-compose requires the variable; another launcher takes the file's value.
+        logger.warning(
+            json.dumps(
+                {
+                    "event": "leading_system_policy_from_file",
+                    "value": active_policy.limits.leading_system_policy,
+                    "detail": "set LLM_SHIELD_LEADING_SYSTEM_POLICY to choose at start-up",
+                }
+            )
+        )
     model_files_present = cfg.model_path.exists() and cfg.model_meta_path.exists()
     if cfg.env == "production" or model_files_present:
         # In production a missing or tampered model stops the start-up (fail closed).
@@ -347,6 +417,7 @@ def create_app(
             cfg.policy_reload_interval_s,
             metrics=metrics,
             require_choices=is_prod,
+            leading_system=cfg.leading_system_policy,
         ),
     )
     application.add_middleware(HttpMetricsMiddleware, metrics=metrics)
@@ -440,6 +511,8 @@ def create_app(
             error_obj: dict[str, Any] = {
                 "message": "Request blocked by LLM-Shield security policy.",
                 "type": "llm_shield_blocked",
+                "param": None,
+                "code": None,
                 "request_id": request_id,
             }
             if cfg.expose_block_details_on_proxy:
@@ -464,7 +537,7 @@ def create_app(
                 status_code=403,
                 content=_proxy_block_payload(summary, request_id, openai_format=openai_format),
             )
-        message = "Request too large for LLM-Shield inspection."
+        message = _too_large_message(summary.limit_exceeded or {})
         body: dict[str, Any] = {"type": "llm_shield_too_large", "request_id": request_id}
         # Which limit, the measured value and the configured limit: the client can act on it
         # (shorten the history, split the document). Not a security detail.
@@ -472,7 +545,8 @@ def create_app(
         if cfg.expose_block_details_on_proxy:
             body["reasons"] = summary.reasons
         if openai_format:
-            return JSONResponse(status_code=413, content={"error": {"message": message, **body}})
+            error = {"message": message, "param": None, "code": None, **body}
+            return JSONResponse(status_code=413, content={"error": error})
         return JSONResponse(status_code=413, content={"error": message, **body})
 
     def _failure_response(exc: Exception, openai_format: bool = True) -> JSONResponse:
@@ -624,13 +698,43 @@ def create_app(
 
     @application.exception_handler(InspectionRejected)
     async def _inspection_rejected(request: Request, exc: InspectionRejected) -> JSONResponse:
-        body: JSON = {"error": {"message": exc.message, "type": "llm_shield_unavailable"}}
-        if request.url.path == "/api/chat":
-            body = {"error": exc.message}  # Ollama error shape
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=body,
+        return error_response(
+            request.url.path,
+            exc.status_code,
+            exc.message,
+            "llm_shield_unavailable",
             headers={"Retry-After": str(max(1, exc.retry_after))},
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Proxy routes answer in the client's format (OpenAI, Ollama on /api/chat), with 400
+        # like OpenAI; the admin and inspection API keep FastAPI's 422 detail.
+        if not is_proxy_path(request.url.path):
+            return await request_validation_exception_handler(request, exc)
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        loc = [str(part) for part in first.get("loc", ()) if part != "body"]
+        # A JSON syntax error locates a character offset, not a field.
+        param = None if first.get("type") == "json_invalid" else ".".join(loc) or None
+        message = str(first.get("msg") or "Invalid request body.")
+        if param:
+            message = f"{message} ({param})"
+        return error_response(request.url.path, 400, message, "invalid_request_error", param=param)
+
+    @application.exception_handler(StarletteHTTPException)
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        if not is_proxy_path(request.url.path):
+            return await http_exception_handler(request, exc)
+        code = "invalid_api_key" if exc.status_code == 401 else None
+        kind = "invalid_request_error" if exc.status_code < 500 else "server_error"
+        return error_response(
+            request.url.path,
+            exc.status_code,
+            str(exc.detail),
+            kind,
+            code=code,
+            headers=dict(exc.headers or {}),
         )
 
     async def _guarded_completion(
@@ -706,18 +810,63 @@ def create_app(
         req: OpenAIChatRequest,
     ) -> JSONResponse | StreamingResponse:
         rid = _req_id(request)
+        limits = engine.policy.limits
+        extra = req.model_extra or {}
+        allowed = allowed_fields(cfg.provider, limits.extra_request_fields)
+        unknown = [key for key in extra if key not in allowed]
+        if unknown and limits.unknown_request_fields == "reject":
+            # Refused in audit mode too, like an invalid body: the shield cannot relay what it
+            # does not know. Logged (names only) for the audit review.
+            proxy_logger.warning(
+                json.dumps(
+                    {"event": "request_fields_refused", "request_id": rid, "fields": unknown}
+                )
+            )
+            return error_response(
+                request.url.path,
+                400,
+                f"Unsupported request field(s) for provider {cfg.provider}: "
+                f"{', '.join(unknown)}. LLM-Shield relays only the fields it knows "
+                "(limits.unknown_request_fields, limits.extra_request_fields).",
+                "invalid_request_error",
+                param=unknown[0],
+                code="unsupported_field",
+            )
+        if unknown:
+            proxy_logger.info(
+                json.dumps(
+                    {"event": "request_fields_dropped", "request_id": rid, "fields": unknown}
+                )
+            )
+        if req.n is not None and req.n > limits.max_choices:
+            proxy_logger.warning(
+                json.dumps({"event": "max_choices_exceeded", "request_id": rid, "n": req.n})
+            )
+            return error_response(
+                request.url.path,
+                400,
+                f"n={req.n} is over the limit of {limits.max_choices} choices per request "
+                "(limits.max_choices).",
+                "invalid_request_error",
+                param="n",
+                code="invalid_value",
+            )
+        # Fields the operator declared for its own backend: classified like a definition.
+        declared = {key: extra[key] for key in limits.extra_request_fields if key in extra}
         ctx = await _inspect_request(
             request,
             req.messages,
             "/v1/chat/completions",
             req.model,
             req.tool_names(),
-            req.definitions(),
+            [*req.definitions(), *([declared] if declared else [])],
         )
         if ctx.summary.blocked:
             return _refusal(ctx.summary, rid, openai_format=True)
 
         payload: JSON = req.model_dump(exclude_unset=True)
+        for key in unknown:  # unknown_request_fields: drop
+            payload.pop(key, None)
         payload["messages"] = [m.to_wire() for m in ctx.sanitized_messages]
         payload["stream"] = req.stream
         capped: JSON = {}
@@ -737,9 +886,12 @@ def create_app(
                 data, guard = await _guarded_completion(ctx, payload)
             except (UpstreamError, httpx.HTTPError) as exc:
                 return _failure_response(exc)
+            info = _shield_info(ctx, guard, capped)
+            if unknown:
+                info["dropped_fields"] = unknown
             return JSONResponse(
                 status_code=200,
-                content={**data, "llm_shield": _shield_info(ctx, guard, capped)},
+                content={**data, "llm_shield": info},
                 headers=_cap_headers(capped),
             )
 

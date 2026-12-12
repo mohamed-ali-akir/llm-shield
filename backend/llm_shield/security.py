@@ -30,6 +30,46 @@ logger = logging.getLogger("llm_shield.security")
 _BACKEND_ERROR_LOG_INTERVAL_S = 60.0
 
 
+def is_proxy_path(path: str) -> bool:
+    """Routes a model client calls: OpenAI API (`/v1/...`) and the native Ollama `/api/chat`."""
+    return is_openai_path(path) or path == "/api/chat"
+
+
+def is_openai_path(path: str) -> bool:
+    """Routes of the OpenAI API (`/v1` and below), which answer with the OpenAI error object."""
+    return path == "/v1" or path.startswith("/v1/")
+
+
+def error_response(
+    path: str,
+    status: int,
+    message: str,
+    error_type: str,
+    *,
+    param: str | None = None,
+    code: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    **details: Any,
+) -> JSONResponse:
+    """Error in the client's format: Ollama's `{"error": "..."}` on /api/chat, the OpenAI error
+    object (`message`, `type`, `param`, `code`) everywhere else."""
+    if path == "/api/chat":
+        content: dict[str, Any] = {"error": message, "type": error_type, **details}
+        if code is not None:
+            content["code"] = code
+    else:
+        content = {
+            "error": {
+                "message": message,
+                "type": error_type,
+                "param": param,
+                "code": code,
+                **details,
+            }
+        }
+    return JSONResponse(status_code=status, content=content, headers=dict(headers or {}))
+
+
 def bearer_token(authorization: str | None) -> str | None:
     """Token of an `Authorization: Bearer <token>` header; the scheme ignores case (RFC 9110)."""
     scheme, _, token = (authorization or "").strip().partition(" ")
@@ -270,16 +310,16 @@ def _too_large(scope: Scope, limit: int, value: int) -> JSONResponse:
 
     `value` is the announced Content-Length, or the bytes received when the cut was made.
     """
-    message = "Payload exceeds maximum allowed size."
-    details = {
-        "type": "llm_shield_too_large",
-        "code": "max_body_bytes_exceeded",
-        "value": value,
-        "limit": limit,
-    }
-    if scope.get("path") == "/api/chat":
-        return JSONResponse(status_code=413, content={"error": message, **details})
-    return JSONResponse(status_code=413, content={"error": {"message": message, **details}})
+    return error_response(
+        str(scope.get("path") or ""),
+        413,
+        f"Payload exceeds maximum allowed size ({value} bytes, limit {limit}: "
+        "LLM_SHIELD_MAX_BODY_BYTES).",
+        "llm_shield_too_large",
+        code="max_body_bytes_exceeded",
+        value=value,
+        limit=limit,
+    )
 
 
 class MaxBodySizeMiddleware:
@@ -304,9 +344,11 @@ class MaxBodySizeMiddleware:
                     await _too_large(scope, self._max_body_bytes, announced)(scope, receive, send)
                     return
             except ValueError:
-                resp = JSONResponse(
-                    status_code=400,
-                    content={"error": "Invalid Content-Length header."},
+                resp = error_response(
+                    str(scope.get("path") or ""),
+                    400,
+                    "Invalid Content-Length header.",
+                    "invalid_request_error",
                 )
                 await resp(scope, receive, send)
                 return
@@ -424,18 +466,23 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 self._metrics.rate_limit_backend_errors.labels(outcome).inc()
             if self._limits.fail_open:
                 return None
-            return JSONResponse(
-                status_code=503,
-                content={"error": "Rate limiter unavailable. Please retry later."},
+            return error_response(
+                request.url.path,
+                503,
+                "Rate limiter unavailable. Please retry later.",
+                "llm_shield_unavailable",
                 headers={"Retry-After": "5"},
             )
         if allowed:
             return None
         if self._metrics is not None:
             self._metrics.rate_limited.labels(client).inc()
-        return JSONResponse(
-            status_code=429,
-            content={"error": "Rate limit exceeded. Please retry later."},
+        return error_response(
+            request.url.path,
+            429,
+            "Rate limit exceeded. Please retry later.",
+            "rate_limit_error",
+            code="rate_limit_exceeded",
             headers={"Retry-After": "60"},
         )
 

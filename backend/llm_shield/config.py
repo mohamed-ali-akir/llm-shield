@@ -117,6 +117,10 @@ class Settings(BaseSettings):
     metrics_api_key: SecretStr = SecretStr("")
     ip_hash_salt: SecretStr = SecretStr("llm-shield-dev-ip-salt")
 
+    # Explicit choice about the leading system messages, set at start-up (docker-compose requires
+    # it): overrides `limits.leading_system_policy` of the policy file, on every reload too.
+    leading_system_policy: Literal["pinned", "trusted"] | None = None
+
     # Security & resilience knobs
     expose_block_details_on_proxy: bool = False
     max_body_bytes: int = 262_144  # 256 KiB
