@@ -112,3 +112,23 @@ def test_empty_input_handled_cleanly() -> None:
     assert res.masked_text == ""
     assert res.matches == []
     assert masker.unmask("") == ""
+
+
+def test_siret_and_siren_are_not_cards() -> None:
+    # 732 829 320 00074 passes the Luhn check, as every SIRET does.
+    for text in (
+        "Mon SIRET est 732 829 320 00074",
+        "SIRET : 73282932000074",
+        "n° Siret 732-829-320-00074, merci",
+        "SIREN/SIRET de la société : 732 829 320 00074",
+    ):
+        assert [m.entity_type for m in detect_pii(text)] == [], text
+    assert [m.entity_type for m in detect_pii("Ma carte 4111 1111 1111 1111")] == ["credit_card"]
+    # A 14-digit card number with no SIRET nearby stays a card.
+    assert [m.entity_type for m in detect_pii("carte 3056 9309 0259 04")] == ["credit_card"]
+    # A card word near the number wins over a SIRET label.
+    for text in (
+        "SIREN 732829320, carte 3056 9309 0259 04",
+        "Ma carte (pas mon siret) : 3056 9309 0259 04",
+    ):
+        assert [m.entity_type for m in detect_pii(text)] == ["credit_card"], text
