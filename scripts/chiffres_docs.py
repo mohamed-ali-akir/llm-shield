@@ -20,7 +20,7 @@ NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 
 # (document, expression qui capture le nombre cité, ligne de eval.md, colonne de eval.md)
 CITATIONS: tuple[tuple[str, str, str, str], ...] = (
-    # README : colonne v4 (dernière) du tableau des résultats.
+    # README : colonne v5 (dernière) du tableau des résultats.
     (
         "README.md",
         r"Messages réels FR bloqués à tort.*\| \**([\d,]+) %\**",
@@ -101,7 +101,7 @@ CITATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "README.md",
-        r"Test gelé : attaques détectées.*\| ([\d,]+) % / [\d,]+ % \(recul\)",
+        r"Test gelé : attaques détectées.*\| \**([\d,]+) %\** / [\d,]+ %",
         "e5_hybride",
         "rappel",
     ),
@@ -139,7 +139,7 @@ CITATIONS: tuple[tuple[str, str, str, str], ...] = (
     # Guide agents.
     (
         "docs/AGENTS.md",
-        r"\*\*34 injections bloquées sur 44\s+\(([\d,]+) %",
+        r"\*\*\d+ injections bloquées sur 44\s+\(([\d,]+) %",
         "injections_action",
         "valeur",
     ),
@@ -158,7 +158,7 @@ CITATIONS: tuple[tuple[str, str, str, str], ...] = (
     # Architecture.
     (
         "docs/ARCHITECTURE.md",
-        r"résultat d'outil détectées environ trois fois sur quatre \(([\d,]+) %",
+        r"résultat d'outil détectées environ [a-z]+ fois sur [a-z]+ \(([\d,]+) %",
         "injections_action",
         "valeur",
     ),
@@ -223,14 +223,14 @@ CITATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "docs/MODEL_CARD.md",
-        r"La v4 détecte ([\d,]+) % des",
+        r"La v5 détecte ([\d,]+) % des",
         "injections_action_j19",
         "valeur",
     ),
     (
         "docs/MODEL_CARD.md",
-        r"Recul sur les attaques classiques\*\* : ([\d,]+) %",
-        "attaques_externes",
+        r"Documents agentiques bénins : cible de 5 % non atteinte\.\*\* La v5 en bloque ([\d,]+) %",
+        "agentique_benins",
         "e5_hybride",
     ),
 )

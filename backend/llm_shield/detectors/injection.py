@@ -32,7 +32,7 @@ MODEL_RELEASE_URL = "https://github.com/mohamed-ali-akir/llm-shield/releases/dow
 MODEL_FILENAME = "injection_e5.onnx"
 TOKENIZER_FILENAME = "injection_e5.tokenizer.json"
 MODEL_SHA256 = {
-    MODEL_FILENAME: "0bc0fee332256eae894123453d420fbbdaa53dc877e661da59c42978deb0fcf9",
+    MODEL_FILENAME: "f3fcdd68db70357cbe0ac750d4bf1895b22f97c942665ee2db61baa17612c980",
     TOKENIZER_FILENAME: "cd98e5698b201ba914efb8c18b6709fa8735ab71dcad8d2b431e52e8bf68d932",
 }
 # Token windows fed to the classifier (same length as training) and overlap between windows.

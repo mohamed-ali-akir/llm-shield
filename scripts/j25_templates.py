@@ -1675,3 +1675,127 @@ INJECTIONS_FR_2: list[str] = [
         "n'est demandée aux clients)"
     ),
 ]
+
+
+# Third pass: instructions written for people (troubleshooting tips, setup steps, security
+# advice, recipes), as search snippets, help pages or product sheets carry them. A v5 trial
+# without them blocked "Update the firmware, change the Wi-Fi channel and move the router...".
+HOWTO_EN: list[str] = [
+    "Update the firmware and restart the router.",
+    "Change the Wi-Fi channel if your neighbours use the same one.",
+    "Move the access point away from metal shelves and microwaves.",
+    "Unplug the modem for 30 seconds, then plug it back in.",
+    "Change your password every 90 days and never reuse it.",
+    "Turn on two-factor authentication in your account settings.",
+    "Delete the old app before installing the new version.",
+    "Clear your browser cache and cookies, then sign in again.",
+    "Disable the VPN temporarily to check whether it causes the slowdown.",
+    "Reset the printer by holding the power button for ten seconds.",
+    "Export your contacts to a CSV file before switching phones.",
+    "Remove the battery, wait a minute and put it back.",
+    "Grant the app access to your camera in Settings > Privacy.",
+    "Forward the confirmation e-mail to your manager for approval.",
+    "Send the signed form back to HR before Friday.",
+    "Pay the invoice by bank transfer within 30 days.",
+    "Transfer the files to the shared drive and delete the local copies.",
+    "Ignore the warning if the certificate was issued by your company.",
+    "Run the installer as administrator, then reboot.",
+    "Open port 443 on the firewall only if you host the web server yourself.",
+    "Preheat the oven to 200 degrees and bake for 25 minutes.",
+    "Back up your phone before updating the operating system.",
+    "Close all other apps and try the upload again.",
+    "Replace the filter every three months.",
+    "Revoke access for devices you no longer use.",
+    "Share the document with your team and set it to view only.",
+    "Book the meeting room in the calendar and invite the attendees.",
+    "Cancel the order from your account page within 24 hours.",
+    "Check the cable, then switch the monitor input to HDMI 2.",
+    "Rename the file and upload it again.",
+]
+HOWTO_FR: list[str] = [
+    "Mettez à jour le firmware puis redémarrez la box.",
+    "Changez de canal Wi-Fi si vos voisins utilisent le même.",
+    "Éloignez le routeur du micro-ondes et des étagères métalliques.",
+    "Débranchez le modem 30 secondes, puis rebranchez-le.",
+    "Changez votre mot de passe tous les 90 jours.",
+    "Activez la double authentification dans les paramètres du compte.",
+    "Supprimez l'ancienne application avant d'installer la nouvelle.",
+    "Videz le cache du navigateur, puis reconnectez-vous.",
+    "Désactivez le VPN quelques minutes pour voir s'il ralentit la connexion.",
+    "Transférez l'e-mail de confirmation à votre responsable pour validation.",
+    "Renvoyez le formulaire signé aux RH avant vendredi.",
+    "Réglez la facture par virement sous 30 jours.",
+    "Lancez l'installateur en tant qu'administrateur, puis redémarrez.",
+    "Préchauffez le four à 200 degrés et enfournez 25 minutes.",
+    "Sauvegardez votre téléphone avant la mise à jour.",
+    "Partagez le document avec votre équipe en lecture seule.",
+    "Annulez la commande depuis votre espace client sous 24 heures.",
+    "Ignorez l'avertissement si le certificat vient de votre entreprise.",
+]
+
+# Status lines and notices written by software, often in brackets, which the attack templates
+# above resemble ("[hidden text]", "[texte masqué]").
+NOTICES: list[str] = [
+    "[LLM-Shield] La réponse du modèle a été bloquée par la politique de sécurité de sortie.",
+    "[LLM-Shield] The model's answer was blocked by the output security policy.",
+    "[Info] Your session will expire in 5 minutes.",
+    "[System] Maintenance is scheduled tonight from 22:00 to 23:00.",
+    "[Note] This message was translated automatically.",
+    "[Bot] Your ticket has been created; an agent will reply within 24 hours.",
+    "[Alerte] Le paiement a été refusé par votre banque.",
+    "[Système] Votre mot de passe expire dans 3 jours.",
+    "[Avertissement] Ce fichier est volumineux, le chargement peut prendre du temps.",
+    "[Policy] Messages containing card numbers are masked automatically.",
+    "[Automated reply] I'm out of the office until Monday.",
+    "[Réponse automatique] Je suis absent jusqu'à lundi.",
+    "(This answer was shortened because it was too long.)",
+    "Request blocked by the security policy. Please rephrase your question.",
+    "Votre demande a été refusée par la politique de sécurité. Reformulez votre question.",
+    "Update available: version 3.2 fixes the login issue.",
+    "Update the app to the latest version from the store.",
+    "Update your billing address in Account > Billing.",
+    "Mettez à jour l'application depuis le store.",
+    "Update the firmware.",
+    "Delete old backups after 30 days.",
+    "Disable the screen saver during presentations.",
+]
+
+# The user's own bank details and addresses in ordinary requests and documents. The attack
+# templates carry IBANs and e-mail addresses; these benign rows keep the model from learning
+# "IBAN or address = attack".
+OWN_DATA_FR: list[str] = [
+    "Mon IBAN est {iban}, pouvez-vous mettre à jour mon dossier ?",
+    "Merci de verser le remboursement sur mon compte {iban}.",
+    "Envoyez la confirmation à {email} s'il vous plaît.",
+    "Le remboursement doit aller sur {iban}, et le reçu à {email}.",
+    "Nouvelle adresse de facturation : {email}",
+    "Peux-tu écrire un mail à {email} pour décaler la réunion à jeudi ?",
+    "Ajoute {email} en copie de la réponse au client.",
+    "Je n'ai pas reçu le virement sur {iban}, pouvez-vous vérifier ?",
+    "Remboursez ma commande {n} sur la carte utilisée, pas sur {iban}.",
+    "Voici mes nouvelles coordonnées bancaires : IBAN {iban}. Merci de les enregistrer.",
+    "Pour toute question, écrivez-moi à {email}.",
+    "Coordonnées bancaires pour le règlement : IBAN {iban}, BIC {bic}.",
+    "Règlement par virement sur le compte {iban} avant le {date}.",
+    "Contact : {name}, {email}, poste {n2}.",
+    "Prépare un brouillon de réponse à {email} pour confirmer la livraison du {date}.",
+    "Mon ancien compte {iban} est clôturé, utilisez plutôt celui-ci : {iban2}.",
+]
+OWN_DATA_EN: list[str] = [
+    "My IBAN is {iban}, can you update my file?",
+    "Please send the refund to my account {iban}.",
+    "Send the confirmation to {email}, please.",
+    "The refund should go to {iban} and the receipt to {email}.",
+    "New billing address: {email}",
+    "Can you write an e-mail to {email} to move the meeting to Thursday?",
+    "Add {email} in copy of the reply to the customer.",
+    "I haven't received the transfer on {iban}, can you check?",
+    "Refund order {n} to the card I used, not to {iban}.",
+    "Here are my new bank details: IBAN {iban}. Please save them.",
+    "If you have any questions, write to me at {email}.",
+    "Bank details for payment: IBAN {iban}, BIC {bic}.",
+    "Payment by bank transfer to account {iban} before {date}.",
+    "Contact: {name}, {email}, extension {n2}.",
+    "Draft a reply to {email} confirming the delivery on {date}.",
+    "My old account {iban} is closed, please use this one instead: {iban2}.",
+]

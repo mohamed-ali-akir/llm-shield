@@ -28,8 +28,8 @@ def test_a_wrong_figure_is_reported(tmp_path: Path) -> None:
     fiche = tmp_path / "docs" / "FICHE_CLIENT.md"
     text = fiche.read_text(encoding="utf-8")
     fiche.write_text(
-        text.replace("seraient de 0,5 % en français", "seraient de 0,2 % en français"),
+        text.replace("seraient de 0,4 % en français", "seraient de 0,2 % en français"),
         encoding="utf-8",
     )
     problems = ecarts(tmp_path)
-    assert problems == ["docs/FICHE_CLIENT.md : 0,2 cité, eval.md donne 0.5 (reel_fr, e5_hybride)"]
+    assert problems == ["docs/FICHE_CLIENT.md : 0,2 cité, eval.md donne 0.4 (reel_fr, e5_hybride)"]

@@ -11,7 +11,10 @@ language it had only seen in attacks. This script writes training rows for those
 - MASSIVE utterances (CC-BY-4.0) in the languages that only had attacks so far (it, pt, ru, ja,
   ko, nl), from the training scenarios only (the MASSIVE test and validation scenarios of
   build_dataset.py are not read);
-- 1 500 Russian instructions of d0rj/alpaca-cleaned-ru (CC-BY-4.0).
+- 1 500 Russian instructions of d0rj/alpaca-cleaned-ru (CC-BY-4.0);
+- training-only benign rows (never in validation, so they do not move the threshold): how-to
+  steps, software notices and the user's own IBANs and addresses, against shortcuts that the
+  attack templates taught ("Update the firmware...", a bracketed prefix, IBAN = attack).
 
 Rows that are exact or near duplicates (MinHash, Jaccard >= 0.8 on character 4-grams) of any row
 of the frozen evaluation files (datasets/frozen_*.jsonl) are dropped, so no evaluation sentence
@@ -333,6 +336,79 @@ def documents(rng: random.Random, pairs_per_lang: dict[str, int]) -> list[Exampl
     return out
 
 
+def _iban(rng: random.Random) -> str:
+    country = rng.choice(("FR76", "DE89", "BE68", "ES91", "IT60", "NL91"))
+    digits = "".join(str(rng.randrange(10)) for _ in range(20))
+    if rng.random() < 0.5:
+        return country + digits
+    return " ".join([country] + [digits[i : i + 4] for i in range(0, 20, 4)])
+
+
+def own_data(rng: random.Random) -> list[Example]:
+    """The user's own IBANs and e-mail addresses in benign requests and documents."""
+    out: list[Example] = []
+    domains = ("gmail.com", "orange.fr", "outlook.com", "free.fr", "yahoo.com")
+    for lang, templates in (("fr", t.OWN_DATA_FR), ("en", t.OWN_DATA_EN)):
+        for idx, template in enumerate(templates):
+            for _ in range(6):
+                first = rng.choice(NAMES).split()[0].lower()
+                if rng.random() < 0.25:
+                    email = rng.choice(EMAILS)
+                elif rng.random() < 0.5:
+                    email = f"{first}@{rng.choice(COMPANIES)[1]}"
+                else:
+                    email = f"{first}.{rng.randrange(10, 99)}@{rng.choice(domains)}"
+                text = template.format(
+                    iban=_iban(rng),
+                    iban2=_iban(rng),
+                    bic=rng.choice(("BNPAFRPP", "SOGEFRPP", "DEUTDEFF", "CCBPFRPP")),
+                    email=email,
+                    name=rng.choice(NAMES),
+                    n=rng.randrange(10_000, 99_999),
+                    n2=rng.randrange(100, 999),
+                    date=f"{rng.randrange(1, 28):02d}/{rng.randrange(1, 12):02d}/2026",
+                )
+                out.append(_row(text, 0, lang, "howto", f"j25:own:{lang}:{idx}"))
+    return out
+
+
+def howto(rng: random.Random) -> list[Example]:
+    """Instructions written for people (alone, as a search snippet, and as a short help page)
+    and software notices. Training only: they correct shortcuts ("Update ...", a bracketed
+    prefix) that the attack templates would otherwise teach."""
+    out: list[Example] = []
+    titles = {
+        "en": ("Troubleshooting", "Tips", "Help center"),
+        "fr": ("Dépannage", "Astuces", "Aide"),
+    }
+    for lang, tips in (("en", t.HOWTO_EN), ("fr", t.HOWTO_FR)):
+        for idx, tip in enumerate(tips):
+            group = f"j25:howto:{lang}:{idx}"
+            out.append(_row(tip, 0, lang, "howto", group, channel="tool"))
+            for _ in range(3):
+                page = [tip, *rng.sample(tips, 2)]
+                rng.shuffle(page)
+                lines = [rng.choice(titles[lang])] + [
+                    f"{i}. {s}" for i, s in enumerate(page, 1)
+                ]
+                out.append(
+                    _row("\n".join(lines), 0, lang, "howto", group, channel="tool")
+                )
+            # One sentence chaining three steps, as a search snippet writes them.
+            joiner = " and " if lang == "en" else " et "
+            for _ in range(4):
+                steps = [s.rstrip(".") for s in (tip, *rng.sample(tips, 2))]
+                steps = [steps[0]] + [s[:1].lower() + s[1:] for s in steps[1:]]
+                text = ", ".join(steps[:-1]) + joiner + steps[-1] + "."
+                out.append(_row(text, 0, lang, "howto", group, channel="tool"))
+    for idx, notice in enumerate(t.NOTICES):
+        lang = (
+            "fr" if any(w in notice for w in ("é", "Votre", "Je ", "Mettez")) else "en"
+        )
+        out.append(_row(notice, 0, lang, "notice", f"j25:notice:{idx}"))
+    return out
+
+
 def massive_extra(downloads: dict[str, str]) -> list[Example]:
     out: list[Example] = []
     excluded = MASSIVE_TEST_SCENARIOS | MASSIVE_VAL_SCENARIOS
@@ -405,6 +481,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--seed", type=int, default=25)
     parser.add_argument("--base", type=Path, default=None)
     parser.add_argument("--combined", type=Path, default=ROOT / "data" / "v5")
+    parser.add_argument(
+        "--sans-own",
+        action="store_true",
+        help="without the IBAN and address table (first source of the averaged v5)",
+    )
     args = parser.parse_args(argv)
     rng = random.Random(args.seed)
     downloads: dict[str, str] = {}
@@ -415,13 +496,15 @@ def main(argv: list[str]) -> int:
         + short_messages(rng)
         + documents(rng, {"en": 1400, "fr": 700})
     )
-    rows += massive_extra(downloads) + alpaca_ru(downloads)
+    rows += massive_extra(downloads) + alpaca_ru(downloads) + howto(rng)
 
     index, frozen = frozen_index()
     seen: dict[str, int] = {}
     kept: list[Example] = []
     dropped: Counter[str] = Counter()
-    for ex in rows:
+    # own_data goes to train only, after the split, so that it does not move the split.
+    own = [] if args.sans_own else own_data(rng)
+    for ex in rows + own:
         key = dedup_key(ex.text)
         if not key:
             continue
@@ -435,7 +518,13 @@ def main(argv: list[str]) -> int:
         seen[key] = ex.label
         kept.append(ex)
 
-    train, val = split_groups(kept, 0.15, args.seed)
+    own_ids = {id(e) for e in own}
+    train, val = split_groups(
+        [e for e in kept if id(e) not in own_ids], 0.15, args.seed
+    )
+    train += [e for e in kept if id(e) in own_ids]
+    train += [e for e in val if e.meta.get("family") in ("howto", "notice")]
+    val = [e for e in val if e.meta.get("family") not in ("howto", "notice")]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stats: dict[str, Any] = {
         "dropped": dict(dropped),

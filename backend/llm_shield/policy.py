@@ -189,8 +189,8 @@ class InjectionPolicy(BaseModel):
     action: Action = "block"
     # Defaults = values selected on validation for the shipped model
     # (reports/fusion_selection.json); test_policy.py keeps them in sync.
-    block_threshold: float = Field(default=0.264543, ge=0.0, le=1.0)
-    warn_threshold: float = Field(default=0.020968, ge=0.0, le=1.0)
+    block_threshold: float = Field(default=0.201102, ge=0.0, le=1.0)
+    warn_threshold: float = Field(default=0.023581, ge=0.0, le=1.0)
     heuristic_weight: float = Field(default=0.25, ge=0.0, le=1.0)
     ml_weight: float = Field(default=1.0, ge=0.0, le=1.0)
 

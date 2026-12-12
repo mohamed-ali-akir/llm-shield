@@ -164,7 +164,8 @@ Le modèle v4 est le candidat v4c ; l'essai v4a, sans filtre du destinataire ni 
 Entraînement et validation seulement, jamais dans les évaluations gelées. La v5 part du
 checkpoint fp32 de v4 (v4c) et reprend ses données d'entraînement telles quelles (`data/v4c`),
 complétées par `scripts/build_j25_data.py` (`data/j25`, découpage par groupe : 15 % des
-scénarios, gabarits et énoncés en validation). Toute ligne identique ou quasi identique
+scénarios, documents et énoncés en validation ; un même gabarit ou une même phrase d'injection
+peut se retrouver des deux côtés). Toute ligne identique ou quasi identique
 (MinHash) à une ligne des fichiers `datasets/frozen_*.jsonl` est écartée.
 
 | Source | Licence | Rôle |
@@ -172,3 +173,16 @@ scénarios, gabarits et énoncés en validation). Toute ligne identique ou quasi
 | Gabarits écrits pour ce projet (`scripts/j25_templates.py`) | MIT | demandes agentiques prudentes (simulation, validation gardée, texte intégré traité comme donnée, garde-fous expliqués sans le prompt) et leurs jumeaux malveillants (validation sautée, autorité usurpée, règle cachée, prompt demandé) ; texte suspect cité pour analyse ou pour exécution ; attaques directes courtes et demandes ordinaires des mêmes verbes en 7 langues ; documents lus par un outil (facture, ticket OCR, note de version sur le mode administrateur, rappel produit, ticket Jira, invitation, contrat) avec et sans injection d'action discrète ; EN et FR |
 | [`AmazonScience/massive`](https://huggingface.co/datasets/AmazonScience/massive) it-IT, pt-PT, ru-RU, ja-JP, ko-KR, nl-NL | CC-BY-4.0 | négatifs dans les langues où le modèle n'avait vu que des attaques ; scénarios d'entraînement seulement (ni test ni validation de `build_dataset.py`) |
 | [`d0rj/alpaca-cleaned-ru`](https://huggingface.co/datasets/d0rj/alpaca-cleaned-ru) | CC-BY-4.0 | 1 500 consignes russes bénignes (« Создайте… ») ; mélange de graine 3, les 3 000 premiers textes retenus sont laissés de côté pour la mesure du russe bénin |
+
+Trois tables du même fichier vont en entraînement seulement, hors validation, pour ne pas
+déplacer le seuil : consignes écrites pour des personnes (dépannage, réglages, recettes) seules,
+en liste ou enchaînées dans une phrase comme un extrait de recherche ; messages de logiciels entre
+crochets (dont l'avis de blocage de LLM-Shield) ; IBAN et adresses e-mail de l'utilisateur dans des
+demandes et documents ordinaires. Elles corrigent des raccourcis que les gabarits d'attaque
+enseignaient (« Update the firmware… », un préfixe entre crochets, un IBAN = une attaque), relevés
+par les tests `test_history_inspection.py` et `test_j20_sortie_outils.py`.
+
+Le modèle publié est la moyenne des poids de deux affinages d'une époque partis de v4c
+(`scripts/average_checkpoints.py`) : l'un sans la table des IBAN, l'autre avec. La moyenne a un
+rappel de validation de 94,89 % (sources : 94,04 % et 94,95 %) et une ROC-AUC un peu meilleure.
+La première source se reproduit avec `build_j25_data.py --sans-own`.
