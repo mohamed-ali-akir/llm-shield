@@ -10,7 +10,7 @@ téléchargement de l'image compris. La CI joue les étapes 3 à 6 à chaque mod
 - 2 Go de mémoire libre, 1 cœur (le conteneur est limité à 1 Go et 1 CPU).
 - Accès sortant vers le fournisseur LLM (OpenAI, Azure OpenAI) ou un Ollama joignable.
 - Accès à GitHub pendant la construction de l'image : le modèle de détection est téléchargé
-  depuis la release `model-e5-v3` et son SHA-256 vérifié ; une empreinte fausse arrête la
+  depuis la release `model-e5-v4` et son SHA-256 vérifié ; une empreinte fausse arrête la
   construction.
 
 ## 2. Récupérer le code
