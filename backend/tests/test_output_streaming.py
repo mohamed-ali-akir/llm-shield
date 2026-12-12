@@ -402,9 +402,9 @@ def test_split_placeholder_is_restored() -> None:
 def test_streaming_cost_stays_linear_with_one_character_chunks() -> None:
     text = (long_prompt(seed=3) + " ") * 6
     processor = new_processor(system_prompts=["Tu es un assistant."])
-    start = time.perf_counter()
+    start = time.thread_time()
     emitted, _ = stream(processor, list(text[:30000]))
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
     assert not processor.blocked
     assert emitted == text[:30000]
     assert elapsed < 6.0, f"{elapsed:.1f} s"
@@ -412,9 +412,9 @@ def test_streaming_cost_stays_linear_with_one_character_chunks() -> None:
 
 @pytest.mark.parametrize("text", ["<a " * 10000, '<img src="' * 3000, "[" * 30000, "1 " * 15000])
 def test_streaming_cost_is_bounded_on_adversarial_answers(text: str) -> None:
-    start = time.perf_counter()
+    start = time.thread_time()
     stream(new_processor(), chunks_of(text, 4))
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
     assert elapsed < 3.0, f"{elapsed:.1f} s"
 
 

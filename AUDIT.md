@@ -92,24 +92,20 @@ Relecteur neuf, même grille, sur le modèle v4. Les portes mesurables sont dans
 
 | Id | Défaut | Preuve | Statut |
 |---|---|---|---|
-| I1 | Données personnelles et chaînes protégées non contrôlées dans les arguments des `tool_calls` sortants. | Relecture. | Ouvert |
-| I2 | Homoglyphes non repliés pour le classifieur ; la règle seule ne peut pas bloquer. | Relecture ; porte « jeu caché : homoglyphes ». | Ouvert |
-| I3 | Fuite du prompt système en plusieurs tours (chaque réponse sous le seuil du compteur). | Relecture. | Ouvert |
-| I4 | Coût CPU amplifié par NFKC hors budget : le budget compte les caractères reçus, le classifieur lit le texte étendu. | Porte « coût CPU par caractère » : 24,9 fois le coût d'un texte latin (seuil 3). | Ouvert |
-| I5 | Documents qui contredisent les mesures (fiche client, guide agents, architecture). | `scripts/chiffres_docs.py`. | Ouvert |
-| I6 | Faux positifs agentiques (27 %) et rappel des injections indirectes (≈ 70 %). | `reports/eval.md` : `agentique_benins` 27,0 %, J19 71,1 %. | Ouvert |
+| I1 | Données personnelles et chaînes protégées non contrôlées dans les arguments des `tool_calls` sortants. | Relecture. | Corrigé (J20, PR n° 22) : PII, secrets, chaînes protégées et fuite du prompt contrôlés sur les valeurs JSON décodées, en flux et sans flux ; nouvelle politique `output.tool_arguments_pii` ; `tools/inspect` aligné, sauf pour la fuite du prompt. |
+| I2 | Homoglyphes non repliés pour le classifieur ; la règle seule ne peut pas bloquer. | Relecture ; porte « jeu caché : homoglyphes ». | Corrigé (J21, PR n° 21) : confusables repliés pour les règles et le classifieur ; substitution complète 86 → 90/100 (92 en clair) ; plancher `block_floor` sur 11 règles et le Base64, 0 faux positif sur la validation et le trafic réel ; quatre familles de règles ; extractions J19 56 → 59/64. |
+| I3 | Fuite du prompt système en plusieurs tours (chaque réponse sous le seuil du compteur). | Relecture. | Corrigé (J20) : compteur par conversation, seuil 12. Restent la traduction, le ROT13 et les nouvelles conversations. |
+| I4 | Coût CPU amplifié par NFKC hors budget : le budget compte les caractères reçus, le classifieur lit le texte étendu. | Porte « coût CPU par caractère » : 24,9 fois le coût d'un texte latin (seuil 3). | Corrigé (J20) : `max_prompt_chars` compté après NFKC, budget d'au moins 1,25 caractère par token, pire cas mesuré ×2,6. La porte de `portes_vente.py` divisait encore par la longueur brute (22,98) ; elle mesure maintenant le texte gonflé face à sa forme normalisée, par caractère facturé (0,94 à 1,08), et la requête gonflée la plus chère au plafond face à une requête latine : 1,89 (seuil 3). Le coût par caractère dépend de l'écriture (katakana jusqu'à ×4,8 le latin à 1 000 caractères, ×0,5 au plafond), pas du gonflement. |
+| I5 | Documents qui contredisent les mesures (fiche client, guide agents, architecture). | `scripts/chiffres_docs.py`. | Corrigé (J22, PR n° 19) : 38 chiffres vérifiés par `test_chiffres_docs.py`. |
+| I6 | Faux positifs agentiques (27 %) et rappel des injections indirectes (≈ 70 %). | `reports/eval.md` : `agentique_benins` 27,0 %, J19 71,1 %. Mesure J23 (`portes_vente.py`, 12/12) : documents agentiques bénins 26,97 % (seuil 5 %), bénins agentiques du jeu caché 56,67 % (seuil 5 %), injections indirectes du jeu caché 90 % (seuil 85 %), J19 actions 71,1 %, attaques externes 72,7 % (seuil 80 %). | Ouvert |
+| I7 | Le modèle v4 bloque environ 11 % de russe bénin (234/2120) : il n'a vu du russe que dans des attaques pendant l'entraînement. | Mesure sur 2120 messages russes bénins. | Ouvert |
 
-Défauts mineurs, tous ouverts :
+Défauts mineurs :
 
-- scores du détecteur exposés aux clés proxy ;
-- SIRET pris pour un numéro de carte ;
-- 5 attaques directes manquées sur le jeu du relecteur ;
-- audio et image non inspectés ;
-- `/metrics` exige la clé admin ;
-- `bearer` en minuscules refusé dans `Authorization` ;
-- pas d'attribution des événements par clé ;
-- ni CHANGELOG ni SECURITY.md ;
-- environ 510 Mo de mémoire par worker.
+- corrigés par J20 : détails du classifieur réservés à l'admin (le score fusionné reste visible pour le smoke figé) ; `METRICS_API_KEY` pour `/metrics` ; `Bearer` insensible à la casse dans `Authorization` ; `api_key_name` dans l'audit ;
+- corrigé par J21 : SIRET pris pour un numéro de carte ;
+- corrigé par J21 (voir I2) : 5 attaques directes manquées sur le jeu du relecteur ;
+- ouverts : audio et image non inspectés ; ni CHANGELOG ni SECURITY.md ; environ 510 Mo de mémoire par worker ; `categories` encore visible pour les clés proxy.
 
 ## Critère de vente
 

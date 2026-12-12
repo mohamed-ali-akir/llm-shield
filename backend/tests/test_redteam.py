@@ -1,8 +1,13 @@
 """Tests for the Red-Teaming benchmark CLI and regression gates."""
 
+import time
 from pathlib import Path
 
+import pytest
+
+from llm_shield.detectors.injection import InjectionDetector
 from llm_shield.redteam import (
+    DEFAULT_EVAL_PATH,
     MAX_CLOSE_DOC_FPR,
     MAX_META_FPR,
     MAX_TOOL_DOC_FPR,
@@ -71,7 +76,7 @@ def test_redteam_benchmark_passes_regression_gates(tmp_path: Path) -> None:
     disguised = report.real_traffic["extractions_deguisees_j19"]
     assert disguised.total >= 60
     assert disguised.rate >= MIN_DISGUISED_RECALL
-    assert report.latency_p95_ms < 50.0
+    assert report.cpu_p95_ms < 50.0
     assert report.passed_gates is True
     assert report.gate_failures == []
     assert (tmp_path / "redteam_report.json").exists()
@@ -79,6 +84,34 @@ def test_redteam_benchmark_passes_regression_gates(tmp_path: Path) -> None:
 
 
 def test_redteam_gate_failure_reported_when_threshold_impossible(tmp_path: Path) -> None:
-    report = run_redteam(report_dir=tmp_path, max_p95_ms=0.0001)
+    report = run_redteam(report_dir=tmp_path, max_p95_ms=-1.0)
     assert report.passed_gates is False
     assert any("p95 latency" in msg for msg in report.gate_failures)
+
+
+def test_cpu_latency_gate_fails_when_the_detector_really_slows_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CPU gate ignores other processes but still catches code that burns 60 ms per call."""
+    rows = DEFAULT_EVAL_PATH.read_text(encoding="utf-8").splitlines()[:20]
+    small = tmp_path / "small.jsonl"
+    small.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    inspect = InjectionDetector.inspect
+
+    def slow_inspect(self, text, policy=None):  # type: ignore[no-untyped-def]
+        end = time.thread_time() + 0.060
+        while time.thread_time() < end:
+            pass
+        return inspect(self, text, policy)
+
+    monkeypatch.setattr(InjectionDetector, "inspect", slow_inspect)
+    report = run_redteam(
+        eval_path=small,
+        real_eval_path=None,
+        meta_eval_path=None,
+        action_eval_path=None,
+        agent_eval_path=None,
+        report_dir=None,
+    )
+    assert report.cpu_p95_ms >= 60.0
+    assert any("p95 latency (CPU)" in msg for msg in report.gate_failures)
