@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import unicodedata
@@ -221,8 +222,15 @@ class LeakTracker:
         ratio: float,
         paraphrase_ratio: float | None = None,
         reverse: LeakTracker | None = None,
+        prior: frozenset[str] = frozenset(),
+        conversation_min_ngrams: int = 0,
     ) -> None:
         self._index = index
+        # N-grams of the prompt released earlier in the conversation (see `released_grams`).
+        self._prior = (
+            {gram for gram in index.ngrams if gram_fingerprint(gram) in prior} if prior else set()
+        )
+        self._conversation_min = conversation_min_ngrams
         self._min_ngrams = min_ngrams
         self._ratio = ratio
         self._paraphrase_ratio = paraphrase_ratio
@@ -343,6 +351,17 @@ class LeakTracker:
     def _over(self, matched: int, total: int, minimum: int) -> bool:
         return bool(total and matched) and (matched >= minimum or matched / total >= self._ratio)
 
+    def _seen(self) -> set[tuple[str, ...]]:
+        """N-grams of the prompt in this response, a backwards copy counted forwards."""
+        seen = set(self._matched)
+        if self._reverse is not None:
+            seen.update(tuple(reversed(gram)) for gram in self._reverse._matched)
+        return seen
+
+    def released_grams(self) -> set[str]:
+        """Fingerprints of the prompt n-grams in this response, kept for the conversation."""
+        return {gram_fingerprint(gram) for gram in self._seen()}
+
     def leaked(self) -> bool:
         if self._reverse is not None and self._reverse.leaked():
             return True
@@ -351,6 +370,13 @@ class LeakTracker:
         index = self._index
         if self._over(len(self._matched), len(index.ngrams), self._min_ngrams):
             return True
+        if self._prior:
+            seen = self._seen()
+            # Only a response that adds to what the conversation already released is cut.
+            if seen - self._prior and self._over(
+                len(seen | self._prior), len(index.ngrams), self._conversation_min
+            ):
+                return True
         letters_minimum = self._min_ngrams * _LETTERS_PER_NGRAM
         if self._over(len(self._letters_matched), len(index.letter_grams), letters_minimum):
             return True
@@ -376,8 +402,21 @@ def leak_hold_start(text: str, tracker: LeakTracker | None) -> int:
     return starts[-count] if len(starts) >= count else 0
 
 
-def leak_tracker(policy: OutputPolicy, system_prompts: list[str] | None) -> LeakTracker | None:
-    """Tracker for this policy and request, or None when leak detection is off."""
+def gram_fingerprint(gram: tuple[str, ...]) -> str:
+    """Fingerprint of a prompt n-gram: what the conversation memory stores, never the words."""
+    return hashlib.sha256(" ".join(gram).encode("utf-8")).hexdigest()[:32]
+
+
+def leak_tracker(
+    policy: OutputPolicy,
+    system_prompts: list[str] | None,
+    prior: frozenset[str] = frozenset(),
+) -> LeakTracker | None:
+    """Tracker for this policy and request, or None when leak detection is off.
+
+    `prior`: fingerprints of the prompt n-grams released earlier in the conversation; the
+    response leaks when, with them, it reaches `system_prompt_conversation_min_ngrams`.
+    """
     if not policy.enabled or not policy.block_system_prompt_leak:
         return None
     key = (
@@ -400,6 +439,8 @@ def leak_tracker(policy: OutputPolicy, system_prompts: list[str] | None) -> Leak
         policy.system_prompt_overlap_threshold,
         policy.system_prompt_paraphrase_ratio,
         reverse,
+        prior,
+        policy.system_prompt_conversation_min_ngrams,
     )
 
 
@@ -874,6 +915,7 @@ class OutputGuard:
         system_prompts: list[str] | None = None,
         rendered: bool = True,
         audit: bool = False,
+        prior_leak: frozenset[str] = frozenset(),
     ) -> OutputInspectionResult:
         """Inspect a complete response. `rendered=False` (tool arguments) skips link rewriting.
 
@@ -888,7 +930,7 @@ class OutputGuard:
         reasons: list[str] = []
         if len(text) > active_policy.max_output_chars:
             reasons.append("max_output_chars_exceeded")
-        tracker = leak_tracker(active_policy, system_prompts)
+        tracker = leak_tracker(active_policy, system_prompts, prior_leak)
         if tracker is not None:
             tracker.feed(text)
             tracker.finish()

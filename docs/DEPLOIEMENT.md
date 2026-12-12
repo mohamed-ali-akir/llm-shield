@@ -36,6 +36,7 @@ Renseigner dans `.env` :
 | `LLM_SHIELD_OPENAI_API_KEY` (ou les variables Azure, ou `LLM_SHIELD_OLLAMA_BASE_URL`) | la clé ou l'adresse de l'amont |
 | `LLM_SHIELD_API_KEY` | première valeur générée : clé que l'application cliente enverra |
 | `LLM_SHIELD_ADMIN_API_KEY` | deuxième valeur : clé admin, à ne jamais donner à l'application |
+| `LLM_SHIELD_METRICS_API_KEY` | facultative : clé de lecture seule de `/metrics` pour Prometheus, distincte des autres |
 | `LLM_SHIELD_IP_HASH_SALT` | troisième valeur : sel de hachage des IP, à garder secret |
 
 Puis, dans `config/policy.yaml` :

@@ -465,7 +465,9 @@ def test_audit_mode_logs_injection_without_blocking_and_prod_rejects_default_sal
 
     # Audit mode must log attacks without blocking the request.
     audit_policy = ShieldPolicy(mode="audit")
-    cfg = Settings(provider="mock", db_path=tmp_path / "audit_mode.db")
+    cfg = Settings(
+        provider="mock", db_path=tmp_path / "audit_mode.db", expose_block_details_on_proxy=True
+    )
     client = TestClient(create_app(settings=cfg, policy=audit_policy))
 
     resp = client.post(
@@ -488,6 +490,7 @@ def test_rate_limit_429_has_security_headers_and_tool_guard_logs_scores(tmp_path
     cfg = Settings(
         provider="mock",
         db_path=tmp_path / "rl_tool.db",
+        expose_block_details_on_proxy=True,
         rate_limit_per_minute=2,
     )
     policy = ShieldPolicy()

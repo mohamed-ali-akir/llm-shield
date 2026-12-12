@@ -2,7 +2,8 @@
 
 Text goes through `FirewallEngine.inspect_output` (or one `GuardedStreamProcessor` per choice
 when streamed), with a masker that applies the output PII policy (per-type action, allowlist);
-tool-call arguments go through the same output guard and then get their PII restored,
+tool-call arguments go through the same output guard (on their decoded JSON values), then
+`output.tool_arguments_pii` masks the PII of someone else and the user's own values are restored,
 because the application's tool must receive the real values. Tool calls to a tool outside
 `limits.allowed_tools`, or whose arguments are blocked, are removed and the choice ends with
 `finish_reason: content_filter`.
@@ -27,6 +28,12 @@ from llm_shield.detectors.output_guard import (
     leak_tracker,
 )
 from llm_shield.detectors.pii import PIIMasker
+from llm_shield.detectors.tool_guard import (
+    argument_text,
+    map_argument_strings,
+    parse_arguments,
+    tool_argument_pii,
+)
 from llm_shield.firewall import FirewallContext, FirewallEngine, SafeStreamProcessor
 from llm_shield.policy import OutputPolicy
 
@@ -159,7 +166,11 @@ class ResponseGuard:
 
     def _inspect_text(self, text: str, rendered: bool = True) -> tuple[str, bool]:
         res = self._engine.inspect_output(
-            text, self._masker, self._ctx.system_prompts, rendered=rendered
+            text,
+            self._masker,
+            self._ctx.system_prompts,
+            rendered=rendered,
+            prior_leak=self._ctx.prior_leak,
         )
         self._would(res.would_block)
         if not res.blocked:
@@ -198,19 +209,48 @@ class ResponseGuard:
         if not self._tool_allowed(name) and self._violation([f"tool_not_allowed:{name}"]):
             return None
         arguments = function.get("arguments")
-        if isinstance(arguments, str):
-            safe, blocked = self._inspect_text(arguments, rendered=False)
-            return None if blocked else {**function, "arguments": safe}
         if arguments is None:
             return function
-        serialized = json.dumps(arguments, ensure_ascii=False)
-        safe, blocked = self._inspect_text(serialized, rendered=False)
-        if blocked:
-            return None
-        try:
-            return {**function, "arguments": json.loads(safe)}
-        except ValueError:
-            return {**function, "arguments": safe}
+        safe, blocked = self._inspect_arguments(arguments)
+        return None if blocked else {**function, "arguments": safe}
+
+    def _inspect_arguments(self, arguments: Any) -> tuple[Any, bool]:
+        """Safe arguments (same type as given, JSON kept valid) and whether to remove the call.
+
+        The decoded JSON values are checked like a response (secrets, protected strings, leak),
+        so an escape (`\\u002d`) cannot hide a value; then `output.tool_arguments_pii` applies to
+        PII the request did not contain, and the user's own values are restored.
+        """
+        parsed = parse_arguments(arguments)
+        decoded = argument_text(parsed)
+        if self._inspect_text(decoded, rendered=False)[1]:
+            return None, True
+        output = self._engine.policy.output
+        masked, reasons, blocked = tool_argument_pii(parsed, self._masker, output)
+        if blocked and self._violation(reasons):
+            return None, True
+        self._note(reasons)
+        unmask = self._masker.unmask if self._engine.policy.pii.unmask_response else str
+        # The prompt n-grams of the arguments count for the conversation (streamed or not).
+        grams = self._engine.prompt_leak(decoded, self._ctx.system_prompts)[1]
+        self._engine.record_conversation_leak(self._ctx.conversation, grams)
+        safe: Any = unmask(arguments) if isinstance(arguments, str) else None
+        # Nothing masked, and nothing restored inside JSON: the exact text is kept. Otherwise
+        # the values are re-encoded, so a quote or backslash in a restored value stays valid.
+        keep_text = (
+            isinstance(arguments, str)
+            and masked == parsed
+            and (safe == arguments or parsed is arguments)
+        )
+        if not keep_text:
+            safe = map_argument_strings(masked, unmask)
+            if isinstance(arguments, str) and parsed is not arguments:
+                safe = json.dumps(safe, ensure_ascii=False)
+        # The application sends these arguments back in the history: not classified again.
+        self._engine.remember_upstream(
+            safe if isinstance(safe, str) else json.dumps(safe, ensure_ascii=False)
+        )
+        return safe, False
 
     def inspect_tool_calls(self, calls: list[Any]) -> tuple[list[JSON], bool]:
         """Inspect tool calls; returns the calls kept and whether any was removed."""
@@ -264,13 +304,18 @@ class ResponseGuard:
             out["content"] = BLOCKED_OUTPUT_MESSAGE
         joined = "\n".join(_texts(message))
         combined: list[str] = []
-        if not filtered and self._engine.leaks_system_prompt(joined, self._ctx.system_prompts):
+        leaked, grams = self._engine.prompt_leak(
+            joined, self._ctx.system_prompts, self._ctx.prior_leak
+        )
+        if not filtered and leaked:
             combined = ["system_prompt_leak_detected"]
         elif not filtered and self._protected_found(joined):
             combined = [PROTECTED_LEAK]
         if combined and self._violation(combined):
             # Each field alone stayed under the threshold; together they leak the prompt.
             return {**out, "content": BLOCKED_OUTPUT_MESSAGE}, True
+        if not filtered:
+            self._engine.record_conversation_leak(self._ctx.conversation, grams)
         return out, filtered or removed
 
     def _protected_found(self, text: str) -> bool:
@@ -308,7 +353,9 @@ class ResponseGuard:
     def _new_state(self) -> _ChoiceState:
         # Every text field of a choice feeds the same leak tracker: a prompt split between
         # `content` and `reasoning_content` is counted once.
-        tracker = leak_tracker(self._engine.policy.output, self._ctx.system_prompts)
+        tracker = leak_tracker(
+            self._engine.policy.output, self._ctx.system_prompts, self._ctx.prior_leak
+        )
         return _ChoiceState(processor=self._stream_processor(tracker), tracker=tracker)
 
     def _blocked_choice(
@@ -376,6 +423,10 @@ class ResponseGuard:
                 return self._blocked_choice(state, index, processor.block_reasons)
         state.done = True
         self._collect(state)
+        if state.tracker is not None:
+            self._engine.record_conversation_leak(
+                self._ctx.conversation, state.tracker.released_grams()
+            )
         for processor in (state.processor, *state.extra.values()):
             self._note(processor.notes)
         out: list[JSON] = []

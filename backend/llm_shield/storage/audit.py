@@ -72,12 +72,18 @@ def _migration_3_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_decision ON audit_events(decision)")
 
 
+def _migration_4_key_name(conn: sqlite3.Connection) -> None:
+    """Name of the proxy key (never its value) that sent the request."""
+    _add_column(conn, "api_key_name", "TEXT")
+
+
 # Versioned migrations of the audit database, applied in order; PRAGMA user_version holds the
 # last one applied. Never edit a published migration: append a new one.
 MIGRATIONS = (
     (1, _migration_1_base),
     (2, _migration_2_audit_mode),
     (3, _migration_3_indexes),
+    (4, _migration_4_key_name),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -131,6 +137,8 @@ class AuditEvent(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     request_id: str = ""
     client_ip_hash: str = ""
+    # Name of the proxy key that sent the request (per-client attribution), never its value.
+    api_key_name: str | None = None
     endpoint: str
     model: str
     decision: Decision
@@ -242,8 +250,8 @@ class AuditStore:
                     injection_score, heuristic_score, ml_score,
                     pii_counts_json, matched_rules_json, categories_json,
                     output_blocked, output_reasons_json, latency_ms, sanitized_prompt_preview,
-                    would_block, would_block_reasons_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    would_block, would_block_reasons_json, api_key_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.created_at,
@@ -264,6 +272,7 @@ class AuditStore:
                     preview,
                     1 if event.would_block else 0,
                     json.dumps(event.would_block_reasons),
+                    event.api_key_name,
                 ),
             )
             event_id = int(cursor.lastrowid or 0)
@@ -371,6 +380,7 @@ class AuditStore:
                 created_at=str(row["created_at"]),
                 request_id=str(row["request_id"]),
                 client_ip_hash=str(row["client_ip_hash"]),
+                api_key_name=row["api_key_name"],
                 endpoint=str(row["endpoint"]),
                 model=str(row["model"]),
                 decision=row["decision"],

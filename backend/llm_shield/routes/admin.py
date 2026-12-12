@@ -23,6 +23,7 @@ def build_admin_router(
     engine: FirewallEngine,
     audit_store: AuditStore,
     verify_admin_key: Callable[..., None],
+    verify_metrics_key: Callable[..., None],
     detector: InjectionDetector | None = None,
 ) -> APIRouter:
     """Create an APIRouter grouping all admin and observability endpoints."""
@@ -84,7 +85,10 @@ def build_admin_router(
             "metrics": status.model_dump(),
         }
 
-    @router.get("/metrics")
+    # /metrics also answers the read-only metrics key (LLM_SHIELD_METRICS_API_KEY).
+    metrics_router = APIRouter(dependencies=[Depends(verify_metrics_key)])
+
+    @metrics_router.get("/metrics")
     async def prometheus_metrics(request: Request) -> Response:
         # Counters are kept by ShieldMetrics (see llm_shield.metrics), not rebuilt from the
         # audit table: the table is purged, the counters must never decrease.
@@ -96,4 +100,7 @@ def build_admin_router(
         body, content_type = await asyncio.to_thread(metrics.render)
         return Response(content=body, media_type=content_type)
 
-    return router
+    combined = APIRouter()
+    combined.include_router(router)
+    combined.include_router(metrics_router)
+    return combined

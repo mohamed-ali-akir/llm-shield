@@ -9,6 +9,10 @@ balancer each release part of the replies, so this memory is shared:
   file every worker already opens);
 - between machines through Redis when `LLM_SHIELD_REDIS_URL` is set.
 
+The same store keeps, per conversation turn, the fingerprints of the system prompt n-grams each
+released reply held, so a prompt extracted a few words per turn is counted over the conversation
+(`LeakTracker`, `output.system_prompt_conversation_min_ngrams`).
+
 Only SHA-256 fingerprints are stored, never text. Retention is bounded in time and in number of
 entries. A backend failure is never fatal and never accepts a text: the fingerprint is reported as
 unknown, so the assistant turn is classified like any other one (fail closed).
@@ -43,6 +47,10 @@ class ProvenanceStore(Protocol):
     def add(self, fingerprint: str) -> None: ...
 
     def contains(self, fingerprint: str) -> bool: ...
+
+    def add_leak_grams(self, conversation: str, grams: set[str]) -> None: ...
+
+    def leak_grams(self, conversations: list[str]) -> set[str]: ...
 
     def close(self) -> None: ...
 
@@ -112,6 +120,15 @@ class SQLiteProvenanceStore:
                 "CREATE INDEX IF NOT EXISTS idx_provenance_created_at "
                 "ON upstream_provenance(created_at)"
             )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_leaks ("
+                "conversation TEXT NOT NULL, gram TEXT NOT NULL, created_at REAL NOT NULL, "
+                "PRIMARY KEY (conversation, gram))"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversation_leaks_created_at "
+                "ON conversation_leaks(created_at)"
+            )
             self._conn.commit()
 
     def add(self, fingerprint: str) -> None:
@@ -149,6 +166,38 @@ class SQLiteProvenanceStore:
             return False
         return row is not None
 
+    def add_leak_grams(self, conversation: str, grams: set[str]) -> None:
+        if self._log_error.open():
+            return
+        now = float(self._clock())
+        try:
+            with self._lock:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO conversation_leaks (conversation, gram, created_at) "
+                    "VALUES (?, ?, ?)",
+                    [(conversation, gram, now) for gram in grams],
+                )
+                self._conn.commit()
+        except sqlite3.Error as exc:
+            self._log_error("add_leak_grams", exc)
+
+    def leak_grams(self, conversations: list[str]) -> set[str]:
+        if self._log_error.open() or not conversations:
+            return set()
+        cutoff = float(self._clock()) - self._retention_s
+        marks = ",".join("?" * len(conversations))
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT gram FROM conversation_leaks WHERE conversation IN ({marks}) "
+                    "AND created_at >= ?",
+                    (*conversations, cutoff),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            self._log_error("leak_grams", exc)
+            return set()
+        return {str(row[0]) for row in rows}
+
     def purge(self) -> None:
         """Delete expired fingerprints and the oldest ones beyond the entry cap."""
         try:
@@ -164,9 +213,10 @@ class SQLiteProvenanceStore:
         return int(row[0])
 
     def _purge_locked(self, now: float) -> None:
-        self._conn.execute(
-            "DELETE FROM upstream_provenance WHERE created_at < ?", (now - self._retention_s,)
-        )
+        for table in ("upstream_provenance", "conversation_leaks"):
+            self._conn.execute(
+                f"DELETE FROM {table} WHERE created_at < ?", (now - self._retention_s,)
+            )
         self._cap_locked()
         self._last_purge = time.monotonic()
 
@@ -175,6 +225,11 @@ class SQLiteProvenanceStore:
             "DELETE FROM upstream_provenance WHERE fingerprint IN ("
             "SELECT fingerprint FROM upstream_provenance ORDER BY created_at DESC "
             "LIMIT -1 OFFSET ?)",
+            (self._max_entries,),
+        )
+        self._conn.execute(
+            "DELETE FROM conversation_leaks WHERE rowid IN ("
+            "SELECT rowid FROM conversation_leaks ORDER BY created_at DESC LIMIT -1 OFFSET ?)",
             (self._max_entries,),
         )
 
@@ -228,6 +283,28 @@ class RedisProvenanceStore:
         except self._errors as exc:
             self._log_error("contains", exc)
             return False
+
+    def add_leak_grams(self, conversation: str, grams: set[str]) -> None:
+        if self._log_error.open():
+            return
+        key = f"{self._prefix}leak:{conversation}"
+        try:
+            pipe = self._client.pipeline()
+            pipe.sadd(key, *grams)
+            pipe.expire(key, self._ttl_s)
+            pipe.execute()
+        except self._errors as exc:
+            self._log_error("add_leak_grams", exc)
+
+    def leak_grams(self, conversations: list[str]) -> set[str]:
+        if self._log_error.open() or not conversations:
+            return set()
+        try:
+            members = self._client.sunion([f"{self._prefix}leak:{c}" for c in conversations])
+        except self._errors as exc:
+            self._log_error("leak_grams", exc)
+            return set()
+        return {m.decode() if isinstance(m, bytes) else str(m) for m in members}
 
     def close(self) -> None:
         with contextlib.suppress(*self._errors):

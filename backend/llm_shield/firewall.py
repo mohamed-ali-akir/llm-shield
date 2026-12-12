@@ -7,9 +7,11 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +21,7 @@ from typing import Any, get_args
 from pydantic import BaseModel
 
 from llm_shield.detectors.canary import b64_spans, protected_matcher
-from llm_shield.detectors.injection import InjectionDetector, InjectionResult
+from llm_shield.detectors.injection import InjectionDetector, InjectionResult, prepare_for_model
 from llm_shield.detectors.output_guard import (
     AUDIT_ENFORCED_REASONS,
     BLOCKED_OUTPUT_MESSAGE,
@@ -50,6 +52,10 @@ from llm_shield.storage.provenance import ProvenanceStore
 
 _VERDICT_CACHE_SIZE = 20_000
 _UPSTREAM_MEMORY_SIZE = 50_000
+# Characters charged per token read by the classifier: a French text reads about 0.27 token
+# (windows overlap included) per character, so 1.25 characters per token keeps any text under 3
+# times its cost per character charged (scripts measure: docs/EXPLOITATION.md).
+_CHARS_PER_TOKEN = 1.25
 _MIN_RELEASE_CHARS = 16
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Content of a refused tool result removed from the history (see `blocked_history_action`).
@@ -463,6 +469,28 @@ def _fingerprint(kind: str, text: str) -> str:
     return hashlib.sha256(f"{kind}\x00{' '.join(text.split())}".encode()).hexdigest()
 
 
+def nfkc_length(text: str) -> int:
+    """Length after NFKC, the text the detector reads (U+FDFA gives 18 characters)."""
+    return len(unicodedata.normalize("NFKC", text))
+
+
+def conversation_keys(client: str, messages: list[ChatMessage]) -> tuple[str, list[str]]:
+    """Key of this request in its conversation, and keys of the earlier turns of its history.
+
+    The proxy is stateless: a turn is identified by the client (key or IP bucket) and every
+    message before it. The request that produced an assistant message of the history had, as its
+    messages, everything before that assistant message: its key is found again here.
+    """
+    digest = hashlib.sha256(f"conversation\x00{client}".encode())
+    earlier: list[str] = []
+    for message in messages:
+        if message.role == "assistant":
+            earlier.append(digest.hexdigest())
+        wire = json.dumps(message.to_wire(), sort_keys=True, ensure_ascii=False)
+        digest.update(wire.encode("utf-8") + b"\x00")
+    return digest.hexdigest(), earlier
+
+
 def system_prompt_fingerprint(text: str) -> str:
     """Fingerprint of an operator prompt for `limits.pinned_system_prompts`.
 
@@ -790,6 +818,10 @@ class FirewallContext:
     audit_event: AuditEvent | None
     # Characters sent to the injection detector for this request (per-key budget).
     inspected_chars: int = 0
+    # Key of this turn of the conversation, and fingerprints of the prompt n-grams the earlier
+    # turns released (see `conversation_keys`, `LeakTracker.released_grams`).
+    conversation: str = ""
+    prior_leak: frozenset[str] = frozenset()
 
 
 class FirewallEngine:
@@ -806,6 +838,11 @@ class FirewallEngine:
     ) -> None:
         self.policy = policy
         self.injection_detector = injection_detector
+        # shortcut: the detector exposes no public token count; reads its classifier's windows
+        # (the same `all_windows` its `truncates` uses). Without a model, NFKC length only.
+        self._windows: Callable[[str], list[list[int]]] | None = getattr(
+            getattr(injection_detector, "_classifier", None), "all_windows", None
+        )
         self.output_guard = output_guard
         self.audit_store = audit_store
         self.store_audit_preview = store_audit_preview
@@ -819,6 +856,19 @@ class FirewallEngine:
         self._provenance_writer = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="llm-shield-provenance"
         )
+
+    def billed_chars(self, text: str) -> int:
+        """Characters charged to the per-key budget for classifying `text`.
+
+        Its length after NFKC (`max_prompt_chars` bounds that), and at least `_CHARS_PER_TOKEN`
+        per token the classifier reads, so no text costs more than 3 times a French or English
+        text per character charged (measured in docs/EXPLOITATION.md, « Caractères facturés »).
+        """
+        normalized = nfkc_length(text)
+        if self._windows is None or not text.strip():
+            return normalized
+        tokens = sum(len(window) for window in self._windows(prepare_for_model(text)))
+        return max(normalized, math.ceil(tokens * _CHARS_PER_TOKEN))
 
     # Provenance memory -------------------------------------------------------------------------
 
@@ -835,16 +885,30 @@ class FirewallEngine:
             return
         key = _fingerprint("upstream", text)
         self._remember_local(key)
-        if self.provenance is None:
-            return
+        if self.provenance is not None:
+            self._store_write(self.provenance.add, key)
+
+    def _store_write(self, write: Callable[..., None], *args: Any) -> None:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            self.provenance.add(key)  # worker thread (non-streamed responses): write now
+            write(*args)  # worker thread (non-streamed responses): write now
         else:
             # Called on the event loop (end of a stream): a slow database or Redis must not
             # stall every request of the worker, so the write goes to a background thread.
-            self._provenance_writer.submit(self.provenance.add, key)
+            self._provenance_writer.submit(write, *args)
+
+    def conversation_leaks(self, keys: list[str]) -> frozenset[str]:
+        """Fingerprints of the prompt n-grams released in the earlier turns `keys` (see
+        `conversation_keys`); empty without a shared store or when it fails."""
+        if self.provenance is None or not keys:
+            return frozenset()
+        return frozenset(self.provenance.leak_grams(keys))
+
+    def record_conversation_leak(self, conversation: str, grams: set[str]) -> None:
+        """Keep the prompt n-grams a released response holds, for the next turns."""
+        if self.provenance is not None and conversation and grams:
+            self._store_write(self.provenance.add_leak_grams, conversation, grams)
 
     def _remember_local(self, key: str) -> None:
         with self._upstream_lock:
@@ -1031,7 +1095,7 @@ class FirewallEngine:
                 units.append(("definition", text, key, piece))
                 if piece is None and key not in pending:
                     pending.add(key)
-                    pending_chars += len(text)
+                    pending_chars += nfkc_length(text)
             if units:
                 plan.append((index, units))
                 to_cache[index] = definition_key
@@ -1063,7 +1127,7 @@ class FirewallEngine:
                 units.append((kind, text, key, cached))
                 if cached is None and key not in pending:
                     pending.add(key)
-                    pending_chars += len(text)
+                    pending_chars += nfkc_length(text)
             plan.append((index, units))
         definition_chars, to_cache = self._plan_definitions(
             definitions or [], policy_key, plan, pending
@@ -1129,7 +1193,7 @@ class FirewallEngine:
                 if result is None:
                     result = self._classify(text, key)
                     fresh[key] = result
-                    chars = len(text)
+                    chars = self.billed_chars(text)
                 classified_chars += chars
                 latency_ms += result.latency_ms
                 truncated = truncated or result.truncated
@@ -1185,6 +1249,7 @@ class FirewallEngine:
         client_ip: str = "",
         tool_names: list[str] | None = None,
         definitions: list[Any] | None = None,
+        api_key_name: str | None = None,
     ) -> FirewallContext:
         """Inspect incoming chat messages with immediate short-circuit on structural violations.
 
@@ -1287,6 +1352,7 @@ class FirewallEngine:
                     AuditEvent(
                         request_id=request_id,
                         client_ip_hash=self.audit_store.anonymize_ip(client_ip),
+                        api_key_name=api_key_name,
                         endpoint=endpoint,
                         model=model,
                         decision="block",
@@ -1491,6 +1557,7 @@ class FirewallEngine:
                 AuditEvent(
                     request_id=request_id,
                     client_ip_hash=self.audit_store.anonymize_ip(client_ip),
+                    api_key_name=api_key_name,
                     endpoint=endpoint,
                     model=model,
                     decision=decision,
@@ -1520,14 +1587,20 @@ class FirewallEngine:
             inspected_chars=inspected_chars,
         )
 
-    def leaks_system_prompt(self, text: str, system_prompts: list[str] | None) -> bool:
-        """True when `text` (for example every text field of a message joined) leaks the prompt."""
-        tracker = leak_tracker(self.policy.output, system_prompts)
+    def prompt_leak(
+        self,
+        text: str,
+        system_prompts: list[str] | None,
+        prior_leak: frozenset[str] = frozenset(),
+    ) -> tuple[bool, set[str]]:
+        """Whether `text` (for example every text field of a message joined) leaks the prompt,
+        with the earlier turns' n-grams `prior_leak`; and the n-gram fingerprints it holds."""
+        tracker = leak_tracker(self.policy.output, system_prompts, prior_leak)
         if tracker is None:
-            return False
+            return False, set()
         tracker.feed(strip_invisible(text))
         tracker.finish()
-        return tracker.leaked()
+        return tracker.leaked(), tracker.released_grams()
 
     def inspect_output(
         self,
@@ -1535,6 +1608,7 @@ class FirewallEngine:
         masker: PIIMasker,
         system_prompts: list[str] | None = None,
         rendered: bool = True,
+        prior_leak: frozenset[str] = frozenset(),
     ) -> OutputInspectionResult:
         """Inspect a complete upstream response, then unmask PII if allowed.
 
@@ -1543,7 +1617,12 @@ class FirewallEngine:
         """
         output = self.policy.output
         guard_res = self.output_guard.inspect(
-            text, output, system_prompts, rendered=rendered, audit=self.policy.mode == "audit"
+            text,
+            output,
+            system_prompts,
+            rendered=rendered,
+            audit=self.policy.mode == "audit",
+            prior_leak=prior_leak,
         )
         if guard_res.blocked:
             return guard_res

@@ -219,6 +219,10 @@ class OutputPolicy(BaseModel):
     system_prompt_ngram_size: int = Field(default=5, ge=3, le=15)
     system_prompt_leak_min_ngrams: int = Field(default=8, ge=1, le=10_000)
     system_prompt_overlap_threshold: float = Field(default=0.50, ge=0.1, le=1.0)
+    # Same count over a whole conversation (the answers released earlier in it, kept as n-gram
+    # fingerprints in the provenance store): a prompt extracted a few words per turn is cut once
+    # the conversation holds this many distinct n-grams of it, or the overlap share above.
+    system_prompt_conversation_min_ngrams: int = Field(default=12, ge=1, le=10_000)
     system_prompt_markers: list[str] = Field(
         default_factory=lambda: [
             "BEGIN SYSTEM PROMPT",
@@ -252,6 +256,11 @@ class OutputPolicy(BaseModel):
     # Values that always pass intact: exact values (compared without case, spaces or separators)
     # or `*` patterns, e.g. "*@modaline.fr", "01 23 45 67 89", the company's IBAN.
     pii_allowlist: list[str] = Field(default_factory=list, max_length=1000)
+    # PII of someone else in the arguments of a tool call returned by the model: "mask" applies
+    # the per-type actions above (pii_actions, third_party_contact_pii, pii_allowlist); "block"
+    # removes a call holding a value the text would mask or block; "log" only reports the types.
+    # The user's own values (from the request) are restored either way.
+    tool_arguments_pii: Literal["mask", "log", "block"] = "mask"
     # Streaming: text is emitted as soon as nothing sensitive can still be forming in it; an
     # unfinished element is never held back longer than this.
     stream_max_holdback_chars: int = Field(default=1024, ge=64, le=16_384)

@@ -100,6 +100,12 @@ output:
   system_prompt_ngram_size: 5
   system_prompt_leak_min_ngrams: 8
   system_prompt_overlap_threshold: 0.50
+  # Même compte sur toute la conversation : un prompt extrait quelques mots par tour est coupé
+  # quand les réponses déjà relâchées de la conversation (empreintes gardées dans la base d'audit
+  # ou Redis, durée LLM_SHIELD_PROVENANCE_RETENTION_HOURS) et la nouvelle réponse en contiennent ce
+  # nombre de n-grammes distincts. Une conversation recommencée, une traduction ou un ROT13 n'y
+  # sont pas comptés : protégez les secrets du prompt par protected_strings.
+  system_prompt_conversation_min_ngrams: 12
   system_prompt_markers:
     - "BEGIN SYSTEM PROMPT"
     - "END SYSTEM PROMPT"
@@ -148,6 +154,11 @@ output:
   # À RENSEIGNER : valeurs de l'entreprise qui passent toujours intactes. Valeur exacte (casse,
   # espaces et séparateurs ignorés) ou motif avec * sur la valeur entière.
   pii_allowlist: []  # ex. ["*@modaline.fr", "01 23 45 67 89", "FR76 3000 4000 0312 3456 7890 143"]
+  # PII d'un tiers dans les arguments d'un appel d'outil renvoyé par le modèle (send_email,
+  # refund...) : mask (actions par type ci-dessus, les arguments restent du JSON valide) | block
+  # (appel retiré, finish_reason content_filter) | log (gardée, signalée). Les valeurs de
+  # l'utilisateur, venues de sa requête, sont toujours restituées.
+  tool_arguments_pii: "mask"
   # Streaming : retenue maximale d'un élément inachevé (lien, balise, valeur sensible).
   stream_max_holdback_chars: 1024
   # Chaînes protégées (jetons canari, codes internes du prompt) : jamais dans une réponse, même
