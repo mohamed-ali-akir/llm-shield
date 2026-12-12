@@ -54,7 +54,7 @@ def _guards(dependant: Dependant) -> set[str]:
 
 
 def _inventory(app: FastAPI) -> dict[tuple[str, str], str]:
-    """(méthode, chemin) -> "proxy", "admin" ou "public"."""
+    """(méthode, chemin) -> "proxy", "admin", "inspect" (proxy ou admin) ou "public"."""
     found: dict[tuple[str, str], str] = {}
     _collect(list(app.routes), found)
     return found
@@ -73,9 +73,11 @@ def _collect(routes: list[Any], found: dict[tuple[str, str], str]) -> None:
             guards = _guards(route.dependant)
             kind = (
                 "admin"
-                if "verify_admin_key" in guards
+                if guards & {"verify_admin_key", "verify_metrics_key"}
                 else "proxy"
                 if "verify_proxy_key" in guards
+                else "inspect"
+                if "verify_inspect_key" in guards
                 else "public"
             )
             for method in route.methods:
@@ -135,5 +137,7 @@ def test_guarded_routes_refuse_missing_or_wrong_keys(tmp_path: Path, dist: Path)
         assert _call(client, method, path, None) == 401, (method, path)
         if kind == "admin":
             assert _call(client, method, path, PROXY_KEY) == 401, (method, path)
-        else:
+        elif kind == "proxy":
             assert _call(client, method, path, ADMIN_KEY) == 401, (method, path)
+        else:  # inspection endpoints: proxy keys, and the admin key for the classifier details
+            assert _call(client, method, path, "not-a-key") == 401, (method, path)

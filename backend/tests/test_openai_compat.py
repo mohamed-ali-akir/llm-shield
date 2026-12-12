@@ -454,7 +454,8 @@ def test_upstream_response_is_returned_as_is(tmp_path: Path) -> None:
     shield = data.pop("llm_shield")
     assert data == OPENAI_COMPLETION
     assert shield["decision"] == "allow" and shield["output_blocked"] is False
-    assert "injection_score" in shield and "pii_counts" in shield
+    # The score is an attack oracle: only with LLM_SHIELD_EXPOSE_BLOCK_DETAILS_ON_PROXY.
+    assert "injection_score" not in shield and "pii_counts" in shield
 
 
 def test_tool_calls_are_relayed_with_pii_restored(tmp_path: Path) -> None:

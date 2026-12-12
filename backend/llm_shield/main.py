@@ -23,13 +23,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from llm_shield import __version__
 from llm_shield.config import Settings
 from llm_shield.detectors.injection import InjectionDetector
-from llm_shield.detectors.output_guard import OutputGuard
+from llm_shield.detectors.output_guard import AUDIT_ENFORCED_REASONS, OutputGuard
 from llm_shield.detectors.tool_guard import ToolCallDecision, ToolCallGuard
 from llm_shield.firewall import (
     INPUT_NOTES,
     FirewallContext,
     FirewallEngine,
     InspectionSummary,
+    conversation_keys,
+    nfkc_length,
     request_definitions,
 )
 from llm_shield.inspection_limits import InspectionGate, InspectionRejected, build_char_budget
@@ -60,6 +62,7 @@ from llm_shield.security import (
     RateLimitBackendError,
     RateLimitPolicy,
     SecurityMiddleware,
+    bearer_token,
     build_rate_limiter,
 )
 from llm_shield.storage.audit import AuditEvent, AuditStore
@@ -147,13 +150,17 @@ def _req_id(request: Request) -> str:
     return str(getattr(request.state, "request_id", ""))
 
 
+# Classifier details hidden from proxy keys (an oracle to tune an attack under the threshold).
+_CLASSIFIER_DETAILS = {"heuristic_score", "ml_score", "matched_rules"}
+
+
 def _constant_time_bearer_ok(authorization: str | None, expected_secret: str) -> bool:
     if not expected_secret:
         return True
-    if not authorization:
+    token = bearer_token(authorization)
+    if token is None:
         return False
-    expected = f"Bearer {expected_secret}"
-    return hmac.compare_digest(authorization.encode("utf-8"), expected.encode("utf-8"))
+    return hmac.compare_digest(token.encode("utf-8"), expected_secret.encode("utf-8"))
 
 
 def upstream_failure(exc: Exception) -> tuple[int, JSON]:
@@ -383,6 +390,28 @@ def create_app(
             _log_auth_failure("admin", request)
             raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
 
+    def verify_metrics_key(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        metrics_key = cfg.metrics_api_key.get_secret_value().strip()
+        if not (metrics_key and _constant_time_bearer_ok(authorization, metrics_key)):
+            verify_admin_key(request, authorization)
+
+    def verify_inspect_key(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        # The inspection endpoints answer the admin key too, with the classifier's details.
+        if not keyring.is_admin(authorization):
+            verify_proxy_key(request, authorization)
+
+    def _shows_details(request: Request) -> bool:
+        """Classifier scores and rules: for the admin key, or every key if the operator says so."""
+        return cfg.expose_block_details_on_proxy or keyring.is_admin(
+            request.headers.get("Authorization")
+        )
+
     def _token_cap() -> int:
         # The environment can only lower the policy's ceiling, never lift it.
         policy_cap = engine.policy.limits.max_output_tokens
@@ -487,12 +516,14 @@ def create_app(
     def _shield_info(ctx: FirewallContext, guard: ResponseGuard, capped: JSON) -> JSON:
         info: JSON = {
             "decision": ctx.summary.decision,
-            "injection_score": ctx.summary.injection.score,
             "pii_counts": ctx.summary.pii_counts,
             "output_blocked": guard.blocked,
             "output_notes": guard.notes,
             "latency_ms": ctx.summary.latency_ms,
         }
+        if cfg.expose_block_details_on_proxy:
+            # A score on every answer is an oracle to tune an attack just under the threshold.
+            info["injection_score"] = ctx.summary.injection.score
         # What the shield changed in, or let through unread from, the request: the application
         # needs it (a trimmed history is not the conversation it sent).
         input_notes = [r for r in ctx.summary.reasons if r in INPUT_NOTES]
@@ -522,6 +553,9 @@ def create_app(
                 503, "Inspection budget backend unavailable. Please retry later.", 5
             ) from exc
 
+    def _client_bucket(request: Request) -> str:
+        return str(getattr(request.state, "client_bucket", "") or f"ip:{_client_ip(request)}")
+
     async def _bounded(
         request: Request, run: Callable[[], _T], chars_of: Callable[[_T], int]
     ) -> _T:
@@ -530,7 +564,7 @@ def create_app(
         `chars_of` gives the characters the inspection sent to the classifier, charged to the
         budget afterwards.
         """
-        bucket = str(getattr(request.state, "client_bucket", "") or f"ip:{_client_ip(request)}")
+        bucket = _client_bucket(request)
         char_limit = cfg.inspect_chars_per_minute
         if char_limit > 0:
             wait_s = await _budget_call(char_budget.exhausted(bucket, char_limit), before=True)
@@ -567,7 +601,7 @@ def create_app(
         tool_names: list[str],
         definitions: list[Any] | None = None,
     ) -> FirewallContext:
-        return await _bounded(
+        ctx = await _bounded(
             request,
             lambda: engine.inspect_messages(
                 messages,
@@ -578,9 +612,15 @@ def create_app(
                 _client_ip(request),
                 tool_names,
                 definitions,
+                getattr(request.state, "api_key_name", None),
             ),
             lambda ctx: ctx.inspected_chars,
         )
+        if ctx.system_prompts and not ctx.summary.blocked:
+            # Prompt n-grams the earlier turns of this conversation released (multi-turn leak).
+            ctx.conversation, earlier = conversation_keys(_client_bucket(request), messages)
+            ctx.prior_leak = await asyncio.to_thread(engine.conversation_leaks, earlier)
+        return ctx
 
     @application.exception_handler(InspectionRejected)
     async def _inspection_rejected(request: Request, exc: InspectionRejected) -> JSONResponse:
@@ -791,8 +831,20 @@ def create_app(
 
         return StreamingResponse(ndjson(), media_type="application/x-ndjson", headers=headers)
 
-    @application.post("/api/v1/inspect", dependencies=[Depends(verify_proxy_key)])
-    async def inspect_prompt(request: Request, req: InspectRequest) -> InspectResponse:
+    def _public(request: Request, result: BaseModel, details: Any) -> JSONResponse:
+        """`result` without the classifier's `details` unless the caller may see them."""
+        hidden = None if _shows_details(request) else details
+        return JSONResponse(result.model_dump(mode="json", exclude=hidden))
+
+    def _inspect_response(request: Request, result: InspectResponse) -> JSONResponse:
+        return _public(request, result, {"inspection": {"injection": _CLASSIFIER_DETAILS}})
+
+    @application.post(
+        "/api/v1/inspect",
+        dependencies=[Depends(verify_inspect_key)],
+        response_model=InspectResponse,
+    )
+    async def inspect_prompt(request: Request, req: InspectRequest) -> JSONResponse:
         ctx = await _inspect_request(
             request,
             [ChatMessage(role="user", content=req.prompt)],
@@ -801,7 +853,7 @@ def create_app(
             [],
         )
         if ctx.summary.blocked or not req.run_completion:
-            return InspectResponse(inspection=ctx.summary)
+            return _inspect_response(request, InspectResponse(inspection=ctx.summary))
 
         payload: JSON = {
             "model": req.model,
@@ -820,35 +872,51 @@ def create_app(
         choices = data.get("choices") or [{}]
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         text = content_text(message.get("content")) if isinstance(message, dict) else ""
-        return InspectResponse(
-            inspection=ctx.summary,
-            response_text=text,
-            output_blocked=guard.blocked,
-            output_reasons=guard.reasons,
+        return _inspect_response(
+            request,
+            InspectResponse(
+                inspection=ctx.summary,
+                response_text=text,
+                output_blocked=guard.blocked,
+                output_reasons=guard.reasons,
+            ),
         )
 
-    @application.post("/api/v1/tools/inspect", dependencies=[Depends(verify_proxy_key)])
-    async def inspect_tool_call(request: Request, req: ToolInspectRequest) -> ToolCallDecision:
+    @application.post(
+        "/api/v1/tools/inspect",
+        dependencies=[Depends(verify_inspect_key)],
+        response_model=ToolCallDecision,
+    )
+    async def inspect_tool_call(request: Request, req: ToolInspectRequest) -> JSONResponse:
         start = time.perf_counter()
         allowed = set(engine.policy.limits.allowed_tools)
         guard = ToolCallGuard(allowed_tools=allowed, injection_detector=detector)
-        size = len(req.arguments if isinstance(req.arguments, str) else json.dumps(req.arguments))
-        if size > engine.policy.limits.max_prompt_chars:
+        raw = req.arguments if isinstance(req.arguments, str) else json.dumps(req.arguments)
+        limit = engine.policy.limits.max_prompt_chars
+        # Bounded and charged like a chat message: NFKC length, then tokens read.
+        size = len(raw) if len(raw) > limit else nfkc_length(raw)
+        if size > limit:
             # Same bound on the classifier cost as the chat endpoints.
             decision = ToolCallDecision(
                 tool_name=req.tool_name, allowed=False, reasons=["max_prompt_chars_exceeded"]
             )
         else:
-            decision = await _bounded(
-                request,
-                lambda: guard.inspect(req.tool_name, req.arguments, engine.policy),
-                lambda _decision: size,
-            )
+            billed: list[int] = []
+
+            def run() -> ToolCallDecision:
+                # In the inspection slot, off the event loop: tokenizing costs like classifying.
+                billed.append(engine.billed_chars(raw))
+                return guard.inspect(req.tool_name, req.arguments, engine.policy)
+
+            decision = await _bounded(request, run, lambda _decision: billed[0])
         would_block: list[str] = []
+        enforced = {"tool_argument_secret_detected", *AUDIT_ENFORCED_REASONS}
         if engine.policy.mode == "audit" and not decision.allowed:
-            # Audit mode: report what would have been refused, let the caller run the tool.
+            # Audit mode: report what would have been refused, let the caller run the tool,
+            # except a secret (refused in both modes, as in a response).
             would_block = list(decision.reasons)
-            decision = decision.model_copy(update={"allowed": True})
+            if not enforced.intersection(decision.reasons):
+                decision = decision.model_copy(update={"allowed": True})
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
         await asyncio.to_thread(
             audit_store.record,
@@ -868,14 +936,15 @@ def create_app(
                 sanitized_prompt_preview=(
                     f"[tool] {req.tool_name}" if cfg.audit_store_preview else ""
                 ),
+                api_key_name=getattr(request.state, "api_key_name", None),
             ),
         )
-        return decision
+        return _public(request, decision, {"injection_score", "heuristic_score", "ml_score"})
 
     application.state.engine = engine
     application.state.inspection_gate = inspection_gate
     application.include_router(
-        build_admin_router(cfg, engine, audit_store, verify_admin_key, detector)
+        build_admin_router(cfg, engine, audit_store, verify_admin_key, verify_metrics_key, detector)
     )
 
     dist_dir = cfg.frontend_dist_dir

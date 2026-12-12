@@ -52,13 +52,15 @@ export interface PIIMatch {
   placeholder: string | null;
 }
 
+// Scores and rules are returned to the admin key only (or with
+// LLM_SHIELD_EXPOSE_BLOCK_DETAILS_ON_PROXY).
 export interface InjectionResult {
   score: number;
-  heuristic_score: number;
-  ml_score: number;
+  heuristic_score?: number;
+  ml_score?: number;
   flagged: boolean;
   blocked: boolean;
-  matched_rules: string[];
+  matched_rules?: string[];
   categories: string[];
   latency_ms: number;
 }
@@ -92,6 +94,7 @@ export interface AuditEvent {
   created_at: string;
   request_id?: string;
   client_ip_hash?: string;
+  api_key_name?: string | null;
   endpoint: string;
   model: string;
   decision: Decision;

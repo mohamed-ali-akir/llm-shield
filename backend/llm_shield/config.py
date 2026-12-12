@@ -112,6 +112,9 @@ class Settings(BaseSettings):
     api_key: SecretStr = SecretStr("")
     proxy_keys: SecretStr = SecretStr("")
     admin_api_key: SecretStr = SecretStr("")
+    # Read-only key for a Prometheus scraper: GET /metrics and nothing else (the admin key also
+    # reads /metrics). Must differ from the admin key and every proxy key.
+    metrics_api_key: SecretStr = SecretStr("")
     ip_hash_salt: SecretStr = SecretStr("llm-shield-dev-ip-salt")
 
     # Security & resilience knobs
@@ -182,6 +185,13 @@ class Settings(BaseSettings):
         if unknown:
             raise ValueError(
                 f"LLM_SHIELD_RATE_LIMIT_PER_KEY names unknown proxy keys: {', '.join(unknown)}."
+            )
+
+        metrics_key = self.metrics_api_key.get_secret_value().strip()
+        if metrics_key and metrics_key in (*proxy_keys.values(), self.effective_admin_key()):
+            raise ValueError(
+                "LLM_SHIELD_METRICS_API_KEY must be distinct from the admin key and every proxy "
+                "key: it only reads /metrics."
             )
 
         if self.env == "production":

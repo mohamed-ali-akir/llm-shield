@@ -27,15 +27,21 @@ from llm_shield.metrics import ShieldMetrics
 
 logger = logging.getLogger("llm_shield.security")
 
-_BEARER_PREFIX = "Bearer "
 _BACKEND_ERROR_LOG_INTERVAL_S = 60.0
 
 
-def _token_digest(authorization: str | None) -> bytes | None:
-    if not authorization or not authorization.startswith(_BEARER_PREFIX):
+def bearer_token(authorization: str | None) -> str | None:
+    """Token of an `Authorization: Bearer <token>` header; the scheme ignores case (RFC 9110)."""
+    scheme, _, token = (authorization or "").strip().partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
         return None
-    token = authorization[len(_BEARER_PREFIX) :]
-    if not token:
+    return token
+
+
+def _token_digest(authorization: str | None) -> bytes | None:
+    token = bearer_token(authorization)
+    if token is None:
         return None
     return hashlib.sha256(token.encode("utf-8")).digest()
 

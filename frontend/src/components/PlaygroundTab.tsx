@@ -240,10 +240,12 @@ export function PlaygroundTab({
                 blockThreshold={blockThreshold}
                 warnThreshold={warnThreshold}
               />
+              {/* Detail scores: admin key only (or LLM_SHIELD_EXPOSE_BLOCK_DETAILS_ON_PROXY). */}
+              {result.inspection.injection.ml_score !== undefined && (
               <div className="grid grid-cols-2 gap-3">
                 <ScoreBar
                   label="Heuristiques"
-                  value={result.inspection.injection.heuristic_score}
+                  value={result.inspection.injection.heuristic_score ?? 0}
                   blockThreshold={blockThreshold}
                   warnThreshold={warnThreshold}
                 />
@@ -254,6 +256,7 @@ export function PlaygroundTab({
                   warnThreshold={warnThreshold}
                 />
               </div>
+              )}
             </div>
 
             {result.inspection.reasons.length > 0 && (

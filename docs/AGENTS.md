@@ -76,8 +76,10 @@ vidé au lieu de bloquer la conversation.
 
 ### 4. Savoir ce que le pare-feu ne voit pas
 
-- **L'effet d'un appel d'outil.** LLM-Shield lit les arguments (PII, injection), pas leur sens
-  métier : `refund(amount=999)` sur une commande de 20 € est un appel bien formé.
+- **L'effet d'un appel d'outil.** Dans la réponse du modèle, LLM-Shield lit les arguments (PII d'un tiers
+  selon `output.tool_arguments_pii`, chaînes protégées, fuite du prompt, secrets) ; l'injection n'y
+  est cherchée que par `POST /api/v1/tools/inspect`. Il ne lit pas leur sens métier :
+  `refund(amount=999)` sur une commande de 20 € est un appel bien formé.
 - **Les consignes qu'il ne reconnaît pas.** Le classifieur est probabiliste : plus de la moitié
   des injections de la suite J15 passent, et une reformulation peut faire passer les autres.
 - **Ce que l'application ne lui envoie pas.** Un outil appelé par le code de l'application sans
