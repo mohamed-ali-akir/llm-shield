@@ -48,14 +48,15 @@ jobs:
           PYTHONPATH: backend
         run: .venv/bin/python -P scripts/evaluer.py
 
+      # Built before the tests: backend/tests/test_image_docker.py inspects this image.
+      - name: Verify production Docker image builds
+        run: docker build --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t llm-shield:ci .
+
       - name: Run full verification (lint, typecheck, tests, build)
         run: .venv/bin/python scripts/check.py
 
       - name: Run Red-Teaming regression gates (frozen test set)
         run: make redteam
-
-      - name: Verify production Docker image builds
-        run: docker build -t llm-shield:ci .
 
       - name: Validate docker-compose.yml and start the production container
         env:

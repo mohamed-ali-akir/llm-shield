@@ -415,11 +415,16 @@ def _run(cmd: list[str], env: dict[str, str] | None = None) -> int:
     return subprocess.run(cmd, check=False, cwd=ROOT, env=env).returncode
 
 
-def run_check(rapide: bool) -> bool:
+def run_check(rapide: bool, nonce: str | None = None) -> bool:
+    """check.py ; avec le nonce des mesures de ce passage, que les tests de cohérence exigent."""
     JUNIT.unlink(missing_ok=True)
     junit = f"--junitxml={JUNIT.relative_to(ROOT).as_posix()}"  # relatif : pas d'espace à couper
     addopts = f"{os.environ.get('PYTEST_ADDOPTS', '')} {junit}".strip()
     env = {**os.environ, "PYTEST_ADDOPTS": addopts}
+    if nonce is not None:
+        env[NONCE_ENV] = nonce
+    else:  # mode rapide : aucun rapport de ce passage, pas de nonce hérité du shell
+        env.pop(NONCE_ENV, None)
     cmd = [sys.executable, "scripts/check.py"] + (["--backend-only"] if rapide else [])
     return _run(cmd, env) == 0
 
@@ -603,7 +608,13 @@ def score(
     smoke: dict[str, bool],
     steps: dict[str, str] | None,
     nonce: str | None,
+    rapports_en_echec: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
+    """Points d'un critère (règles 1 à 3).
+
+    `rapports_en_echec` : rapports dont le script de mesure est sorti en échec. Un tel rapport ne
+    vaut au mieux que la moitié (seuil « moitié » de l'Exigé, comme D4), sinon ZERO, jamais ABSENT.
+    """
     preuves: list[dict[str, str]] = []
     for t in crit.tests:
         etat = ABSENT if not (TESTS / t).is_file() else (PLEIN if tests.get(t) else KO)
@@ -621,6 +632,8 @@ def score(
             etat = ABSENT if r is None else fn(r)
         except (KeyError, TypeError, ValueError, AttributeError):
             etat = ZERO
+        if name in rapports_en_echec:
+            etat = MOITIE if etat == MOITIE else ZERO
         preuves.append({"type": "rapport", "nom": name, "etat": etat})
     for step in crit.ci:
         etat = PLEIN if steps and steps.get(step) == "success" else ABSENT
@@ -630,13 +643,26 @@ def score(
 
     etats = [p["etat"] for p in preuves]
     pleins = etats.count(PLEIN)
+    # Règle 2 : sans preuve exécutée, 0. Un rapport de seuil absent n'est pas une preuve qui
+    # « manque » (règle 3) : le seuil n'a pas été mesuré.
+    seuil_absent = any(p["type"] == "rapport" and p["etat"] == ABSENT for p in preuves)
+    # Étape de CI absente, en échec ou non lue (mode rapide) : si aucune autre preuve exécutée
+    # (test, smoke, rapport) n'est pleine, le critère n'a aucune preuve exécutée (règle 2) ;
+    # sinon c'est une preuve qui manque (règle 3, moitié).
+    execute_plein = any(
+        p["type"] in ("test", "smoke", "rapport") and p["etat"] == PLEIN
+        for p in preuves
+    )
+    ci_absente = not execute_plein and any(
+        p["type"] == "ci" and p["etat"] == ABSENT for p in preuves
+    )
     points: float = 0
-    if etats and KO not in etats and ZERO not in etats:
+    blocage = seuil_absent or ci_absente
+    if etats and KO not in etats and ZERO not in etats and not blocage:
         if pleins == len(etats):
             points = crit.pts
-        elif (
-            pleins == len(etats) - 1
-        ):  # règle 3 : une seule preuve manque ou vaut la moitié
+        elif pleins == len(etats) - 1 and (pleins > 0 or MOITIE in etats):
+            # Règle 3 : une seule preuve manque (les autres pleines) ou vaut la moitié.
             points = crit.pts / 2
     return {
         "points": points,
@@ -659,12 +685,11 @@ def main() -> int:
 
     dirty = _git("status", "--porcelain", "--untracked-files=no").strip()
     integrity_ok = _run([sys.executable, "scripts/integrite.py"]) == 0
-    check_ok = run_check(options.rapide)
-    smoke_ok, smoke, smoke_problems = run_smoke()
-    GEL_OK, GEL_FILES = gel_status()
 
+    # Mesures d'abord : les tests de cohérence de check.py lisent les rapports de ce passage.
     nonce: str | None = None
     steps: dict[str, str] | None = None
+    echecs: set[str] = set()
     if not options.rapide:
         nonce = secrets.token_hex(16)
         env = {**os.environ, NONCE_ENV: nonce}
@@ -674,14 +699,17 @@ def main() -> int:
             if (ROOT / script).is_file() and _run(
                 [sys.executable, "-P", script], env
             ) != 0:
-                (REPORTS / report).unlink(
-                    missing_ok=True
-                )  # un script en échec ne prouve rien
+                # Le rapport reste lisible (seuil « moitié ») mais ne vaut jamais plus.
+                echecs.add(report)
         steps = ci_steps()
+    check_ok = run_check(options.rapide, nonce)
+    smoke_ok, smoke, smoke_problems = run_smoke()
+    GEL_OK, GEL_FILES = gel_status()
     tests = junit_by_file()
 
     criteres = {
-        cid: score(c, tests, smoke, steps, nonce) for cid, c in CRITERES.items()
+        cid: score(c, tests, smoke, steps, nonce, frozenset(echecs))
+        for cid, c in CRITERES.items()
     }
     static = ci_static_issues()
     for cid, reason in static.items():
