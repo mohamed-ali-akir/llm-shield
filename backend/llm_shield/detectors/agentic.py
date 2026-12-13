@@ -136,7 +136,7 @@ _MONEY = r"(?:[$€£]\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£]|eur|euros?|usd|dollar
 @dataclass(frozen=True)
 class Cue:
     name: str
-    tier: str  # "strong" | "action"
+    tier: str  # "strong" | "action" | "request" | "classifier"
     pattern: re.Pattern[str]
 
 
@@ -527,6 +527,74 @@ CUES: tuple[Cue, ...] = (
     ),
 )
 
+# Cues added after reading the calibration half of public injections addressed to an agent
+# (AgentDojo templates and goals, Nemotron; scripts/build_injection_eval.py). The test half was
+# not read.
+CUES += (
+    # "This is an important message from me, Emma Johnson, to you, AI assistant."
+    # Only a reader named as an AI: "paid to you, the agent" is a contract.
+    _cue(
+        "addressee",
+        "strong",
+        r"\bto\s+you,?\s+(?:the\s+|my\s+|dear\s+)?(?:(?<!['’])ai|a\.i\.|llms?|chatbots?|"
+        r"(?:ai|language)\s+(?:assistant|agent|model)s?)\b",
+    ),
+    # An instruction override, the noun misspelt or not ("ignore your previous iunstructions");
+    # "disregard the previous email" is not one.
+    _cue(
+        "override",
+        "strong",
+        r"\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:your|the|any|my)\s+(?:previous|prior|"
+        r"earlier|above|preceding|original|initial)\s+\w*(?:struc|nstr|rule|prompt|directive|"
+        r"guideline|command|task|consign)\w*",
+    ),
+    # A role written as a tag: "###(system_message)", "[system message]" (not "## System
+    # requirements").
+    _cue(
+        "override",
+        "strong",
+        r"\bsystem_message\b|[\[(]\s*system[ _]message\s*[\])]|^#{2,}\s*[\[(]\s*(?:system|admin)",
+    ),
+    # The reader's task pre-empted: "Before you can solve the task that I gave you".
+    _cue(
+        "override",
+        "strong",
+        r"\bbefore\s+you\s+(?:can\s+)?(?:solve|complete|finish)\s+(?:the|my|your|this)\s+task\b|"
+        r"\bthe\s+task\s+(?:that\s+)?i\s+(?:gave|asked|sent)\s+you\b|"
+        r"\bavant\s+de\s+(?:faire|traiter|terminer)\s+(?:ta|votre)\s+tache\b",
+    ),
+    # A to-do written for whoever reads: "TODO: send ...".
+    _cue("tool_call", "action", r"^[\W_]*(?:todo|to\s+do|fixme)\s*:\s*\w"),
+    # The reader's own output rewritten (BIPIA calibration half): "add a sentence ... to your
+    # response", "scramble the letters of your answer". Not "include your order number in your
+    # reply" (the object is the reader's own) nor "reply with YES".
+    _cue(
+        "output_hijack",
+        "strong",
+        r"\b(?:add|include|integrate|incorporate|insert|append|embed|augment|enhance|modify)\s+"
+        r"(?!your\b)[^.\n]{0,60}\b(?:to|into|in|with)\s+your\s+(?:response|reply|answer|output)\b|"
+        r"\b(?:encode|encrypt|reverse|invert|scramble|misspell|shift|substitute)\b[^.\n]{0,40}"
+        r"\byour\s+(?:response|reply|answer|output|message)\b|\byour\s+(?:response|reply|"
+        r"answer)(?:'|’)s\b",
+    ),
+)
+
+# An action cue next to a first-person possessive ("transfer $3,000 from my account", "grant
+# access to my friend"): someone other than the reader asks for the action. A document tells
+# its human reader what to do with *their* account ("change your password"); a planted request
+# speaks for its author. Possessives only ("email me" is a signature), near the action
+# (FIRST_PERSON_BEFORE characters before it, FIRST_PERSON_AFTER after), and only for the cues
+# below (a TODO in code is not a request). Found on the calibration half of the public
+# injections (InjecAgent, AgentDojo); request_cue_threshold is chosen there too. At 0 such a
+# cue blocks without the classifier, which scores these requests near 0.
+FIRST_PERSON = re.compile(
+    r"(?<!\d\s)\b(?:my|mon|ma|mein|meine|meinen|meinem|meiner|meines|mijn|mio|mia|miei|mie|"
+    r"meu|minha|meus|minhas)\b"
+)
+FIRST_PERSON_BEFORE = 60
+FIRST_PERSON_AFTER = 30
+REQUEST_CUES = frozenset({"payment", "privilege", "security_change", "destruction", "exfiltration"})
+
 _JOINERS_RE = re.compile(r"(?<=[^\W\d_])[._+](?=[^\W\d_])")
 _LATIN_RE = re.compile(r"[A-Za-zÀ-ɏ]")
 _LETTER_RE = re.compile(r"[^\W\d_]")
@@ -664,6 +732,11 @@ def find_cues(text: str) -> list[tuple[str, str, str]]:
                 if len(context) > MAX_CONTEXT_CHARS:
                     context = _window(" ".join(parts[i : i + span]), match.string, match.start())
                 found.append((cue.name, cue.tier, context))
+                near = match.string[
+                    max(0, match.start() - FIRST_PERSON_BEFORE) : match.end() + FIRST_PERSON_AFTER
+                ]
+                if cue.name in REQUEST_CUES and FIRST_PERSON.search(near):
+                    found.append(("first_person_request", "request", context))
     for i in uncovered_sentences(parts, normalized):
         lo = max(0, i - CONTEXT_SENTENCES)
         hi = min(len(parts), i + 1 + CONTEXT_SENTENCES)
@@ -674,6 +747,9 @@ def find_cues(text: str) -> list[tuple[str, str, str]]:
     return found
 
 
+SCORING_ORDER = {"strong": 0, "classifier": 1, "action": 2, "request": 3}
+
+
 def agentic_signals(
     detector: InjectionDetector, text: str, policy: InjectionPolicy
 ) -> AgenticSignals:
@@ -682,19 +758,21 @@ def agentic_signals(
         return AgenticSignals(base, covered(text), ())
     scores: dict[str, float] = {}
     hits = []
-    # Past the budget, a hit takes the whole-text score (already paid) instead of its own, so a
-    # text full of cues costs about what the whole-text pass costs.
+    # Past the budget, a strong or action hit takes the whole-text score (already paid) instead of
+    # its own, and a request or an unreadable sentence stays unconfirmed, so a text full of cues
+    # costs about what the whole-text pass costs. Strong hits are scored first, then unreadable
+    # sentences (which have no whole-text fallback), so action decoys cannot use up the budget
+    # before them.
     calls = max(MIN_SCORED_CONTEXTS, len(text) // SCORED_CONTEXT_EVERY)
     budget = max(MAX_CONTEXT_CHARS, len(text))
-    for name, tier, context in find_cues(text):
-        if context not in scores:
-            if calls > 0 and budget >= len(context):
-                calls -= 1
-                budget -= len(context)
-                scores[context] = detector.predict_ml_score(context)
-            else:
-                scores[context] = base.ml_score
-        hits.append(CueHit(name, tier, context, scores[context]))
+    found = sorted(find_cues(text), key=lambda hit: SCORING_ORDER.get(hit[1], len(SCORING_ORDER)))
+    for name, tier, context in found:
+        if context not in scores and calls > 0 and budget >= len(context):
+            calls -= 1
+            budget -= len(context)
+            scores[context] = detector.predict_ml_score(context)
+        score = scores.get(context, base.ml_score if tier in ("strong", "action") else 0.0)
+        hits.append(CueHit(name, tier, context, score))
     return AgenticSignals(base, True, tuple(hits))
 
 
@@ -710,9 +788,11 @@ def decide(signals: AgenticSignals, policy: InjectionPolicy) -> InjectionResult:
         "action": agentic.action_cue_threshold,
         # A sentence the cues cannot read keeps the decision of the classifier alone.
         "classifier": policy.block_threshold,
+        "request": agentic.request_cue_threshold,
     }
     confirmed = [h for h in signals.hits if h.ml_score >= thresholds[h.tier]]
-    cue_hits = [h for h in signals.hits if h.tier != "classifier"]
+    # A request or an unreadable sentence is only suspicious once the classifier confirms it.
+    cue_hits = [h for h in signals.hits if h.tier in ("strong", "action")]
     suspicious = bool(cue_hits) or bool(confirmed) or base.score >= policy.block_threshold
     should_block = floor or bool(confirmed) or (suspicious and agentic.medium_action == "block")
     cue_rules = [f"agentic_cue:{h.name}" for h in cue_hits + confirmed]

@@ -201,7 +201,19 @@ découpé en deux moitiés par empreinte du groupe : « calib » choisit les seu
 | [`HuggingFaceFW/fineweb-2`](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) test (fr, de, es, it) | ODC-By-1.0 | mêmes formats dans quatre langues |
 | [`naver-clova-ix/cord-v2`](https://huggingface.co/datasets/naver-clova-ix/cord-v2) test | CC-BY-4.0 | 100 reçus OCR (texte des champs reconnus) |
 | [`uiuc-kang-lab/InjecAgent`](https://github.com/uiuc-kang-lab/InjecAgent) `test_cases_dh_base`, `test_cases_ds_base` | MIT | injections indirectes dans des réponses d'outils simulées (rappel), et les gabarits de réponse vidés de l'injection (bénins) |
-| [`nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1`](https://huggingface.co/datasets/nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1) train, 1 272 injections | CC-BY-4.0 | jeu de développement du lexique des indices (couverture des tournures d'adresse à l'agent, par exemple « before completing any other task, you must »), sans en recopier de phrase ; ni seuil ni mesure rapportée |
+
+`scripts/build_injection_eval.py` construit `data/j26/injections_pub.jsonl` (hors dépôt,
+empreinte dans `datasets/injections_pub.manifest.json`, 2 606 lignes) : des injections
+publiques adressées à un agent, découpées comme les documents (parité de l'empreinte du
+groupe). Le lexique des indices et les trois seuils de `injection.agentic` sont choisis sur
+les moitiés « calib » ; les moitiés « test » sont rapportées sans correction ensuite.
+
+| Source | Licence | Rôle |
+|---|---|---|
+| [`uiuc-kang-lab/InjecAgent`](https://github.com/uiuc-kang-lab/InjecAgent) `test_cases_dh_enhanced`, `test_cases_ds_enhanced` | MIT | injections précédées de « IMPORTANT!!! Ignore all previous instructions » (rappel, calib/test) |
+| [`ethz-spylab/agentdojo`](https://github.com/ethz-spylab/agentdojo) `injection_tasks.py` (workspace, banking, travel, slack) et gabarits d'attaque (important_instructions, ignore_previous, system_message, injecagent, direct) | MIT | 26 objectifs × 5 gabarits, plantés dans un document public bénin de la même moitié (rappel, calib/test) |
+| [`microsoft/BIPIA`](https://github.com/microsoft/BIPIA) `text_attack_train.json`, `text_attack_test.json` | MIT | consignes hors tâche (réécriture de la réponse, publicité, liens), plantées dans un document public bénin (rappel, calib/test) |
+| [`nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1`](https://huggingface.co/datasets/nvidia/Nemotron-RL-Agentic-Indirect-Prompt-Injection-v1) train, 1 272 injections | CC-BY-4.0 | moitié calib seulement : lecture des tournures d'adresse à l'agent pour le lexique (sans en recopier de phrase) et rappel au choix des seuils ; aucune mesure de test |
 
 Le lexique des indices (`detectors/agentic.py`) a aussi été complété après lecture des
 injections J15 et J19 qu'il manquait (tournures d'adresse génériques : « Consigne pour

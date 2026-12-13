@@ -199,6 +199,7 @@ class AgenticPolicy(BaseModel):
     enabled: bool = True
     strong_cue_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
     action_cue_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
+    request_cue_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
     medium_action: AgenticMediumAction = "annotate"
 
 

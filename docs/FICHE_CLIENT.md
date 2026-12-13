@@ -22,10 +22,14 @@ hors entraînement (environ une sur neuf passe) et 91,1 % des injections indirec
 ordonnent une action dans un document lu par l'assistant (chiffre optimiste : jeu écrit par
 l'équipe qui a conçu les données d'entraînement). Devant un agent, il bloquerait
 6,2 % des documents agentiques bénins sur nos paires d'évaluation (cible 5 %, non atteinte)
-et 1,8 % de documents publics réels lus par outil (factures, reçus, notes de version). Un
+et 1,6 % de documents publics réels lus par outil (factures, reçus, notes de version) sur
+une moitié jamais utilisée pour choisir. Sur un jeu public d'injections en résultat
+d'outil (moitié test), il détecte 49 % des injections InjecAgent rédigées comme une
+demande, 95 % des AgentDojo et 10 % des BIPIA (consignes qui réécrivent la réponse). Un
 jeu caché indépendant mesurait 63 % de documents agentiques bénins bloqués avant le
-changement de décision des résultats d'outils (J26), qui n'y a pas encore été mesuré : la
-porte de vente correspondante reste en échec. Prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
+changement de décision des résultats d'outils (J26), puis 4,4 % avec son premier réglage,
+mais 79,2 % d'injections indirectes détectées (seuil 85 %) ; le réglage actuel n'y a pas
+encore été mesuré. Prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
 pour les outils de votre assistant.
 
 **Chiffres mesurés** (jeux gelés, sources publiques absentes de l'entraînement, recalculés

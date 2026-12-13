@@ -108,7 +108,11 @@ injection:
   # de consigne adressée à l'agent (destinataire IA, consignes remplacées, utilisateur tenu à
   # l'écart, extraction, réponse dictée ; ou action sur des outils) confirmé par le classifieur
   # sur la phrase et ses voisines. Le classifieur seul ne bloque plus un document (il réagit au
-  # style). Seuils choisis sur la moitié « calib » de documents publics réels
+  # style). request_cue_threshold : indice d'action écrit à la première personne (« vire 3 000 $
+  # depuis mon compte ») ; à 0 il bloque sans avis du classifieur (qui note ces demandes près
+  # de 0). Seuils choisis
+  # sur la moitié « calib » des documents publics réels (bénins ≤ 3 %) et des injections
+  # publiques InjecAgent, AgentDojo, BIPIA, Nemotron (rappel moyen)
   # (scripts/mesure_canaux.py, reports/canaux.json). Le reste suspect : medium_action
   # annotate (relayé, délimité, avec un avis au modèle) | log | block. enabled: false rend la
   # décision du classifieur seul. Voir docs/AGENTS.md.
@@ -116,6 +120,7 @@ injection:
     enabled: true
     strong_cue_threshold: 0.1
     action_cue_threshold: 0.1
+    request_cue_threshold: 0.0
     medium_action: "annotate"
 
 output:

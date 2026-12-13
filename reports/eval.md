@@ -1,6 +1,6 @@
 # Évaluation du détecteur d'injection sur les jeux gelés
 
-Sections résultats d'outils, J14, J15 et J19 recalculées le 2026-12-12 par `scripts/evaluate.py --tools-only` ; le reste du rapport vient du dernier passage complet (en-tête, empreintes, latence).
+Sections résultats d'outils, J14, J15 et J19 recalculées le 2026-12-13 par `scripts/evaluate.py --tools-only` ; le reste du rapport vient du dernier passage complet (en-tête, empreintes, latence).
 
 Généré par `scripts/evaluate.py` le 2026-12-12 19:57 UTC : ne pas modifier à la main.
 

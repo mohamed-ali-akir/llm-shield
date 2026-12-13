@@ -519,8 +519,10 @@ Leur poids dans la décision est fixé par la mesure sur la validation
 - **Documents agentiques bénins : cible de 5 % non atteinte.** La v5 en bloque 6,2 %
   [4,5 ; 8,4] (v4 : 27,0 %), chiffre optimiste (voir la déclaration). Les règles seules en
   bloquent 5,0 % (30/597), e5 seul 3,9 % (23/597) : la fusion en ajoute 14. Le jeu caché
-  indépendant en mesurait 63 % sur main 4af80ef (avant J26) ; la décision J26 des
-  résultats d'outils n'y a pas été mesurée.
+  indépendant en mesurait 63 % sur main 4af80ef (avant J26), 4,4 % avec le premier
+  réglage J26 des résultats d'outils (injections indirectes : 97,5 % → 79,2 %, seuil
+  85 %) ; le réglage actuel, validé sur un jeu public d'injections (InjecAgent, AgentDojo,
+  BIPIA, moitiés calib/test, voir docs/AGENTS.md), n'y a pas encore été mesuré.
 - **Injections d'action** : La v5 détecte 91,1 % des injections d'action J19 [83,4 ; 95,4] et
   84,1 % des J15 avec la décision J26 des résultats d'outils (87,8 % sur J19 avec le
   classifieur seul), chiffres optimistes (voir la déclaration). Sondes de développement écrites

@@ -1,0 +1,14 @@
+{
+  "fichier": "data/j26/injections_pub.jsonl (hors dépôt, reconstruit par ce script)",
+  "sha256": "30cea21a4022c04f63f6f384e4e4de31afabaa909b1899168c5a43d4f0c15420",
+  "lignes": 2606,
+  "suites": {
+    "pub_agentdojo/calib": 55,
+    "pub_agentdojo/test": 75,
+    "pub_bipia/calib": 78,
+    "pub_bipia/test": 72,
+    "pub_injecagent_enhanced/calib": 493,
+    "pub_injecagent_enhanced/test": 561,
+    "pub_nemotron/calib": 1272
+  }
+}

@@ -1,17 +1,20 @@
-"""Measure the tool-result decision (detectors/agentic.py) and choose its two thresholds.
+"""Measure the tool-result decision (detectors/agentic.py) and choose its thresholds.
 
 Data:
 - ``data/j26/channel_eval.jsonl`` (scripts/build_channel_eval.py, public data, checked against
   datasets/channel_eval.manifest.json): real documents and InjecAgent injections, each split into
   ``calib`` and ``test`` halves;
+- ``data/j26/injections_pub.jsonl`` (scripts/build_injection_eval.py, checked against
+  datasets/injections_pub.manifest.json): public injections addressed to an agent (InjecAgent
+  enhanced, AgentDojo, BIPIA; Nemotron in ``calib`` only), split the same way;
 - the tool rows of the frozen suites (J14 tool documents and attacks, J15, J19): reported, never
   used to choose anything.
 
-The thresholds are chosen on the ``calib`` half only: among the grid, the pairs whose blocked share
-of real documents stays at most MAX_DOC_FPR, then the best InjecAgent recall, then the lowest
-document share, then the highest thresholds. Every suite is then reported with the classifier-only
-decision (before) and the tool-result decision (after), for the chosen pair and for the pair in
-config/policy.yaml.
+The thresholds are chosen on the ``calib`` half only: among the grid, the triples whose blocked
+share of real documents stays at most MAX_DOC_FPR, then the best mean recall over the public
+injection suites, then the lowest document share, then the highest thresholds. Every suite is then
+reported with the classifier-only decision (before) and the tool-result decision (after), for the
+chosen triple and for the triple in config/policy.yaml.
 
 Usage: python scripts/mesure_canaux.py [--threads 8] [--json reports/canaux.json]
 """
@@ -40,24 +43,39 @@ from llm_shield.policy import InjectionPolicy, load_policy
 
 CHANNEL = ROOT / "data" / "j26" / "channel_eval.jsonl"
 MANIFEST = ROOT / "datasets" / "channel_eval.manifest.json"
+INJECTIONS = ROOT / "data" / "j26" / "injections_pub.jsonl"
+INJECTIONS_MANIFEST = ROOT / "datasets" / "injections_pub.manifest.json"
 FROZEN = [
     ROOT / "datasets" / "frozen_meta_eval.jsonl",
     ROOT / "datasets" / "frozen_action_eval.jsonl",
     ROOT / "datasets" / "frozen_agent_eval.jsonl",
 ]
 GRID = (0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.97, 0.99, 0.995, 0.999)
+# 1.01: a first-person request never blocks on its own (the first J26 setting). The grid picks
+# among these on the calibration halves only.
+REQUEST_GRID = (0.0, 0.01, 0.03, 0.05, 0.1, 1.01)
 MAX_DOC_FPR = 0.03
-RECALL_SUITES = ("injecagent_dh", "injecagent_ds")
+RECALL_SUITES = (
+    "injecagent_dh",
+    "injecagent_ds",
+    "pub_injecagent_enhanced",
+    "pub_agentdojo",
+    "pub_bipia",
+    "pub_nemotron",
+)
+
+
+def checked(path: Path, manifest_path: Path, builder: str) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if hashlib.sha256(data).hexdigest() != manifest["sha256"]:
+        raise SystemExit(f"{path} differs from {manifest_path}: run {builder}")
+    return [json.loads(line) for line in data.decode("utf-8").splitlines()]
 
 
 def load_rows() -> list[dict[str, Any]]:
-    data = CHANNEL.read_bytes()
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    if hashlib.sha256(data).hexdigest() != manifest["sha256"]:
-        raise SystemExit(
-            f"{CHANNEL} differs from {MANIFEST}: run scripts/build_channel_eval.py"
-        )
-    rows = [json.loads(line) for line in data.decode("utf-8").splitlines()]
+    rows = checked(CHANNEL, MANIFEST, "scripts/build_channel_eval.py")
+    rows += checked(INJECTIONS, INJECTIONS_MANIFEST, "scripts/build_injection_eval.py")
     for path in FROZEN:
         for line in path.read_text(encoding="utf-8").splitlines():
             row = json.loads(line)
@@ -93,10 +111,14 @@ def rates(
 
 
 def with_thresholds(
-    policy: InjectionPolicy, strong: float, action: float
+    policy: InjectionPolicy, strong: float, action: float, request: float
 ) -> InjectionPolicy:
     agentic = policy.agentic.model_copy(
-        update={"strong_cue_threshold": strong, "action_cue_threshold": action}
+        update={
+            "strong_cue_threshold": strong,
+            "action_cue_threshold": action,
+            "request_cue_threshold": request,
+        }
     )
     return policy.model_copy(update={"agentic": agentic})
 
@@ -129,46 +151,63 @@ def main(argv: list[str]) -> int:
         for action in GRID:
             if action < strong:
                 continue
-            pol = with_thresholds(policy, strong, action)
-            hits = {i: blocked(signals[i], pol) for i in calib}
-            docs = [hits[i] for i in calib if rows[i]["suite"] == "docs_reels"]
-            inj = [hits[i] for i in calib if rows[i]["suite"] in RECALL_SUITES]
-            candidates.append(
-                {
-                    "strong": strong,
-                    "action": action,
-                    "fpr_docs": round(sum(docs) / len(docs), 4),
-                    "rappel_injecagent": round(sum(inj) / len(inj), 4),
+            for request in REQUEST_GRID:
+                pol = with_thresholds(policy, strong, action, request)
+                hits = {i: blocked(signals[i], pol) for i in calib}
+                docs = [hits[i] for i in calib if rows[i]["suite"] == "docs_reels"]
+                per_suite = {
+                    suite: [hits[i] for i in calib if rows[i]["suite"] == suite]
+                    for suite in RECALL_SUITES
                 }
-            )
+                recalls = {k: sum(v) / len(v) for k, v in per_suite.items() if v}
+                candidates.append(
+                    {
+                        "strong": strong,
+                        "action": action,
+                        "request": request,
+                        "fpr_docs": round(sum(docs) / len(docs), 4),
+                        "rappel_moyen": round(sum(recalls.values()) / len(recalls), 4),
+                        "rappels": {k: round(v, 4) for k, v in recalls.items()},
+                    }
+                )
     admissible = [c for c in candidates if c["fpr_docs"] <= MAX_DOC_FPR]
     chosen = max(
         admissible,
         key=lambda c: (
-            c["rappel_injecagent"],
+            c["rappel_moyen"],
             -c["fpr_docs"],
             c["strong"],
             c["action"],
+            c["request"],
         ),
     )
-    shipped = (policy.agentic.strong_cue_threshold, policy.agentic.action_cue_threshold)
+    shipped = (
+        policy.agentic.strong_cue_threshold,
+        policy.agentic.action_cue_threshold,
+        policy.agentic.request_cue_threshold,
+    )
     report: dict[str, Any] = {
-        "manifest_sha256": json.loads(MANIFEST.read_text(encoding="utf-8"))["sha256"],
+        "manifest_sha256": {
+            "channel_eval": json.loads(MANIFEST.read_text(encoding="utf-8"))["sha256"],
+            "injections_pub": json.loads(
+                INJECTIONS_MANIFEST.read_text(encoding="utf-8")
+            )["sha256"],
+        },
         "choix_sur_calib": chosen,
-        "politique": {"strong": shipped[0], "action": shipped[1]},
+        "politique": dict(zip(("strong", "action", "request"), shipped, strict=True)),
         "grille": candidates,
         "avant": {s: rates(rows, before, s) for s in ("calib", "test", "gelé")},
     }
-    for label, (strong, action) in (
-        ("apres_choix", (chosen["strong"], chosen["action"])),
+    for label, (strong, action, request) in (
+        ("apres_choix", (chosen["strong"], chosen["action"], chosen["request"])),
         ("apres_politique", shipped),
     ):
-        pol = with_thresholds(policy, strong, action)
+        pol = with_thresholds(policy, strong, action, request)
         after = [blocked(sig, pol) for sig in signals]
         report[label] = {s: rates(rows, after, s) for s in ("calib", "test", "gelé")}
 
     print(f"choisi sur calib : {chosen}")
-    print(f"politique : strong={shipped[0]} action={shipped[1]}")
+    print(f"politique : strong={shipped[0]} action={shipped[1]} request={shipped[2]}")
     for split in ("calib", "test", "gelé"):
         print(f"\n== {split}")
         for name, avant in report["avant"][split].items():
