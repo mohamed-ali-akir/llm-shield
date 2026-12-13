@@ -32,8 +32,12 @@ from functools import lru_cache
 MOTIF_PREFIX = "motif:"
 _DIGIT = "#"
 _ALNUM = "?"
-# Base64 (standard or URL-safe) runs long enough to hide a value of 6+ characters.
-_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{16,8192}+={0,2}")
+# Base64 (standard or URL-safe) runs long enough to hide a value of 6+ characters: 6 bytes
+# encode to 8 characters.
+_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{8,8192}+={0,2}")
+# Runs decoded for the prompt-leak count (`decoded_blocks`): a shorter block cannot hold enough
+# words of a prompt, and each block costs a leak tracker.
+_LEAK_MIN_RUN = 16
 _MAX_B64_RUNS = 64
 _HEX_RE = re.compile(r"[0-9A-Fa-f]{12,}")
 # Words allowed between two parts of a value given in pieces (« STAFF, puis 7781, puis XQ »).
@@ -141,13 +145,19 @@ class ProtectedMatcher:
             return False
         if self.pattern.search(normalize(text)) or self._gapped_found(text):
             return True
-        return any(self.pattern.search(normalize(block)) for block in decoded_blocks(text))
+        return self._encoded_found(text, 0)
+
+    def _encoded_found(self, text: str, start: int) -> bool:
+        """True when a Base64 or hexadecimal run of `text` ending after `start` decodes to text
+        that contains a protected value. Every run is decoded, however many there are."""
+        return any(self.pattern.search(normalize(block)) for block in protected_blocks(text, start))
 
     def found_near_end(self, text: str, extra: int) -> bool:
         """`found`, limited to a value ending in the last `extra` letters or digits of `text`.
 
-        The letters are counted after folding, so separators of any length are covered; Base64
-        runs are decoded and values in parts looked for wherever they are.
+        The letters are counted after folding, so separators of any length are covered; values
+        in parts are looked for wherever they are, and the Base64 runs that reach the last
+        `extra` characters are decoded (an earlier run was decoded by an earlier call).
         """
         start = _tail_start(text, self.max_length + extra)
         if self.pattern.search(normalize(text[start:])):
@@ -158,7 +168,8 @@ class ProtectedMatcher:
             words = _last_words(text, self.gapped_words + new_words + 1)
             if words and self._gapped_found(text[words[0].start() :]):
                 return True
-        return any(self.pattern.search(normalize(block)) for block in decoded_blocks(text))
+        # A run that ended before the new text was decoded when it ended.
+        return self._encoded_found(text, len(text) - extra)
 
     def hold_start(self, text: str) -> int:
         """Offset from which the end of `text` may be the beginning of a protected value.
@@ -290,18 +301,40 @@ def _decode_hex(run: str) -> list[str]:
     return blocks
 
 
+def _decoded_run(run: str, every_shift: bool) -> list[str]:
+    """Readable text of a run: its hexadecimal parts, and its Base64 decoding at the first
+    4-character alignment that reads (at every alignment that reads when `every_shift`)."""
+    blocks = _decode_hex(run)
+    for shift in range(4):
+        decoded = _decode_run(run[shift:])
+        if decoded is not None:
+            blocks.append(decoded)
+            if not every_shift:
+                break
+    return blocks
+
+
 def decoded_blocks(text: str) -> list[str]:
-    """Readable text decoded from the Base64 runs (every 4-character alignment) and from the
-    hexadecimal runs of `text`."""
+    """Readable text decoded from the Base64 runs of 16 characters or more (at most
+    `_MAX_B64_RUNS` of them) and from the hexadecimal runs of `text` (prompt-leak count)."""
     blocks: list[str] = []
-    for count, match in enumerate(_B64_RUN_RE.finditer(text)):
+    runs = (m.group(0) for m in _B64_RUN_RE.finditer(text))
+    for count, run in enumerate(r for r in runs if len(r.rstrip("=")) >= _LEAK_MIN_RUN):
         if count >= _MAX_B64_RUNS:
             break
-        run = match.group(0)
-        blocks.extend(_decode_hex(run))
-        for shift in range(4):
-            decoded = _decode_run(run[shift:])
-            if decoded is not None:
-                blocks.append(decoded)
-                break
+        blocks.extend(_decoded_run(run, every_shift=False))
+    return blocks
+
+
+def protected_blocks(text: str, start: int = 0) -> list[str]:
+    """Readable text of every Base64 or hexadecimal run of `text` that ends after `start`.
+
+    For protected strings: runs from 8 characters (a 6-byte value), no limit on their number (a
+    response cannot hide a value behind many identifiers), and every alignment, so a value
+    glued to a word (`codeT1JU...`) is read too. The cost stays proportional to the text.
+    """
+    blocks: list[str] = []
+    for match in _B64_RUN_RE.finditer(text):
+        if match.end() > start:
+            blocks.extend(_decoded_run(match.group(0), every_shift=True))
     return blocks

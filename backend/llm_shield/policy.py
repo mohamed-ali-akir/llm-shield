@@ -279,7 +279,9 @@ class OutputPolicy(BaseModel):
     # host is outside `allowed_domains`, or an allowed URL that carries another one
     # (`block_nested_urls`): "block" removes the call (finish_reason content_filter), "log" keeps
     # it and reports `tool_argument_url_not_allowed`, "allow" skips the check. Same detection as
-    # the links of a response (scheme, `www.`, `//host`, host followed by a path).
+    # the links of a response (scheme, `www.`, `//host`, host followed by a path), plus bare host
+    # names and IP addresses under network keys (`host`, `endpoint`...) and in shell commands
+    # (`cmd`, `command`, `script`...), see `detectors/bare_hosts.py`.
     tool_argument_urls: ToolArgumentUrls = "block"
     # Streaming: text is emitted as soon as nothing sensitive can still be forming in it; an
     # unfinished element is never held back longer than this.
