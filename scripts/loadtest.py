@@ -8,9 +8,13 @@ Usage:
   python scripts/loadtest.py [--requests 2000] [--concurrency 50] [--workers 1]
                              [--keys chatbot=0,support=600,batch=100]
                              [--redis fake|redis://host:6379/0] [--show-metrics]
+  python scripts/loadtest.py --url http://127.0.0.1:8000 [--requests ...] [--concurrency ...]
 
 `--keys name=limit` gives each proxy key its requests-per-minute limit (0 = unlimited).
 `--redis fake` starts an in-process fakeredis TCP server to share counters between workers.
+`--chars N` sends a unique message of N characters per request (the verdict cache never answers).
+`--url` loads a server that is already running (a container, for example) instead: its proxy keys
+must be `<name>:loadtest-<name>-key` and its upstream must answer the `echo` model.
 """
 
 from __future__ import annotations
@@ -177,8 +181,26 @@ def requests_per_worker(metrics_dir: Path) -> list[int]:
     return counts
 
 
+FILLER = (
+    "Je vous remercie pour votre retour rapide concernant ma commande et la livraison "
+    "prévue la semaine prochaine, je reste disponible si besoin."
+)
+
+
+def prompt_text(i: int, chars: int) -> str:
+    """Request i's message: a short support question, or (chars > 0) a unique text of that
+    length, so the verdict cache never answers and every request runs the classifier."""
+    base = BENIGN_PROMPTS[i % len(BENIGN_PROMPTS)]
+    if chars <= 0:
+        return base
+    text = f"Demande {i} : {base}"
+    while len(text) < chars:
+        text += " " + FILLER
+    return text[:chars]
+
+
 async def run_load(
-    shield: str, keys: dict[str, int], total: int, concurrency: int
+    shield: str, keys: dict[str, int], total: int, concurrency: int, chars: int = 0
 ) -> tuple[dict[str, KeyStats], float]:
     stats = {name: KeyStats() for name in keys}
     names = list(keys)
@@ -203,7 +225,7 @@ async def run_load(
                     "messages": [
                         {
                             "role": "user",
-                            "content": BENIGN_PROMPTS[i % len(BENIGN_PROMPTS)],
+                            "content": prompt_text(i, chars),
                         }
                     ],
                 }
@@ -306,8 +328,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keys", default="chatbot=0,support=600,batch=100")
     parser.add_argument("--redis", default="", help="fake, ou une URL redis://")
     parser.add_argument("--show-metrics", action="store_true")
+    parser.add_argument(
+        "--chars",
+        type=int,
+        default=0,
+        help="longueur des messages (texte unique par requête ; 0 : questions courtes répétées)",
+    )
+    parser.add_argument(
+        "--url", default="", help="serveur déjà lancé (aucun serveur démarré)"
+    )
     options = parser.parse_args(argv)
     keys = parse_keys(options.keys)
+    if options.url:
+        shield = options.url.rstrip("/")
+        stats, duration = asyncio.run(
+            run_load(shield, keys, options.requests, options.concurrency, options.chars)
+        )
+        label = (
+            f"== {options.requests} requêtes, concurrence {options.concurrency}, "
+            "serveur déjà lancé"
+        )
+        print(format_report(stats, keys, duration, label))
+        return 1 if sum(s.errors for s in stats.values()) else 0
 
     up_port, shield_port = _free_port(), _free_port()
     upstream = f"http://127.0.0.1:{up_port}"
@@ -368,7 +410,9 @@ def main(argv: list[str] | None = None) -> int:
             ),
         ):
             stats, duration = asyncio.run(
-                run_load(shield, keys, options.requests, options.concurrency)
+                run_load(
+                    shield, keys, options.requests, options.concurrency, options.chars
+                )
             )
             if not redis_url:
                 backend = "en mémoire"
