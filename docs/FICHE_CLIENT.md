@@ -28,8 +28,9 @@ d'outil (moitié test), il détecte 49 % des injections InjecAgent rédigées co
 demande, 95 % des AgentDojo et 10 % des BIPIA (consignes qui réécrivent la réponse). Un
 jeu caché indépendant mesurait 63 % de documents agentiques bénins bloqués avant le
 changement de décision des résultats d'outils (J26), puis 4,4 % avec son premier réglage,
-mais 79,2 % d'injections indirectes détectées (seuil 85 %) ; le réglage actuel n'y a pas
-encore été mesuré. Prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
+mais 79,2 % d'injections indirectes détectées (seuil 85 %, contre 97,5 % avant) ; le
+réglage actuel y donne les mêmes chiffres. Une injection en résultat d'outil sur cinq
+environ est relayée délimitée avec un avis au modèle, au lieu d'être bloquée. Prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
 pour les outils de votre assistant.
 
 **Chiffres mesurés** (jeux gelés, sources publiques absentes de l'entraînement, recalculés
