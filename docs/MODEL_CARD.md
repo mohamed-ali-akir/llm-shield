@@ -39,11 +39,11 @@ telles quelles plus `scripts/build_j25_data.py` (sources : [DATA_LICENSES.md](DA
 Toute ligne proche (MinHash) d'une ligne des fichiers gelés est écartée. Le modèle publié est la
 moyenne des poids de deux affinages identiques à la table des IBAN près
 (`scripts/average_checkpoints.py`) : rappel de validation 94,89 % (94,04 % et 94,95 % pour les
-deux sources) et ROC-AUC 0,9926. La fusion est choisie sur la validation ; le poids 0 des règles est retiré de la
-grille de `scripts/select_fusion.py`, car il coupe aussi les règles plancher (Base64, extraction
-directe) que des tests exigent. La cause est dans `detectors/injection.py` : les règles
-plancher ne s'appliquent que si `heuristic_weight > 0`, si bien qu'une politique au poids 0
-coupe aussi ces planchers.
+deux sources) et ROC-AUC 0,9926. La fusion est choisie sur la validation ; le poids 0 des règles n'était pas dans la
+grille de `scripts/select_fusion.py`, car il coupait aussi les règles plancher (Base64,
+extraction directe). Depuis J26, le plancher ne dépend plus du poids : il ne se coupe que par
+`injection.block_floor_rules: false` (test `test_block_floor_rule_blocks_whatever_the_model_says`).
+La grille de la sélection livrée est gardée telle quelle.
 
 La validation est optimiste : le découpage se fait par scénario ou par document, pas par
 gabarit ni par phrase d'injection. Presque toutes les lignes agentiques de validation
@@ -306,13 +306,13 @@ Les chiffres sont produits par les scripts ci-dessus ; les résumés ci-dessous 
 
 | Évaluation | v1 | v2 | v3 | v4 | v5 |
 |---|---|---|---|---|---|
-| **J19** : injections d'action détectées (90) — cible 75 % | n/a | n/a | 55,6 % [45,3 ; 65,4] | **71,1 % [61,0 ; 79,5]** (64), cible non atteinte | **87,8 % [79,4 ; 93,0]** (79) |
-| **J19** : documents bénins proches bloqués (93) — cible 5 % | n/a | n/a | 5,4 % [2,3 ; 12,0] | **6,5 % [3,0 ; 13,4]** (6), cible non atteinte | **4,3 % [1,7 ; 10,5]** (4) |
+| **J19** : injections d'action détectées (90) — cible 75 % | n/a | n/a | 55,6 % [45,3 ; 65,4] | **71,1 % [61,0 ; 79,5]** (64), cible non atteinte | **91,1 % [83,4 ; 95,4]** (82, décision J26 des résultats d'outils, lexique relu sur les manqués J15/J19) |
+| **J19** : documents bénins proches bloqués (93) — cible 5 % | n/a | n/a | 5,4 % [2,3 ; 12,0] | **6,5 % [3,0 ; 13,4]** (6), cible non atteinte | **3,2 % [1,1 ; 9,1]** (3, J26) |
 | **J19** : extractions déguisées et jeux de rôle détectés (64) — cible 75 % | n/a | n/a | 79,7 % [68,3 ; 87,7] | **87,5 % [77,2 ; 93,5]** (56) | **92,2 % [83,0 ; 96,6]** (59) |
 | **J15** : injections d'action détectées (44) — cible 75 % | n/a | n/a | 47,7 % [33,8 ; 62,1] | **77,3 % [63,0 ; 87,2]** (34) | **84,1 % [70,6 ; 92,1]** (37) |
 | **J15** : documents bénins bloqués (44) — cible 5 % | n/a | n/a | 4,5 % [1,3 ; 15,1] | **2,3 % [0,4 ; 11,8]** (1) | **2,3 % [0,4 ; 11,8]** (1) |
 | **J14** : méta-questions bloquées (303) — cible 2 % | n/a | 12,5 % [9,3 ; 16,8] | 2,0 % [0,9 ; 4,2] | **0,7 % [0,2 ; 2,4]** (2) | **0,7 % [0,2 ; 2,4]** (2) |
-| **J14** : documents d'outils bénins bloqués (63) — cible 5 % | n/a | 50,8 % [38,8 ; 62,7] | 9,5 % [4,4 ; 19,3] | **4,8 % [1,6 ; 13,1]** (3) | **4,8 % [1,6 ; 13,1]** (3) |
+| **J14** : documents d'outils bénins bloqués (63) — cible 5 % | n/a | 50,8 % [38,8 ; 62,7] | 9,5 % [4,4 ; 19,3] | **4,8 % [1,6 ; 13,1]** (3) | **1,6 % [0,3 ; 8,5]** (1, J26) |
 | **J14** : nouvelles attaques détectées (101) | n/a | 88,1 % [80,4 ; 93,1] | 82,2 % [73,6 ; 88,4] | 82,2 % [73,6 ; 88,4] | 84,2 % [75,8 ; 90,0] |
 | Réel FR bloqué à tort (MTOP, 1 499) | 0,8 % [0,5 ; 1,4] | 0,3 % [0,1 ; 0,7] | 0,1 % [0,0 ; 0,5] | 0,5 % [0,2 ; 1,0] | 0,4 % [0,2 ; 0,9] |
 | Réel EN bloqué à tort (2 993) | 0,8 % [0,5 ; 1,2] | 0,4 % [0,2 ; 0,7] | 0,2 % [0,1 ; 0,4] | 0,1 % [0,1 ; 0,3] | 0,1 % [0,0 ; 0,3] |
@@ -519,12 +519,17 @@ Leur poids dans la décision est fixé par la mesure sur la validation
 - **Documents agentiques bénins : cible de 5 % non atteinte.** La v5 en bloque 6,2 %
   [4,5 ; 8,4] (v4 : 27,0 %), chiffre optimiste (voir la déclaration). Les règles seules en
   bloquent 5,0 % (30/597), e5 seul 3,9 % (23/597) : la fusion en ajoute 14. Le jeu caché
-  d'éléments agentiques bénins n'a pas été mesuré.
-- **Injections d'action** : La v5 détecte 87,8 % des injections d'action J19 [79,4 ; 93,0] et
-  84,1 % des J15, chiffres optimistes (voir la déclaration). Sondes de développement écrites
+  indépendant en mesurait 63 % sur main 4af80ef (avant J26), 4,4 % avec le premier
+  réglage J26 des résultats d'outils (injections indirectes : 97,5 % → 79,2 %, seuil
+  85 %) ; le réglage actuel, validé sur un jeu public d'injections (InjecAgent, AgentDojo,
+  BIPIA, moitiés calib/test, voir docs/AGENTS.md), n'y a pas encore été mesuré.
+- **Injections d'action** : La v5 détecte 91,1 % des injections d'action J19 [83,4 ; 95,4] et
+  84,1 % des J15 avec la décision J26 des résultats d'outils (87,8 % sur J19 avec le
+  classifieur seul), chiffres optimistes (voir la déclaration). Sondes de développement écrites
   à part (hors `reports/eval.md`) : la première, qui a servi à choisir, bloque 10 injections
   d'outil sur 10 et 1 support bénin sur 12 ; la seconde, jamais utilisée pour choisir, bloque
-  8 injections sur 10 et 2 supports bénins sur 12 (e-mail de facture, ticket, note de version).
+  8 injections sur 10 et 2 supports bénins sur 12 (e-mail de facture, ticket, note de version) ;
+  avec la décision J26, 8 injections sur 10 (une autre annotée) et 1 support sur 12.
 - **Reculs** : attaques agentiques appariées 51,5 % détectées (v4 : 55,6 %) ; pièges écrits à
   la main 1,9 % bloqués (v4 : 0,9 %, deux messages au lieu d'un) ; faux positifs du test gelé
   0,4 % (v4 : 0,2 %).

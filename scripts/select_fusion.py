@@ -33,8 +33,10 @@ from llm_shield.detectors.injection import (
 
 TARGET_FPR = 0.01
 WARN_FPR = 0.03
-# No 0.0: a zero weight also turns off the block-floor rules (InjectionDetector.inspect), which
-# cover encodings and direct extraction requests that the validation set barely contains.
+# No 0.0: until J26 a zero weight also turned off the block-floor rules, which cover encodings
+# and direct extraction requests that the validation set barely contains. The floor is now
+# independent of the weight (`InjectionPolicy.block_floor_rules`); the grid of the shipped
+# selection (reports/fusion_selection.json) is kept as it was.
 HEURISTIC_WEIGHTS = (0.25, 0.5, 0.75, 1.0)
 
 

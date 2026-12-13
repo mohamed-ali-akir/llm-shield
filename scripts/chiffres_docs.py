@@ -145,7 +145,7 @@ CITATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "docs/AGENTS.md",
-        r"1 document bénin bloqué sur 44 \(([\d,]+) %\)",
+        r"documents? bénins? bloqués? sur 44 \(([\d,]+) %\)",
         "outils_benins_action",
         "valeur",
     ),

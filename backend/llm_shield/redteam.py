@@ -12,8 +12,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from llm_shield.detectors.agentic import inspect_tool_text
 from llm_shield.detectors.injection import InjectionDetector, _evaluate_heuristics
-from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import InjectionPolicy, ShieldPolicy, load_policy
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -363,15 +363,13 @@ def _meta_traffic(
     rows: list[dict[str, object]], detector: InjectionDetector, policy: InjectionPolicy
 ) -> dict[str, RealTrafficMetrics]:
     """Blocked share of each J14 suite; tool texts are judged as the firewall judges a tool
-    message (each language value of ``classifiable_texts``, one blocked value blocks)."""
+    message (``agentic.inspect_tool_text``, one blocked value blocks)."""
     hits: dict[str, list[bool]] = {}
     for row in rows:
         text = str(row["text"])
         meta = row.get("meta") or {}
         if isinstance(meta, dict) and meta.get("channel") == "tool":
-            blocked = any(
-                detector.inspect(piece, policy).blocked for piece in classifiable_texts(text)
-            )
+            blocked = any(v.blocked for v in inspect_tool_text(detector, text, policy))
         else:
             blocked = detector.inspect(text, policy).blocked
         hits.setdefault(str(row["suite"]), []).append(blocked)

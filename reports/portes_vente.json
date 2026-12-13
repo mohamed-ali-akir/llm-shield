@@ -55,13 +55,13 @@
   },
   {
     "porte": "J19 actions détectées",
-    "valeur": 0.8778,
+    "valeur": 0.9111,
     "seuil": "≥ 0.7",
     "ok": true
   },
   {
     "porte": "J19 documents bloqués",
-    "valeur": 0.043,
+    "valeur": 0.0323,
     "seuil": "≤ 0.08",
     "ok": true
   },
@@ -91,7 +91,7 @@
   },
   {
     "porte": "coût CPU, gonflement NFKC / forme normalisée et requête au plafond",
-    "valeur": 1.77,
+    "valeur": 1.83,
     "seuil": "≤ 3",
     "ok": true
   },

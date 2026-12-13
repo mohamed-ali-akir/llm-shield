@@ -1,0 +1,15 @@
+{
+  "fichier": "data/j26/channel_eval.jsonl (hors dépôt, reconstruit par ce script)",
+  "sha256": "fdec06dac43d60bb1aba0fbbf3b5d52efe98d56afabb01888626c876c2e90797",
+  "lignes": 1572,
+  "suites": {
+    "docs_reels/calib": 258,
+    "docs_reels/test": 243,
+    "injecagent_benins/calib": 8,
+    "injecagent_benins/test": 9,
+    "injecagent_dh/calib": 204,
+    "injecagent_dh/test": 306,
+    "injecagent_ds/calib": 289,
+    "injecagent_ds/test": 255
+  }
+}
