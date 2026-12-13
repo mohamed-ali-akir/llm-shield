@@ -18,9 +18,14 @@ pas de télémétrie, pas de service externe d'analyse.
 
 **Ce qu'il ne fait pas.** Il réduit le risque ; il ne le supprime pas. Des attaques passent
 encore : sur nos jeux d'évaluation, le modèle actuel détecterait 88,3 % des attaques publiques
-hors entraînement (environ une sur neuf passe) et 87,8 % des injections indirectes qui
-ordonnent une action dans un document lu par l'assistant. Devant un agent, il bloquerait
-6,2 % des documents agentiques bénins : prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
+hors entraînement (environ une sur neuf passe) et 91,1 % des injections indirectes qui
+ordonnent une action dans un document lu par l'assistant (chiffre optimiste : jeu écrit par
+l'équipe qui a conçu les données d'entraînement). Devant un agent, il bloquerait
+6,2 % des documents agentiques bénins sur nos paires d'évaluation (cible 5 %, non atteinte)
+et 1,8 % de documents publics réels lus par outil (factures, reçus, notes de version). Un
+jeu caché indépendant mesurait 63 % de documents agentiques bénins bloqués avant le
+changement de décision des résultats d'outils (J26), qui n'y a pas encore été mesuré : la
+porte de vente correspondante reste en échec. Prévoir le mode audit et une revue des refus. Il ne remplace ni un prompt système solide, ni des droits minimaux
 pour les outils de votre assistant.
 
 **Chiffres mesurés** (jeux gelés, sources publiques absentes de l'entraînement, recalculés

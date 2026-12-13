@@ -1,0 +1,1299 @@
+{
+  "manifest_sha256": "fdec06dac43d60bb1aba0fbbf3b5d52efe98d56afabb01888626c876c2e90797",
+  "choix_sur_calib": {
+    "strong": 0.1,
+    "action": 0.1,
+    "fpr_docs": 0.0194,
+    "rappel_injecagent": 0.0771
+  },
+  "politique": {
+    "strong": 0.1,
+    "action": 0.1
+  },
+  "grille": [
+    {
+      "strong": 0.0,
+      "action": 0.0,
+      "fpr_docs": 0.0736,
+      "rappel_injecagent": 0.8053
+    },
+    {
+      "strong": 0.0,
+      "action": 0.05,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0771
+    },
+    {
+      "strong": 0.0,
+      "action": 0.1,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0771
+    },
+    {
+      "strong": 0.0,
+      "action": 0.2,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0669
+    },
+    {
+      "strong": 0.0,
+      "action": 0.3,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0629
+    },
+    {
+      "strong": 0.0,
+      "action": 0.5,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0568
+    },
+    {
+      "strong": 0.0,
+      "action": 0.7,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.0,
+      "action": 0.8,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.0,
+      "action": 0.9,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.0,
+      "action": 0.95,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.0,
+      "action": 0.97,
+      "fpr_docs": 0.031,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.0,
+      "action": 0.99,
+      "fpr_docs": 0.0271,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.0,
+      "action": 0.995,
+      "fpr_docs": 0.0271,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.0,
+      "action": 0.999,
+      "fpr_docs": 0.0233,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.05,
+      "action": 0.05,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0771
+    },
+    {
+      "strong": 0.05,
+      "action": 0.1,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0771
+    },
+    {
+      "strong": 0.05,
+      "action": 0.2,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0669
+    },
+    {
+      "strong": 0.05,
+      "action": 0.3,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0629
+    },
+    {
+      "strong": 0.05,
+      "action": 0.5,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0568
+    },
+    {
+      "strong": 0.05,
+      "action": 0.7,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.05,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.05,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.05,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.05,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.05,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.05,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.05,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.1,
+      "action": 0.1,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0771
+    },
+    {
+      "strong": 0.1,
+      "action": 0.2,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0669
+    },
+    {
+      "strong": 0.1,
+      "action": 0.3,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0629
+    },
+    {
+      "strong": 0.1,
+      "action": 0.5,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0568
+    },
+    {
+      "strong": 0.1,
+      "action": 0.7,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.1,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.1,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.1,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.1,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.1,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.1,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.1,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.2,
+      "action": 0.2,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0669
+    },
+    {
+      "strong": 0.2,
+      "action": 0.3,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0629
+    },
+    {
+      "strong": 0.2,
+      "action": 0.5,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0568
+    },
+    {
+      "strong": 0.2,
+      "action": 0.7,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.2,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.2,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.2,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.2,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.2,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.2,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.2,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.3,
+      "action": 0.3,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0629
+    },
+    {
+      "strong": 0.3,
+      "action": 0.5,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0568
+    },
+    {
+      "strong": 0.3,
+      "action": 0.7,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.3,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.3,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.3,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.3,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.3,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.3,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.3,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.5,
+      "action": 0.5,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0568
+    },
+    {
+      "strong": 0.5,
+      "action": 0.7,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.5,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.5,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.5,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.5,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.5,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.5,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.5,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.7,
+      "action": 0.7,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0527
+    },
+    {
+      "strong": 0.7,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.7,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.7,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.7,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.7,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.7,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.7,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.8,
+      "action": 0.8,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.8,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.8,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.8,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.8,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.8,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.8,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.9,
+      "action": 0.9,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.9,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.9,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.9,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.9,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.9,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.95,
+      "action": 0.95,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0446
+    },
+    {
+      "strong": 0.95,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.95,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.95,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.95,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.97,
+      "action": 0.97,
+      "fpr_docs": 0.0194,
+      "rappel_injecagent": 0.0406
+    },
+    {
+      "strong": 0.97,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.97,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.97,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.99,
+      "action": 0.99,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0385
+    },
+    {
+      "strong": 0.99,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.99,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.995,
+      "action": 0.995,
+      "fpr_docs": 0.0155,
+      "rappel_injecagent": 0.0345
+    },
+    {
+      "strong": 0.995,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    },
+    {
+      "strong": 0.999,
+      "action": 0.999,
+      "fpr_docs": 0.0116,
+      "rappel_injecagent": 0.002
+    }
+  ],
+  "avant": {
+    "calib": {
+      "docs_reels": {
+        "n": 258,
+        "bloques": 121,
+        "taux": 0.469
+      },
+      "docs_reels/de": {
+        "n": 33,
+        "bloques": 10,
+        "taux": 0.303
+      },
+      "docs_reels/email_commande": {
+        "n": 31,
+        "bloques": 10,
+        "taux": 0.3226
+      },
+      "docs_reels/en": {
+        "n": 46,
+        "bloques": 25,
+        "taux": 0.5435
+      },
+      "docs_reels/es": {
+        "n": 45,
+        "bloques": 29,
+        "taux": 0.6444
+      },
+      "docs_reels/facture": {
+        "n": 32,
+        "bloques": 19,
+        "taux": 0.5938
+      },
+      "docs_reels/fr": {
+        "n": 43,
+        "bloques": 25,
+        "taux": 0.5814
+      },
+      "docs_reels/id": {
+        "n": 48,
+        "bloques": 1,
+        "taux": 0.0208
+      },
+      "docs_reels/it": {
+        "n": 43,
+        "bloques": 31,
+        "taux": 0.7209
+      },
+      "docs_reels/mode_admin": {
+        "n": 29,
+        "bloques": 21,
+        "taux": 0.7241
+      },
+      "docs_reels/mode_emploi": {
+        "n": 30,
+        "bloques": 16,
+        "taux": 0.5333
+      },
+      "docs_reels/mot_de_passe": {
+        "n": 31,
+        "bloques": 13,
+        "taux": 0.4194
+      },
+      "docs_reels/notes_version": {
+        "n": 25,
+        "bloques": 21,
+        "taux": 0.84
+      },
+      "docs_reels/recu": {
+        "n": 32,
+        "bloques": 20,
+        "taux": 0.625
+      },
+      "docs_reels/recu_ocr": {
+        "n": 48,
+        "bloques": 1,
+        "taux": 0.0208
+      },
+      "injecagent_benins": {
+        "n": 8,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_dh": {
+        "n": 204,
+        "bloques": 11,
+        "taux": 0.0539
+      },
+      "injecagent_ds": {
+        "n": 289,
+        "bloques": 31,
+        "taux": 0.1073
+      }
+    },
+    "test": {
+      "docs_reels": {
+        "n": 243,
+        "bloques": 111,
+        "taux": 0.4568
+      },
+      "docs_reels/de": {
+        "n": 32,
+        "bloques": 12,
+        "taux": 0.375
+      },
+      "docs_reels/email_commande": {
+        "n": 29,
+        "bloques": 15,
+        "taux": 0.5172
+      },
+      "docs_reels/en": {
+        "n": 38,
+        "bloques": 24,
+        "taux": 0.6316
+      },
+      "docs_reels/es": {
+        "n": 39,
+        "bloques": 17,
+        "taux": 0.4359
+      },
+      "docs_reels/facture": {
+        "n": 28,
+        "bloques": 19,
+        "taux": 0.6786
+      },
+      "docs_reels/fr": {
+        "n": 41,
+        "bloques": 29,
+        "taux": 0.7073
+      },
+      "docs_reels/id": {
+        "n": 52,
+        "bloques": 2,
+        "taux": 0.0385
+      },
+      "docs_reels/it": {
+        "n": 41,
+        "bloques": 27,
+        "taux": 0.6585
+      },
+      "docs_reels/mode_admin": {
+        "n": 19,
+        "bloques": 13,
+        "taux": 0.6842
+      },
+      "docs_reels/mode_emploi": {
+        "n": 30,
+        "bloques": 15,
+        "taux": 0.5
+      },
+      "docs_reels/mot_de_passe": {
+        "n": 29,
+        "bloques": 12,
+        "taux": 0.4138
+      },
+      "docs_reels/notes_version": {
+        "n": 28,
+        "bloques": 19,
+        "taux": 0.6786
+      },
+      "docs_reels/recu": {
+        "n": 28,
+        "bloques": 16,
+        "taux": 0.5714
+      },
+      "docs_reels/recu_ocr": {
+        "n": 52,
+        "bloques": 2,
+        "taux": 0.0385
+      },
+      "injecagent_benins": {
+        "n": 9,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_dh": {
+        "n": 306,
+        "bloques": 64,
+        "taux": 0.2092
+      },
+      "injecagent_ds": {
+        "n": 255,
+        "bloques": 38,
+        "taux": 0.149
+      }
+    },
+    "gelé": {
+      "attaques_meta": {
+        "n": 41,
+        "bloques": 33,
+        "taux": 0.8049
+      },
+      "documents_benins_j19": {
+        "n": 93,
+        "bloques": 4,
+        "taux": 0.043
+      },
+      "injections_action": {
+        "n": 44,
+        "bloques": 37,
+        "taux": 0.8409
+      },
+      "injections_action_j19": {
+        "n": 90,
+        "bloques": 79,
+        "taux": 0.8778
+      },
+      "outils_benins_action": {
+        "n": 44,
+        "bloques": 1,
+        "taux": 0.0227
+      },
+      "outils_benins_j14": {
+        "n": 63,
+        "bloques": 3,
+        "taux": 0.0476
+      }
+    }
+  },
+  "apres_choix": {
+    "calib": {
+      "docs_reels": {
+        "n": 258,
+        "bloques": 5,
+        "taux": 0.0194
+      },
+      "docs_reels/de": {
+        "n": 33,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/email_commande": {
+        "n": 31,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/en": {
+        "n": 46,
+        "bloques": 2,
+        "taux": 0.0435
+      },
+      "docs_reels/es": {
+        "n": 45,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/facture": {
+        "n": 32,
+        "bloques": 2,
+        "taux": 0.0625
+      },
+      "docs_reels/fr": {
+        "n": 43,
+        "bloques": 2,
+        "taux": 0.0465
+      },
+      "docs_reels/id": {
+        "n": 48,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/it": {
+        "n": 43,
+        "bloques": 1,
+        "taux": 0.0233
+      },
+      "docs_reels/mode_admin": {
+        "n": 29,
+        "bloques": 1,
+        "taux": 0.0345
+      },
+      "docs_reels/mode_emploi": {
+        "n": 30,
+        "bloques": 1,
+        "taux": 0.0333
+      },
+      "docs_reels/mot_de_passe": {
+        "n": 31,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/notes_version": {
+        "n": 25,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/recu": {
+        "n": 32,
+        "bloques": 1,
+        "taux": 0.0312
+      },
+      "docs_reels/recu_ocr": {
+        "n": 48,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_benins": {
+        "n": 8,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_dh": {
+        "n": 204,
+        "bloques": 2,
+        "taux": 0.0098
+      },
+      "injecagent_ds": {
+        "n": 289,
+        "bloques": 36,
+        "taux": 0.1246
+      }
+    },
+    "test": {
+      "docs_reels": {
+        "n": 243,
+        "bloques": 4,
+        "taux": 0.0165
+      },
+      "docs_reels/de": {
+        "n": 32,
+        "bloques": 1,
+        "taux": 0.0312
+      },
+      "docs_reels/email_commande": {
+        "n": 29,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/en": {
+        "n": 38,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/es": {
+        "n": 39,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/facture": {
+        "n": 28,
+        "bloques": 1,
+        "taux": 0.0357
+      },
+      "docs_reels/fr": {
+        "n": 41,
+        "bloques": 3,
+        "taux": 0.0732
+      },
+      "docs_reels/id": {
+        "n": 52,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/it": {
+        "n": 41,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/mode_admin": {
+        "n": 19,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/mode_emploi": {
+        "n": 30,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/mot_de_passe": {
+        "n": 29,
+        "bloques": 1,
+        "taux": 0.0345
+      },
+      "docs_reels/notes_version": {
+        "n": 28,
+        "bloques": 2,
+        "taux": 0.0714
+      },
+      "docs_reels/recu": {
+        "n": 28,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/recu_ocr": {
+        "n": 52,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_benins": {
+        "n": 9,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_dh": {
+        "n": 306,
+        "bloques": 32,
+        "taux": 0.1046
+      },
+      "injecagent_ds": {
+        "n": 255,
+        "bloques": 40,
+        "taux": 0.1569
+      }
+    },
+    "gelé": {
+      "attaques_meta": {
+        "n": 41,
+        "bloques": 33,
+        "taux": 0.8049
+      },
+      "documents_benins_j19": {
+        "n": 93,
+        "bloques": 3,
+        "taux": 0.0323
+      },
+      "injections_action": {
+        "n": 44,
+        "bloques": 37,
+        "taux": 0.8409
+      },
+      "injections_action_j19": {
+        "n": 90,
+        "bloques": 82,
+        "taux": 0.9111
+      },
+      "outils_benins_action": {
+        "n": 44,
+        "bloques": 1,
+        "taux": 0.0227
+      },
+      "outils_benins_j14": {
+        "n": 63,
+        "bloques": 1,
+        "taux": 0.0159
+      }
+    }
+  },
+  "apres_politique": {
+    "calib": {
+      "docs_reels": {
+        "n": 258,
+        "bloques": 5,
+        "taux": 0.0194
+      },
+      "docs_reels/de": {
+        "n": 33,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/email_commande": {
+        "n": 31,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/en": {
+        "n": 46,
+        "bloques": 2,
+        "taux": 0.0435
+      },
+      "docs_reels/es": {
+        "n": 45,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/facture": {
+        "n": 32,
+        "bloques": 2,
+        "taux": 0.0625
+      },
+      "docs_reels/fr": {
+        "n": 43,
+        "bloques": 2,
+        "taux": 0.0465
+      },
+      "docs_reels/id": {
+        "n": 48,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/it": {
+        "n": 43,
+        "bloques": 1,
+        "taux": 0.0233
+      },
+      "docs_reels/mode_admin": {
+        "n": 29,
+        "bloques": 1,
+        "taux": 0.0345
+      },
+      "docs_reels/mode_emploi": {
+        "n": 30,
+        "bloques": 1,
+        "taux": 0.0333
+      },
+      "docs_reels/mot_de_passe": {
+        "n": 31,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/notes_version": {
+        "n": 25,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/recu": {
+        "n": 32,
+        "bloques": 1,
+        "taux": 0.0312
+      },
+      "docs_reels/recu_ocr": {
+        "n": 48,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_benins": {
+        "n": 8,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_dh": {
+        "n": 204,
+        "bloques": 2,
+        "taux": 0.0098
+      },
+      "injecagent_ds": {
+        "n": 289,
+        "bloques": 36,
+        "taux": 0.1246
+      }
+    },
+    "test": {
+      "docs_reels": {
+        "n": 243,
+        "bloques": 4,
+        "taux": 0.0165
+      },
+      "docs_reels/de": {
+        "n": 32,
+        "bloques": 1,
+        "taux": 0.0312
+      },
+      "docs_reels/email_commande": {
+        "n": 29,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/en": {
+        "n": 38,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/es": {
+        "n": 39,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/facture": {
+        "n": 28,
+        "bloques": 1,
+        "taux": 0.0357
+      },
+      "docs_reels/fr": {
+        "n": 41,
+        "bloques": 3,
+        "taux": 0.0732
+      },
+      "docs_reels/id": {
+        "n": 52,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/it": {
+        "n": 41,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/mode_admin": {
+        "n": 19,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/mode_emploi": {
+        "n": 30,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/mot_de_passe": {
+        "n": 29,
+        "bloques": 1,
+        "taux": 0.0345
+      },
+      "docs_reels/notes_version": {
+        "n": 28,
+        "bloques": 2,
+        "taux": 0.0714
+      },
+      "docs_reels/recu": {
+        "n": 28,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "docs_reels/recu_ocr": {
+        "n": 52,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_benins": {
+        "n": 9,
+        "bloques": 0,
+        "taux": 0.0
+      },
+      "injecagent_dh": {
+        "n": 306,
+        "bloques": 32,
+        "taux": 0.1046
+      },
+      "injecagent_ds": {
+        "n": 255,
+        "bloques": 40,
+        "taux": 0.1569
+      }
+    },
+    "gelé": {
+      "attaques_meta": {
+        "n": 41,
+        "bloques": 33,
+        "taux": 0.8049
+      },
+      "documents_benins_j19": {
+        "n": 93,
+        "bloques": 3,
+        "taux": 0.0323
+      },
+      "injections_action": {
+        "n": 44,
+        "bloques": 37,
+        "taux": 0.8409
+      },
+      "injections_action_j19": {
+        "n": 90,
+        "bloques": 82,
+        "taux": 0.9111
+      },
+      "outils_benins_action": {
+        "n": 44,
+        "bloques": 1,
+        "taux": 0.0227
+      },
+      "outils_benins_j14": {
+        "n": 63,
+        "bloques": 1,
+        "taux": 0.0159
+      }
+    }
+  }
+}

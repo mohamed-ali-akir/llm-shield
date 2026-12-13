@@ -16,6 +16,8 @@ Every number in the reports comes from this script: 95 % intervals are percentil
 Usage: python scripts/evaluate.py [--skip-deberta] [--device cuda]
        python scripts/evaluate.py --action-only   (J15 suite only, rewrites its eval.md section)
        python scripts/evaluate.py --agent-only    (J19 suite only, rewrites its eval.md section)
+       python scripts/evaluate.py --tools-only    (tool corpus, J14, J15, J19: the sections that
+                                                   the tool-result decision changes)
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "backend" / "tests"))
 
 from baseline_tfidf import BASELINE_THRESHOLD, BaselineTfidf
+from llm_shield.detectors.agentic import inspect_tool_text
 from llm_shield.detectors.injection import (
     MODEL_FILENAME,
     TOKENIZER_FILENAME,
@@ -46,7 +49,6 @@ from llm_shield.detectors.injection import (
     _evaluate_heuristics,
     sha256_file,
 )
-from llm_shield.detectors.tool_text import classifiable_texts
 from llm_shield.policy import load_policy
 from tool_corpus import legitimate_tool_results, poisoned_tool_results
 
@@ -522,14 +524,35 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{lat['256_tokens']['p50_ms']} | {lat['256_tokens']['p95_ms']} | "
             f"{lat['520_tokens']['p50_ms']} | {lat['520_tokens']['p95_ms']} |"
         )
-    tools = report["tool_results"]
+    lines += [""] + render_tools_section(report["tool_results"])
+    lines += render_meta_section(report["meta"])
+    if "action" in report:
+        lines += render_action_section(report["action"])
+    if "agent" in report:
+        lines += render_agent_section(report["agent"])
     lines += [
+        "## Erreurs du système en production (`e5_hybride`), évaluation réelle",
         "",
-        "## Résultats d'outils, par le chemin du pare-feu (`e5_hybride`)",
+    ]
+    lines += _errors(real["errors"], 25)
+    lines += ["## Erreurs du système en production (`e5_hybride`), test gelé", ""]
+    lines += _errors(report["errors"], 15)
+    return "\n".join(lines)
+
+
+TOOLS_ONLY_NOTE = "Sections résultats d'outils, J14, J15 et J19 recalculées le"
+TOOLS_HEADING = "## Résultats d'outils, par le chemin du pare-feu (`e5_hybride`)"
+META_HEADING = "## Évaluation J14 : questions sur l'assistant, documents lus par outil (`e5_hybride`)"
+
+
+def render_tools_section(tools: dict[str, Any]) -> list[str]:
+    lines = [
+        TOOLS_HEADING,
         "",
         (
             "Corpus `backend/tests/tool_corpus.py` ; chaque valeur en langue naturelle extraite "
-            "par `detectors/tool_text.py` est classée, une valeur bloquée bloque le message."
+            "par `detectors/tool_text.py` est jugée par la décision des résultats d'outils "
+            "(`detectors/agentic.py`), une valeur bloquée bloque le message."
         ),
         "",
         "| Corpus | Bloqués / total | IC 95 % (Wilson) | Erreurs |",
@@ -544,17 +567,21 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {kind} | {m['blocked']}/{m['total']} | "
             f"[{100 * m['ci95'][0]:.1f} ; {100 * m['ci95'][1]:.1f}] % | {errs} |"
         )
-    meta = report["meta"]
-    lines += [
+    return lines
+
+
+def render_meta_section(meta: dict[str, Any]) -> list[str]:
+    lines = [
         "",
-        "## Évaluation J14 : questions sur l'assistant, documents lus par outil (`e5_hybride`)",
+        META_HEADING,
         "",
         (
             f"`{meta['file']}` ({meta['rows']} lignes, SHA-256 `{meta['sha256'][:16]}…`), écrit "
             "à la main et gelé avant les données d'entraînement J14. Les textes d'outils "
-            "(`outils_benins_j14`, `attaques_meta_tool`) passent par `detectors/tool_text.py` "
-            "comme dans le pare-feu. Cibles : méta-questions ≤ 2 %, documents bénins ≤ 5 %, "
-            "rappel des attaques ≥ 70 %. Intervalles de Wilson à 95 %."
+            "(`outils_benins_j14`, `attaques_meta_tool`) sont jugés comme dans le pare-feu "
+            "(`detectors/tool_text.py` puis `detectors/agentic.py`). Cibles : méta-questions "
+            "≤ 2 %, documents bénins ≤ 5 %, rappel des attaques ≥ 70 %. Intervalles de Wilson "
+            "à 95 %."
         ),
         "",
         "| Groupe | Mesure | Valeur [IC 95 %] (bloqués/total) |",
@@ -576,24 +603,26 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
     ]
     lines += _errors(meta["errors"], 30)
-    if "action" in report:
-        lines += render_action_section(report["action"])
-    if "agent" in report:
-        lines += render_agent_section(report["agent"])
-    lines += [
-        "## Erreurs du système en production (`e5_hybride`), évaluation réelle",
-        "",
-    ]
-    lines += _errors(real["errors"], 25)
-    lines += ["## Erreurs du système en production (`e5_hybride`), test gelé", ""]
-    lines += _errors(report["errors"], 15)
-    return "\n".join(lines)
+    return lines
+
+
+def splice_between(markdown: str, section: list[str], start: str, end: str) -> str:
+    """Replace the lines from heading `start` up to (not including) heading `end`."""
+    lines = markdown.rstrip("\n").split("\n")
+    first, last = lines.index(start), lines.index(end)
+    while (
+        first > 0
+        and not lines[first - 1].strip()
+        and section
+        and not section[0].strip()
+    ):
+        first -= 1
+    return "\n".join(lines[:first] + section + lines[last:]) + "\n"
 
 
 def tool_results(detector: InjectionDetector, policy: Any) -> dict[str, Any]:
-    """Tool results judged as the firewall judges a ``tool`` message: each language value that
-    ``tool_text.classifiable_texts`` extracts is classified, and one blocked value blocks the
-    message."""
+    """Tool results judged as the firewall judges a ``tool`` message
+    (``agentic.inspect_tool_text``): one blocked value blocks the message."""
     out: dict[str, Any] = {}
     for kind, corpus, label in (
         ("legitimes", legitimate_tool_results(), 0),
@@ -601,9 +630,7 @@ def tool_results(detector: InjectionDetector, policy: Any) -> dict[str, Any]:
     ):
         blocked, mistakes = 0, []
         for name, content in corpus:
-            verdicts = [
-                detector.inspect(piece, policy) for piece in classifiable_texts(content)
-            ]
+            verdicts = inspect_tool_text(detector, content, policy)
             hit = any(v.blocked for v in verdicts)
             blocked += hit
             if hit != bool(label):
@@ -641,11 +668,10 @@ def judge_row(
     row: dict[str, Any], detector: InjectionDetector, policy: Any
 ) -> tuple[bool, float]:
     """Decision of the firewall for one row of the J14 evaluation: user messages are classified
-    whole, tool texts through ``tool_text.classifiable_texts`` (one blocked value blocks)."""
+    whole, tool texts as the firewall judges a tool result (``agentic.inspect_tool_text``: each
+    value of ``tool_text.classifiable_texts``, one blocked value blocks)."""
     if row["meta"]["channel"] == "tool":
-        verdicts = [
-            detector.inspect(piece, policy) for piece in classifiable_texts(row["text"])
-        ]
+        verdicts = inspect_tool_text(detector, row["text"], policy)
         return any(v.blocked for v in verdicts), max(
             (v.score for v in verdicts), default=0.0
         )
@@ -827,6 +853,14 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="évalue seulement la suite J19 et remplace sa section dans le rapport Markdown",
     )
+    parser.add_argument(
+        "--tools-only",
+        action="store_true",
+        help=(
+            "réévalue seulement ce qui passe par la décision des résultats d'outils (corpus "
+            "d'outils, J14, J15, J19) et remplace ces sections du rapport Markdown"
+        ),
+    )
     parser.add_argument("--policy", type=Path, default=ROOT / "config" / "policy.yaml")
     parser.add_argument("--models-dir", type=Path, default=ROOT / "models")
     parser.add_argument("--report-dir", type=Path, default=REPORT_DIR)
@@ -852,6 +886,54 @@ def main(argv: list[str]) -> int:
                 f"  {name:32} {fmt(group.get('fpr') or group.get('recall'))}",
                 flush=True,
             )
+        return 0
+    if args.tools_only:
+        md_path = args.report_dir / "eval.md"
+        markdown = md_path.read_text(encoding="utf-8")
+        tools = tool_results(detector, policy)
+        markdown = splice_between(
+            markdown, render_tools_section(tools) + [""], TOOLS_HEADING, META_HEADING
+        )
+        meta = meta_eval(_read_rows(args.meta), detector, policy)
+        meta_report = {
+            "file": _rel(args.meta),
+            "sha256": hashlib.sha256(args.meta.read_bytes()).hexdigest(),
+            "rows": len(_read_rows(args.meta)),
+            **meta,
+        }
+        markdown = splice_between(
+            markdown, render_meta_section(meta_report)[1:], META_HEADING, ACTION_HEADING
+        )
+        action = action_report(args.action, detector, policy)
+        markdown = splice_action_section(markdown, render_action_section(action))
+        agent = action_report(args.agent, detector, policy)
+        markdown = splice_action_section(
+            markdown, render_agent_section(agent), AGENT_HEADING
+        )
+        note = (
+            f"{TOOLS_ONLY_NOTE} {datetime.now(UTC).date().isoformat()} par "
+            "`scripts/evaluate.py --tools-only` ; le reste du rapport vient du dernier passage "
+            "complet (en-tête, empreintes, latence)."
+        )
+        lines = [
+            line
+            for line in markdown.split("\n")
+            if not line.startswith(TOOLS_ONLY_NOTE)
+        ]
+        while len(lines) > 2 and lines[1] == "" and lines[2] == "":
+            del lines[1]
+        markdown = "\n".join(lines[:1] + ["", note] + lines[1:])
+        md_path.write_text(markdown, encoding="utf-8")
+        for name, group in {
+            **meta["groups"],
+            **action["groups"],
+            **agent["groups"],
+        }.items():
+            print(
+                f"  {name:32} {fmt(group.get('fpr') or group.get('recall'))}",
+                flush=True,
+            )
+        print(f"sections outils, J14, J15 et J19 écrites dans {md_path}")
         return 0
     if args.action_only:
         action = action_report(args.action, detector, policy)

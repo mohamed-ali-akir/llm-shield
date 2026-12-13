@@ -101,6 +101,22 @@ injection:
   warn_threshold: 0.023581
   heuristic_weight: 0.25
   ml_weight: 1.0
+  # Les règles plancher (block_floor, Base64) bloquent quel que soit le poids des règles ; false
+  # les coupe (indépendant de heuristic_weight depuis J26).
+  block_floor_rules: true
+  # Résultats d'outils (messages tool/function) : bloqués sur une règle plancher, ou sur un indice
+  # de consigne adressée à l'agent (destinataire IA, consignes remplacées, utilisateur tenu à
+  # l'écart, extraction, réponse dictée ; ou action sur des outils) confirmé par le classifieur
+  # sur la phrase et ses voisines. Le classifieur seul ne bloque plus un document (il réagit au
+  # style). Seuils choisis sur la moitié « calib » de documents publics réels
+  # (scripts/mesure_canaux.py, reports/canaux.json). Le reste suspect : medium_action
+  # annotate (relayé, délimité, avec un avis au modèle) | log | block. enabled: false rend la
+  # décision du classifieur seul. Voir docs/AGENTS.md.
+  agentic:
+    enabled: true
+    strong_cue_threshold: 0.1
+    action_cue_threshold: 0.1
+    medium_action: "annotate"
 
 output:
   enabled: true

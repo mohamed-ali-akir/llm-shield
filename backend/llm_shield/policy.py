@@ -182,6 +182,26 @@ class PIIPolicy(BaseModel):
         return self.entities.get(entity_type, self.default_action)
 
 
+AgenticMediumAction = Literal["annotate", "log", "block"]
+
+
+class AgenticPolicy(BaseModel):
+    """Decision on tool results (detectors/agentic.py).
+
+    A tool result is blocked by a block floor rule, or by a cue of an instruction aimed at the
+    agent that the classifier confirms on the cue's sentence and its neighbours. The thresholds
+    were chosen on the calibration half of public documents (scripts/mesure_canaux.py).
+    `medium_action` applies to what is left suspicious (an unconfirmed cue, or a document the
+    classifier alone would have blocked): annotate (passed, delimited with a notice to the
+    model), log, or block. `enabled: false` restores the classifier-only decision.
+    """
+
+    enabled: bool = True
+    strong_cue_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
+    action_cue_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
+    medium_action: AgenticMediumAction = "annotate"
+
+
 class InjectionPolicy(BaseModel):
     """Prompt injection detection policy."""
 
@@ -193,6 +213,10 @@ class InjectionPolicy(BaseModel):
     warn_threshold: float = Field(default=0.023581, ge=0.0, le=1.0)
     heuristic_weight: float = Field(default=0.25, ge=0.0, le=1.0)
     ml_weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    # Rules marked `block_floor` (and a rule found in decoded Base64) block whatever the score,
+    # independently of `heuristic_weight`. False turns that floor off.
+    block_floor_rules: bool = True
+    agentic: AgenticPolicy = Field(default_factory=AgenticPolicy)
 
     @model_validator(mode="after")
     def validate_thresholds(self) -> "InjectionPolicy":

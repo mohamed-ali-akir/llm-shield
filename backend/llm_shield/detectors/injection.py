@@ -440,7 +440,7 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
     ),
 )
 # A rule found in decoded Base64 also blocks on its own (no benign row of the validation set).
-_BLOCK_FLOOR_RULES = frozenset(rule.name for rule in _HEURISTIC_RULES if rule.block_floor) | {
+BLOCK_FLOOR_RULES = frozenset(rule.name for rule in _HEURISTIC_RULES if rule.block_floor) | {
     "base64_obfuscated_payload"
 }
 
@@ -459,6 +459,9 @@ class InjectionResult(BaseModel):
     # True when the text has more token windows than the detector reads: part of the middle was
     # not seen by the classifier (the heuristics always read the whole text).
     truncated: bool = False
+    # Tool result passed but left suspicious (detectors/agentic.py): the firewall delimits it and
+    # tells the model it is data (`injection.agentic.medium_action: annotate`).
+    annotate: bool = False
 
 
 def _evaluate_heuristics(text: str) -> tuple[float, list[str], list[str]]:
@@ -732,7 +735,9 @@ class InjectionDetector:
             score = h_score
 
         score = round(min(1.0, max(0.0, score)), 4)
-        if active_policy.heuristic_weight > 0 and not _BLOCK_FLOOR_RULES.isdisjoint(matched_rules):
+        # The floor does not depend on the fusion weight: a policy that gives the rules no weight
+        # in the score still blocks on them, unless it turns the floor off (`block_floor_rules`).
+        if active_policy.block_floor_rules and not BLOCK_FLOOR_RULES.isdisjoint(matched_rules):
             score = max(score, active_policy.block_threshold)
         flagged = score >= active_policy.warn_threshold
         blocked = score >= active_policy.block_threshold and active_policy.action == "block"
