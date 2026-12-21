@@ -11,8 +11,9 @@ because the application's tool must receive the real values. Tool calls to a too
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,6 +46,7 @@ _MESSAGE_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
 _CHOICE_KEYS = frozenset({"index", "finish_reason", "message", "logprobs"})
 _DELTA_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
 _CALL_KEYS = frozenset({"index", "id", "type", "function"})
+_FUNCTION_KEYS = frozenset({"name", "arguments"})
 # Strings of a streamed list entry that name it: repeated in each piece, never continued.
 _ENTRY_TAGS = frozenset({"type", "id", "format", "name", "role"})
 
@@ -60,6 +62,18 @@ def _texts(value: Any) -> list[str]:
     return []
 
 
+def _leaves(value: Any, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
+    """Every string inside a JSON value, with the keys that lead to it."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaves(item, path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _leaves(item, (*path, key))
+
+
 @dataclass
 class _ChoiceState:
     processor: SafeStreamProcessor
@@ -68,24 +82,72 @@ class _ChoiceState:
     function_call: JSON | None = None
     # Other streamed text fields (`refusal`, `reasoning_content`...), one guard per field.
     extra: dict[str, SafeStreamProcessor] = field(default_factory=dict)
-    # Streamed list fields (`reasoning_details`): like tool calls, inspected whole at the end.
-    lists: dict[str, list[Any]] = field(default_factory=dict)
+    # Streamed lists and objects (`reasoning_details`, `audio`, a `content` made of parts): like
+    # tool calls, inspected whole at the end.
+    buffered: dict[str, Any] = field(default_factory=dict)
     done: bool = False
     blocked: bool = False
 
 
-def _merge_entries(entries: list[Any], pieces: list[Any]) -> None:
-    """Add the pieces of a streamed list field to `entries`, merged by their `index`."""
-    for piece in pieces:
-        index = piece.get("index") if isinstance(piece, dict) else None
-        known = next((e for e in entries if isinstance(e, dict) and e.get("index") == index), None)
-        if index is None or known is None:
-            entries.append(piece)
+def _is_text_part(part: Any) -> bool:
+    return isinstance(part, dict) and set(part) == {"type", "text"} and part["type"] == "text"
+
+
+def _merged(before: Any, piece: Any, key: str = "") -> Any:
+    """`before` continued by the next piece of a streamed value, as a client assembles it.
+
+    A null says nothing, texts follow each other, objects are merged key by key and lists entry
+    by entry; the names of an entry (`_ENTRY_TAGS`) and other values are replaced.
+    """
+    if piece is None:
+        return before
+    if isinstance(before, str) and isinstance(piece, str):
+        return piece if key in _ENTRY_TAGS else before + piece
+    if isinstance(before, dict) and isinstance(piece, dict):
+        for name, value in piece.items():
+            before[name] = _merged(before.get(name), value, name)
+        return before
+    if isinstance(piece, list):
+        entries = before if isinstance(before, list) else []
+        for entry in piece:
+            _merge_entry(entries, entry)
+        return entries
+    return piece
+
+
+def _merge_entry(entries: list[Any], piece: Any) -> None:
+    """Continue the entry of the same `index` (and `type`, when both have one), or add one."""
+    index = piece.get("index") if isinstance(piece, dict) else None
+    if index is not None:
+        for known in reversed(entries):
+            if (
+                isinstance(known, dict)
+                and known.get("index") == index
+                and (known.get("type") or piece.get("type"))
+                == (piece.get("type") or known.get("type"))
+            ):
+                _merged(known, piece)
+                return
+    entries.append(piece)
+
+
+def _continued_texts(value: Any) -> list[str]:
+    """Texts that the entries of a list without `index` form when they are put end to end.
+
+    Such entries may be the pieces of one text (the client joins them) or separate items: they
+    are released as received, and the joined text is checked as well.
+    """
+    if not isinstance(value, list):
+        return []
+    pieces: dict[tuple[Any, ...], list[str]] = {}
+    for entry in value:
+        if isinstance(entry, dict) and entry.get("index") is not None:
             continue
-        for key, value in piece.items():
-            before = known.get(key)
-            continued = isinstance(before, str) and isinstance(value, str)
-            known[key] = before + value if continued and key not in _ENTRY_TAGS else value
+        kind = str(entry.get("type")) if isinstance(entry, dict) else ""
+        for path, text in _leaves(entry):
+            if not path or path[-1] not in _ENTRY_TAGS:
+                pieces.setdefault((kind, *path), []).append(text)
+    return ["".join(texts) for texts in pieces.values() if len(texts) > 1]
 
 
 class GuardedStreamProcessor(SafeStreamProcessor):
@@ -218,6 +280,13 @@ class ResponseGuard:
             )
         return value, False
 
+    def _inspect_buffered(self, value: Any) -> tuple[Any, bool]:
+        """`_inspect_value` for a field put together from a stream, its entries joined too."""
+        safe, blocked = self._inspect_value(value)
+        for text in _continued_texts(value):
+            blocked = blocked or self._inspect_text(text, rendered=False)[1]
+        return safe, blocked
+
     def _tool_allowed(self, name: Any) -> bool:
         allowed = self._engine.policy.limits.allowed_tools
         return not allowed or name in allowed
@@ -229,11 +298,23 @@ class ResponseGuard:
         name = function.get("name")
         if not self._tool_allowed(name) and self._violation([f"tool_not_allowed:{name}"]):
             return None
+        others = {key: value for key, value in function.items() if key not in _FUNCTION_KEYS}
+        others, blocked = self._inspect_value(others)
+        if blocked or self._label_blocked(name):
+            return None
         arguments = function.get("arguments")
         if arguments is None:
-            return function
+            return {**function, **others}
         safe, blocked = self._inspect_arguments(arguments)
-        return None if blocked else {**function, "arguments": safe}
+        return None if blocked else {**function, **others, "arguments": safe}
+
+    def _label_blocked(self, *labels: Any) -> bool:
+        """True when a name or an identifier holds a secret, a protected string or the prompt.
+
+        They are never rewritten: the client pairs calls and results by them.
+        """
+        text = "\n".join(_texts(list(labels)))
+        return bool(text) and self._inspect_text(text, rendered=False)[1]
 
     def _inspect_arguments(self, arguments: Any) -> tuple[Any, bool]:
         """Safe arguments (same type as given, JSON kept valid) and whether to remove the call.
@@ -274,7 +355,8 @@ class ResponseGuard:
                 safe = json.dumps(safe, ensure_ascii=False)
         # The application sends these arguments back in the history: not classified again.
         self._engine.remember_upstream(
-            safe if isinstance(safe, str) else json.dumps(safe, ensure_ascii=False)
+            safe if isinstance(safe, str) else json.dumps(safe, ensure_ascii=False),
+            keep_text and safe == arguments,
         )
         return safe, False
 
@@ -290,7 +372,7 @@ class ResponseGuard:
             # Provider fields (Gemini's `extra_content.google.thought_signature`).
             others = {key: value for key, value in call.items() if key not in _CALL_KEYS}
             others, blocked = self._inspect_value(others)
-            if not blocked:
+            if not blocked and not self._label_blocked(call.get("id"), call.get("type")):
                 kept.append({**call, **others, "function": function})
         return kept, len(kept) != len(calls)
 
@@ -304,12 +386,9 @@ class ResponseGuard:
         elif isinstance(content, list):
             parts: list[Any] = []
             for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    text, part_blocked = self._inspect_text(part["text"])
-                    filtered = filtered or part_blocked
-                    parts.append({**part, "text": text})
-                else:
-                    parts.append(part)
+                safe, part_blocked = self._inspect_value(part)  # `thinking`, `refusal`, any type
+                filtered = filtered or part_blocked
+                parts.append(safe)
             out["content"] = BLOCKED_OUTPUT_MESSAGE if filtered else parts
         removed = False
         calls = message.get("tool_calls")
@@ -343,10 +422,15 @@ class ResponseGuard:
             combined = [PROTECTED_LEAK]
         if combined and self._violation(combined):
             # Each field alone stayed under the threshold; together they leak the prompt.
-            return {**out, "content": BLOCKED_OUTPUT_MESSAGE}, True
-        if not filtered:
-            self._engine.record_conversation_leak(self._ctx.conversation, grams)
-        return out, filtered or removed
+            filtered = True
+            out["content"] = BLOCKED_OUTPUT_MESSAGE
+        if filtered:
+            # A blocked reply asks for nothing: no tool call leaves with it, as in a stream.
+            out.pop("tool_calls", None)
+            out.pop("function_call", None)
+            return out, True
+        self._engine.record_conversation_leak(self._ctx.conversation, grams)
+        return out, removed
 
     def _protected_found(self, text: str) -> bool:
         output = self._engine.policy.output
@@ -437,12 +521,16 @@ class ResponseGuard:
                 acc["id"] = item["id"]
             if isinstance(item.get("type"), str):
                 acc["type"] = item["type"]
-            acc.update({key: value for key, value in item.items() if key not in _CALL_KEYS})
+            _merged(acc, {key: value for key, value in item.items() if key not in _CALL_KEYS})
             function = item.get("function")
             if isinstance(function, dict):
                 for part in ("name", "arguments"):
                     if isinstance(function.get(part), str):
                         acc["function"][part] += function[part]
+                _merged(
+                    acc["function"],
+                    {key: value for key, value in function.items() if key not in _FUNCTION_KEYS},
+                )
 
     def _finish_choice(self, state: _ChoiceState, index: int, finish: Any) -> list[JSON]:
         tails: JSON = {"content": state.processor.flush()}
@@ -452,9 +540,10 @@ class ResponseGuard:
             tails[key] = processor.flush()
             if processor.blocked:
                 return self._blocked_choice(state, index, processor.block_reasons)
-        for key, entries in state.lists.items():
-            tails[key], blocked = self._inspect_value(entries)
-            if blocked:  # reasons already recorded by _inspect_value
+        whole: JSON = {}
+        for key, value in state.buffered.items():
+            whole[key], blocked = self._inspect_buffered(value)
+            if blocked:  # reasons already recorded by _inspect_buffered
                 return self._blocked_choice(state, index, [])
         state.done = True
         self._collect(state)
@@ -465,9 +554,10 @@ class ResponseGuard:
         for processor in (state.processor, *state.extra.values()):
             self._note(processor.notes)
         out: list[JSON] = []
-        tail_delta = {key: value for key, value in tails.items() if value}
-        if tail_delta:
-            out.append({"index": index, "delta": tail_delta, "finish_reason": None})
+        for tail in (tails, whole):  # apart: `content` may be both a text and a list of parts
+            tail_delta = {key: value for key, value in tail.items() if value}
+            if tail_delta:
+                out.append({"index": index, "delta": tail_delta, "finish_reason": None})
         removed = False
         if state.tool_calls:
             calls = [state.tool_calls[key] for key in sorted(state.tool_calls)]
@@ -504,6 +594,13 @@ class ResponseGuard:
         if isinstance(delta.get("role"), str):
             passthrough["role"] = delta["role"]
         content = delta.get("content")
+        if isinstance(content, list):
+            # Text parts are streamed as text; the others (`thinking`) are checked at the end.
+            texts = [part for part in content if _is_text_part(part)]
+            others = [part for part in content if not _is_text_part(part)]
+            if others:
+                state.buffered["content"] = _merged(state.buffered.get("content"), others)
+            content = "".join(part["text"] for part in texts)
         if isinstance(content, str) and content:
             text = state.processor.feed(content)
             if state.processor.blocked:
@@ -522,8 +619,8 @@ class ResponseGuard:
                     return self._blocked_choice(state, index, processor.block_reasons)
                 if text:
                     passthrough[key] = text
-            elif isinstance(value, list):
-                _merge_entries(state.lists.setdefault(key, []), value)
+            elif isinstance(value, list | dict):
+                state.buffered[key] = _merged(state.buffered.get(key), value)
             elif value is not None:
                 safe, blocked = self._inspect_value(value)
                 if blocked:  # reasons already recorded by _inspect_value
@@ -570,11 +667,16 @@ class ResponseGuard:
                 state = states.get(index) or states.setdefault(index, self._new_state())
                 if state.done:
                     continue
-                for out in self._feed_choice(state, index, choice):
+                if choice.get("finish_reason"):
+                    # What was kept is inspected whole now: not on the event loop.
+                    outs = await asyncio.to_thread(self._feed_choice, state, index, choice)
+                else:
+                    outs = self._feed_choice(state, index, choice)
+                for out in outs:
                     yield {**base, "choices": [out]}
             if sum(s.blocked for s in states.values()) >= max(1, expected_choices):
                 return
         for index, state in sorted(states.items()):
             if not state.done:
-                for out in self._finish_choice(state, index, "stop"):
+                for out in await asyncio.to_thread(self._finish_choice, state, index, "stop"):
                     yield {**template, "choices": [out]}

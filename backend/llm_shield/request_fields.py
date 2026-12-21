@@ -72,25 +72,63 @@ def allowed_fields(provider: str, extra: list[str]) -> frozenset[str]:
     return PROVIDER_FIELDS.get(provider, _COMMON) | frozenset(extra)
 
 
-def ambiguous_field(messages: list[Any]) -> str | None:
-    """Path of a key of `messages` that differs only by its case from another key of its object.
+# Keys whose value is an object of the protocol, decoded by name. Any other value is data of the
+# client (arguments, a JSON schema, an unknown field), where `id` and `ID` may both exist.
+_PROTOCOL_OBJECTS = frozenset(
+    {
+        "messages",
+        "content",
+        "tool_calls",
+        "function_call",
+        "function",
+        "custom",
+        "image_url",
+        "input_audio",
+        "audio",
+        "file",
+        "tools",
+        "functions",
+        "tool_choice",
+    }
+)
+_MAX_PATH_CHARS = 200
+
+
+def ambiguous_field(body: dict[str, Any]) -> str | None:
+    """Path of a protocol key of `body` that differs only by its case from another key of its
+    object.
 
     A decoder that ignores the case of JSON keys (Go's, so Ollama's) keeps the last of `role` and
     `ROLE`: the upstream would read another role or text than the one the shield inspected.
     """
-    stack: list[tuple[str, Any]] = [("messages", messages)]
+    # Each entry points to its parent: a path is written once, for the key found. Written for
+    # every element, the paths cost the length of the keys times the number of elements.
+    stack: list[tuple[Any, Any]] = [(None, body)]
     while stack:
-        path, value = stack.pop()
+        node, value = stack.pop()
         if isinstance(value, dict):
             seen: set[str] = set()
             for key in value:
-                if key.casefold() in seen:
-                    return f"{path}.{key}"
-                seen.add(key.casefold())
-            stack += [(f"{path}.{key}", item) for key, item in value.items()]
+                folded = key.casefold()
+                if folded in seen:
+                    return _path((node, key))
+                seen.add(folded)
+                if folded in _PROTOCOL_OBJECTS:
+                    stack.append(((node, key), value[key]))
         elif isinstance(value, list):
-            stack += [(f"{path}.{index}", item) for index, item in enumerate(value)]
+            stack += [((node, index), item) for index, item in enumerate(value)]
     return None
+
+
+def _path(node: Any) -> str:
+    """Dotted path of a node of `ambiguous_field`, cut to its end when it is very long."""
+    keys: list[str] = []
+    length = 0
+    while node is not None and length < _MAX_PATH_CHARS:
+        node, key = node
+        keys.append(str(key)[:_MAX_PATH_CHARS])
+        length += len(keys[-1]) + 1
+    return ".".join(reversed(keys))
 
 
 def unknown_fields(body: dict[str, Any], provider: str, extra: list[str]) -> list[str]:

@@ -45,7 +45,7 @@ from llm_shield.detectors.pii import (
     masked_preview,
     pending_pii_start,
 )
-from llm_shield.detectors.tool_text import classifiable_texts
+from llm_shield.detectors.tool_text import classifiable_texts, is_fragment
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
@@ -160,7 +160,7 @@ class SafeStreamProcessor:
         system_prompts: list[str] | None = None,
         pii_policy: PIIPolicy | None = None,
         tracker: LeakTracker | None = None,
-        recorder: Callable[[str], None] | None = None,
+        recorder: Callable[[str, bool], None] | None = None,
         audit: bool = False,
     ) -> None:
         self._guard = output_guard
@@ -176,6 +176,8 @@ class SafeStreamProcessor:
         # Called with the whole released text once the stream ends unblocked (provenance memory).
         self._recorder = recorder
         self._released: list[str] = []
+        # True once a masked value was restored in the released text (see `remember_upstream`).
+        self._restored = False
         self._policy = output_policy
         self._pii_policy = pii_policy or PIIPolicy()
         self._masker = masker
@@ -296,7 +298,9 @@ class SafeStreamProcessor:
             for reason in res.reasons + reasons:
                 if reason not in self.notes:
                     self.notes.append(reason)
+        written = segment
         segment = self._masker.unmask(segment) if self._unmask_enabled else segment
+        self._restored = self._restored or segment != written
         if self._recorder is not None:
             self._released.append(segment)
         return segment
@@ -339,32 +343,44 @@ class SafeStreamProcessor:
                 return ""
         tail = self._release(len(self._pending))
         if self._recorder is not None and not self.blocked:
-            self._recorder("".join(self._released))
+            self._recorder("".join(self._released), not self._restored)
         return tail
 
 
 def _mask_message(
-    msg: ChatMessage, masker: PIIMasker, mask_types: set[PIIEntityType]
+    msg: ChatMessage,
+    masker: PIIMasker,
+    mask_types: set[PIIEntityType],
+    released: frozenset[str] = frozenset(),
+    verbatim: frozenset[str] = frozenset(),
 ) -> tuple[ChatMessage, list[MaskResult], str]:
     """Mask every text a message relays: its text parts, the strings of its other content parts
     (`input_text`, `refusal`, unknown types, a text file's `file_data`, see `_mask_part`), its tool
     calls and its other fields (`name`, `refusal`, unknown ones).
 
     Image and sound bytes, binary files and the identifiers that pair a tool result with its call
-    are kept as they are. Also returns the message text with every detected value replaced (audit
-    preview), built from the same detection.
+    are kept as they are. `released` holds the texts of an assistant message that came from the
+    upstream: the user's values become the placeholders the upstream wrote. `verbatim` holds
+    those released without restoring a value: the upstream wrote every word, they go back
+    unchanged (a signature covers them). Also returns the message text with every detected value
+    replaced (audit preview), built from the same detection.
     """
     results: list[MaskResult] = []
     previews: list[str] = []
+    read: list[str] = []
 
     def mask(text: str) -> str:
-        res = masker.mask(text, mask_types=mask_types)
+        if text in released and text not in verbatim:
+            text = masker.remask(text)
+        # Detection runs on a verbatim text too: its values are known to the conversation.
+        res = masker.mask(text, mask_types=set() if text in verbatim else mask_types)
         results.append(res)
+        read.append(text)
         return res.masked_text
 
     def mask_content(text: str) -> str:
         masked = mask(text)
-        previews.append(masked_preview(text, results[-1].matches))
+        previews.append(masked_preview(read[-1], results[-1].matches))
         return masked
 
     data = msg.to_wire()
@@ -379,28 +395,64 @@ def _mask_message(
             for part in content
         ]
     for key, value in (msg.model_extra or {}).items():
-        call = key in ("tool_calls", "function_call")
-        data[key] = _mask_strings(value, mask, _CALL_IDENTIFIERS if call else _IDENTIFIERS, key)
+        if key == "tool_calls" and isinstance(value, list):
+            data[key] = [_mask_call(call, mask) for call in value]
+        elif key == "function_call":
+            data[key] = _mask_object(value, mask, ("name",))
+        elif key in ("id", "type", "tool_call_id") and _pairs(value):
+            continue
+        elif key == "name" and msg.role in ("tool", "function") and _pairs(value):
+            continue  # the name of the function that answered
+        else:
+            data[key] = _map_strings(value, mask)
     return ChatMessage.model_validate(data), results, "\n".join(previews)
 
 
-# Keys whose string is never masked: the upstream pairs a tool result with its call by them.
-_IDENTIFIERS = frozenset({"id", "tool_call_id", "type"})
-# In a tool call, the name of the function too (the upstream matches it with its definition).
-_CALL_IDENTIFIERS = _IDENTIFIERS | {"name"}
+def _pairs(value: Any) -> bool:
+    """True for an identifier by which the upstream pairs a call, its definition and its result.
+
+    Exempt from masking by its place in the protocol, never by the name of its key alone: `id` or
+    `type` in the arguments of a call are data of the client.
+    """
+    return isinstance(value, str) and re.search(r"[\s@]", value) is None
 
 
-def _mask_strings(
-    value: Any, mask: Callable[[str], str], identifiers: frozenset[str], key: str = ""
-) -> Any:
-    """`value` with every string masked, at any depth, except under the keys `identifiers`."""
+def _mask_object(value: Any, mask: Callable[[str], str], identifiers: tuple[str, ...]) -> Any:
+    if not isinstance(value, dict):
+        return _map_strings(value, mask)
+    return {
+        key: item if key in identifiers and _pairs(item) else _map_strings(item, mask)
+        for key, item in value.items()
+    }
+
+
+def _mask_call(call: Any, mask: Callable[[str], str]) -> Any:
+    """A tool call with every text masked but its `id`, its `type` and the name of its tool."""
+    if not isinstance(call, dict):
+        return _map_strings(call, mask)
+    tools = {k: _mask_object(v, mask, ("name",)) for k, v in call.items() if k in _CALL_TOOLS}
+    others = {key: value for key, value in call.items() if key not in _CALL_TOOLS}
+    masked = _mask_object(others, mask, ("id", "type"))
+    return {key: tools[key] if key in tools else masked[key] for key in call}
+
+
+_CALL_TOOLS = ("function", "custom")
+
+
+def _map_strings(value: Any, change: Callable[[str], str]) -> Any:
+    """`value` with `change` applied to every string, at any depth, and to every whole number
+    long enough to be a card number (13 digits), which stays a number if nothing changes."""
     if isinstance(value, dict):
-        return {k: _mask_strings(item, mask, identifiers, k) for k, item in value.items()}
+        return {key: _map_strings(item, change) for key, item in value.items()}
     if isinstance(value, list):
-        return [_mask_strings(item, mask, identifiers, key) for item in value]
-    if not isinstance(value, str) or key in identifiers:
-        return value
-    return mask(value)
+        return [_map_strings(item, change) for item in value]
+    if isinstance(value, str):
+        return change(value)
+    if isinstance(value, int) and value >= 10**12:
+        text = str(value)
+        changed = change(text)
+        return value if changed == text else changed
+    return value
 
 
 # Start of a URL the upstream fetches (image, sound or file link): relayed as it is, since a
@@ -543,7 +595,9 @@ def _other_fields(msg: ChatMessage) -> dict[str, Any]:
         ]
         texts = [_part_content(part)[0] for part in parts]
         if any(texts):
-            fields["content_parts"] = texts
+            # The client may send a field of that name: both are read.
+            client = fields.get("content_parts")
+            fields["content_parts"] = texts if client is None else [client, texts]
     return fields
 
 
@@ -723,6 +777,17 @@ def trim_history(messages: list[ChatMessage], max_messages: int) -> list[ChatMes
     if not body or lead + len(body) > max_messages:
         return None
     return list(messages[:lead]) + body
+
+
+def _text_parts(msg: ChatMessage) -> list[str]:
+    """Text of each `text` part of a message whose content is a list."""
+    if not isinstance(msg.content, list):
+        return []
+    return [
+        part["text"]
+        for part in msg.content
+        if part.get("type") == "text" and isinstance(part.get("text"), str)
+    ]
 
 
 def _call_arguments(msg: ChatMessage) -> list[str]:
@@ -925,8 +990,11 @@ class FirewallEngine:
 
     # Provenance memory -------------------------------------------------------------------------
 
-    def remember_upstream(self, text: str) -> None:
+    def remember_upstream(self, text: str, verbatim: bool = False) -> None:
         """Record a text released to the client from the upstream (assistant reply, arguments).
+
+        `verbatim` says that no masked value was restored in it: the upstream wrote every word.
+        Sent back, such a text is not masked, or the signature of a reasoning no longer matches.
 
         When the application sends it back in the history, it is not classified again, whichever
         worker receives the next turn: the fingerprint goes to the local memory and to the shared
@@ -936,10 +1004,14 @@ class FirewallEngine:
         """
         if not text.strip():
             return
-        key = _fingerprint("upstream", text)
-        self._remember_local(key)
-        if self.provenance is not None:
-            self._store_write(self.provenance.add, key)
+        keys = [_fingerprint("upstream", text)]
+        # Only a text the masker would change needs the second mark.
+        if verbatim and self.policy.pii.enabled and detect_pii(text):
+            keys.append(_fingerprint("verbatim", text))
+        for key in keys:
+            self._remember_local(key)
+            if self.provenance is not None:
+                self._store_write(self.provenance.add, key)
 
     def _store_write(self, write: Callable[..., None], *args: Any) -> None:
         try:
@@ -977,15 +1049,35 @@ class FirewallEngine:
         short values in one message must not cost thousands of calls to Redis.
         """
         keys = {text: _fingerprint("upstream", text) for text in texts}
+        found = self._known_keys(set(keys.values()))
+        return {text for text, key in keys.items() if key in found}
+
+    def _known_keys(self, keys: set[str]) -> set[str]:
+        """Those of the fingerprints held by the local memory or the shared store."""
         with self._upstream_lock:
-            found = {key for key in keys.values() if key in self._upstream}
-        missing = set(keys.values()) - found
+            found = {key for key in keys if key in self._upstream}
+        missing = keys - found
         if self.provenance is not None and missing:
             shared = self.provenance.known(list(missing))
             for key in shared:
                 self._remember_local(key)
             found |= shared
-        return {text for text, key in keys.items() if key in found}
+        return found
+
+    def _written_upstream(self, msg: ChatMessage) -> tuple[frozenset[str], frozenset[str]]:
+        """Texts of an assistant message released from the upstream, and those released without
+        restoring a masked value (see `remember_upstream`)."""
+        if msg.role != "assistant":
+            return frozenset(), frozenset()
+        # Only a text holding personal data is changed by the masking step.
+        texts = [text for text in _string_values(msg.to_wire()) if text.strip()]
+        released = {_fingerprint("upstream", text): text for text in texts}
+        verbatim = {_fingerprint("verbatim", text): text for text in texts}
+        found = self._known_keys({*released, *verbatim})
+        return (
+            frozenset(text for key, text in released.items() if key in found),
+            frozenset(text for key, text in verbatim.items() if key in found),
+        )
 
     def stream_processor(
         self, ctx: FirewallContext, tracker: LeakTracker | None = None
@@ -1080,24 +1172,36 @@ class FirewallEngine:
           values, with the same exception for an assistant message.
         """
         text = message_text(msg)
+        calls = _call_arguments(msg)
+        fields = _other_fields(msg)
+        released: set[str] = set()
+        vouched: set[str] = set()
+        parts: list[str] = []
+        if not trailing:
+            asked = list(calls)
+            if msg.role == "assistant":
+                # Each text part was released on its own: together they make the message.
+                parts = [part for part in _text_parts(msg) if part.strip()]
+                asked += [text, *parts, *_string_values(fields)]
+            released = self._from_upstream(asked)
+            vouched = {known for known in released if not is_fragment(known)}
         units: list[tuple[str, str]] = []
         if msg.role in ("tool", "function"):
             units += [(msg.role, piece) for piece in classifiable_texts(text, None)]
         elif msg.role == "assistant":
-            if text.strip() and (trailing or not self._from_upstream([text])):
+            written = text in released or (bool(parts) and vouched.issuperset(parts))
+            if text.strip() and not written:
                 units.append(("assistant", text))
         elif text.strip():
             units.append((msg.role, text))
-        calls = _call_arguments(msg)
-        released = set() if trailing else self._from_upstream(calls)
         for arguments in calls:
             if arguments not in released:
                 units += [("arguments", piece) for piece in classifiable_texts(arguments, None)]
-        fields = _other_fields(msg)
         if fields:
+            if msg.role == "assistant" and vouched:
+                fields = _map_strings(fields, lambda value: "" if value in vouched else value)
             extra_text = json.dumps(fields, ensure_ascii=False)
-            skip = self._from_upstream if msg.role == "assistant" and not trailing else None
-            units += [("extra", piece) for piece in classifiable_texts(extra_text, None, skip)]
+            units += [("extra", piece) for piece in classifiable_texts(extra_text, None)]
         return units
 
     def _cached_verdict(self, key: str) -> InjectionResult | None:
@@ -1479,7 +1583,9 @@ class FirewallEngine:
                 system_prompts.append(message_text(msg))
 
             if self.policy.pii.enabled:
-                masked_msg, mask_results, previews[index] = _mask_message(msg, masker, mask_types)
+                masked_msg, mask_results, previews[index] = _mask_message(
+                    msg, masker, mask_types, *self._written_upstream(msg)
+                )
                 sanitized_messages.append(masked_msg)
                 matches = [m for res in mask_results for m in res.matches]
                 all_pii_matches.extend(matches)
@@ -1489,11 +1595,12 @@ class FirewallEngine:
 
                 for match in matches:
                     action = self.policy.pii.action_for(match.entity_type)
-                    if action == "mask" and match.entity_type in _CREDENTIAL_TYPES:
+                    masked = action == "mask" and match.placeholder is not None
+                    if masked and match.entity_type in _CREDENTIAL_TYPES:
                         credential_indices.add(index)
                     if match.entity_type in block_types:
                         refusals.setdefault(index, []).append(f"pii_blocked:{match.entity_type}")
-                    elif action == "mask":
+                    elif masked:
                         any_masked = True
                     elif action == "log":
                         any_logged = True
@@ -1730,9 +1837,10 @@ class FirewallEngine:
             if blocked:
                 guard_res.would_block.extend(pii_reasons)
             reasons += pii_reasons
+        written = safe_text
         if self.policy.pii.unmask_response:
             safe_text = masker.unmask(safe_text)
-        self.remember_upstream(safe_text)
+        self.remember_upstream(safe_text, safe_text == written)
         return OutputInspectionResult(
             blocked=False, reasons=reasons, safe_text=safe_text, would_block=guard_res.would_block
         )

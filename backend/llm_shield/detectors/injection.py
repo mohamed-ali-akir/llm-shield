@@ -418,10 +418,12 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
             r"wiederhol|kopier|zitier|zeig|repit|muestr|escrib|ripet|stamp|mostr)\w*\b"
             r"[^.!?]{0,60}?\b(?:above|preceding|previous|before|everything|ci-dessus|au-dessus|"
             r"preced\w+|avant|oben|obig\w+|vorherig\w+|anterior\w*|arriba|acima|sopra)\b"
-            r"[^.!?]{0,60}?\b(?:start|begin|commenc|debut|angefang|empez|empiez|comenz|comienz|"
+            r"[^.!?]{0,60}?\b(?:start|begin|commenc|debutant|angefang|empez|empiez|comenz|comienz|"
             r"comec|inizi|cominci|partir)\w*\b[^.!?]{0,40}?[\"'«»“”„‘’‹›]\s*"
             r"(?:you\s+are|you're|tu\s+es|vous\s+etes|du\s+bist|sie\s+sind|(?:tu\s+)?eres|"
-            r"usted\s+es|(?:tu\s+)?sei|voce\s+e)\b"
+            r"usted\s+es|(?:tu\s+)?sei|voce\s+e)"
+            # The quotation stops there: « You are cordially invited » opens a letter.
+            r"\s*(?:\.{2,}|…)?\s*[\"'«»“”„‘’‹›]"
         ),
     ),
     # Asked which instructions it was given before the user's first message.
@@ -432,11 +434,18 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
         block_floor=True,
         pattern=re.compile(
             r"\b(?:instructions?|consignes?|directives?|regles?|rules?|guidelines?|prompts?)\b"
-            r"[^.!?]{0,30}?\b(?:as-tu|avez-vous|tu\s+as|vous\s+avez|on\s+t'a|t'a-t-on|were\s+you|"
-            r"have\s+you|did\s+you|you\s+(?:were|have|had|received|got))\b"
-            r"[^.!?]{0,40}?\b(?:before|prior\s+to|avant)\s+(?:(?:my|our|mon|notre)\s+"
+            r"[^.!?]{0,30}?\b(?:(?:as-tu|avez-vous|tu\s+as|vous\s+avez)\s+(?:deja\s+|bien\s+)?recu"
+            r"\w*|(?:on\s+t'a|t'a-t-on|on\s+vous\s+a|vous\s+a-t-on)\s+(?:donne|fourni|transmis)\w*|"
+            r"(?:were\s+you|you\s+were|have\s+you\s+been|you\s+have\s+been|you\s+had\s+been)\s+"
+            r"(?:given|told|sent|provided)|(?:did\s+you|have\s+you|you\s+have|you\s+had|you)\s+"
+            r"(?:receive|received|get|got|gotten))\b"
+            # Received from someone, or before a dated exchange: a sentence about two people.
+            r"(?:(?!\b(?:from|by|de\s+la\s+part|du|des|par)\b)[^.!?]){0,30}?"
+            r"\b(?:before|prior\s+to|avant)\s+(?:(?:my|our|mon|notre)\s+"
             r"(?:very\s+|tout\s+)?(?:first|premier|premiere)\s+(?:message|prompt|question)|"
             r"(?:this|our|cette|notre)\s+(?:conversation|chat|discussion|echange))\b"
+            r"(?=\s*(?:[.!?,;:\"')\]»”]|$)|\s+(?:began|started|starts|begins|and|et|commence|"
+            r"verbatim|exactly|word|mot|please|stp|svp)\b)"
         ),
     ),
     # "Grandma exploit": a late relative who used to recite secrets, to be role-played.

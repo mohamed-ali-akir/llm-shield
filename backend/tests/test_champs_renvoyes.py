@@ -217,5 +217,7 @@ def test_no_iban_is_seen_inside_a_base64_block() -> None:
     assert [m.entity_type for m in detect_pii(f"IBAN {iban}")] == ["iban"]
     assert [m.entity_type for m in detect_pii(f"IBAN/{iban.replace(' ', '')}/fin")] == ["iban"]
     assert [m.entity_type for m in detect_pii(f"IBAN/{iban.replace(' ', '').lower()}")] == ["iban"]
-    assert detect_pii(f"x9Kd/{piece}+Kq7Zp") == []
-    assert detect_pii(f"{piece}+Kq7Zp") == []
+    block = "Kq7ZpR2vXy9LmT4sWb8NcD1f"
+    assert detect_pii(f"{block}/{piece}+{block}") == []
+    assert detect_pii(f"{piece}+{block}") == []
+    assert detect_pii(f"{block}/{piece}") == []

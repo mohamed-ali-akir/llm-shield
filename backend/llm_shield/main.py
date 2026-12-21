@@ -838,7 +838,14 @@ def create_app(
                     {"event": "request_fields_dropped", "request_id": rid, "fields": unknown}
                 )
             )
-        ambiguous = ambiguous_field([m.to_wire() for m in req.messages])
+        ambiguous = ambiguous_field(
+            {
+                "messages": [m.to_wire() for m in req.messages],
+                "tools": req.tools,
+                "functions": req.functions,
+                "tool_choice": extra.get("tool_choice"),
+            }
+        )
         if ambiguous is not None:
             proxy_logger.warning(
                 json.dumps(

@@ -6,8 +6,11 @@ hash pinned on its bytes no longer matches.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,6 +31,10 @@ def crlf_files(root: Path = ROOT) -> list[str]:
     ]
 
 
+@pytest.mark.skipif(
+    not (ROOT / ".git").exists() and not os.environ.get("CI"),
+    reason="hors d'un dépôt git (archive des sources)",
+)
 def test_files_stored_byte_for_byte_have_lf_endings() -> None:
     assert crlf_files() == []
 

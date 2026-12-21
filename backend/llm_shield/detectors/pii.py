@@ -397,12 +397,23 @@ def _iban_spans(text: str) -> Iterator[_RawSpan]:
             pos = match.start() + 1
 
 
+_BASE64_BLOCK_CHARS = 40
+_BASE64_BEFORE = re.compile(r"[A-Za-z0-9+/_-]*$")
+_BASE64_AFTER = re.compile(r"[A-Za-z0-9+/_-]*")
+
+
 def _in_base64(text: str, start: int, end: int) -> bool:
-    """True for a piece of a Base64 block (an opaque signature, a file): more of the block on a
-    side, and letters of both cases after the country code, which nobody writes in an IBAN."""
-    body = text[start + 2 : end]
-    glued = text[max(0, start - 1) : start] + text[end : end + 1]
-    return any(ch in "+/=-_" for ch in glued) and body not in (body.upper(), body.lower())
+    """True for a piece of a Base64 block (an opaque signature, a file): letters of both cases
+    after the country code, no space, and an unbroken run of at least `_BASE64_BLOCK_CHARS`
+    characters. An IBAN glued to `iban=` or to a path is still an IBAN."""
+    value = text[start:end]
+    body = value[2:]
+    if body in (body.upper(), body.lower()) or any(char.isspace() for char in value):
+        return False
+    before = _BASE64_BEFORE.search(text[max(0, start - _BASE64_BLOCK_CHARS) : start])
+    after = _BASE64_AFTER.match(text[end : end + _BASE64_BLOCK_CHARS])
+    around = sum(len(match.group(0)) for match in (before, after) if match is not None)
+    return len(value) + around >= _BASE64_BLOCK_CHARS
 
 
 def _longest_valid_iban(text: str, start: int, end: int) -> int | None:
@@ -688,6 +699,19 @@ class PIIMasker:
         self._counters: dict[PIIEntityType, int] = {}
         self._known: set[tuple[PIIEntityType, str]] = set()
         self._unmask_pattern: re.Pattern[str] | None = None
+
+    def remask(self, text: str) -> str:
+        """Inverse of `unmask`: the values this masker replaced become placeholders again.
+
+        For a text the upstream wrote with placeholders and the client sends back with the
+        values: found by value, not by context, so the upstream reads what it wrote.
+        """
+        values = {value: holder for holder, value in self._placeholder_to_value.items()}
+        if not text or not values:
+            return text
+        ordered = sorted(values, key=len, reverse=True)
+        pattern = r"(?<!\w)(?:" + "|".join(map(re.escape, ordered)) + r")(?!\w)"
+        return re.sub(pattern, lambda match: values[match.group(0)], text)
 
     def _placeholder_for(self, entity_type: PIIEntityType, raw_value: str) -> str:
         key = (entity_type, raw_value)

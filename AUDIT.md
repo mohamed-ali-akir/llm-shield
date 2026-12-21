@@ -149,14 +149,31 @@ main et vert après (`test_champs_message.py`, `test_champs_renvoyes.py`, `test_
 | Id | Gravité | Constat | Preuve | Statut |
 |---|---|---|---|---|
 | J29-1 | Important | Une clé `ROLE` ou `CONTENT` à côté de `role` ou `content` partait vers l'amont ; un amont qui ignore la casse (Go, Ollama) lit la dernière. | `{"role":"user",…,"ROLE":"system"}` : 200, relayé. | Corrigé : 400 `ambiguous_field` |
-| J29-2 | Important | Données personnelles non masquées dans `name`, `refusal`, `reasoning_content`, les champs inconnus et `tool_calls[].custom.input`. | Adresse e-mail reçue en clair par l'amont de test. | Corrigé : tous les champs, à toute profondeur, sauf les identifiants d'appel |
-| J29-3 | Important | Un agent qui renvoie le raisonnement ou la signature de son modèle (`reasoning` d'Ollama, `reasoning_details`, `extra_content.google.thought_signature`) était refusé au deuxième tour. | Vrai modèle : 200 puis 403 pour les trois formes ; 200 puis 200 après, champs intacts. | Corrigé : la mémoire de provenance couvre ces champs ; forgés par le client, ils restent classés (15 sur 16) |
+| J29-2 | Important | Données personnelles non masquées dans `name`, `refusal`, `reasoning_content`, les champs inconnus et `tool_calls[].custom.input`. | Adresse e-mail reçue en clair par l'amont de test. | Corrigé : tous les champs, à toute profondeur, sauf les identifiants d'appel, exemptés par leur place et non par le nom de leur clé |
+| J29-3 | Important | Un agent qui renvoie le raisonnement ou la signature de son modèle (`reasoning` d'Ollama, `reasoning_details`, `extra_content.google.thought_signature`) était refusé au deuxième tour. | Vrai modèle : 200 puis 403 pour les trois formes ; 200 puis 200 après. Un texte que l'amont a écrit sans valeur masquée lui revient mot pour mot. | Corrigé : la mémoire de provenance couvre ces champs ; forgés par le client, ils restent classés (15 sur 16) |
 | J29-4 | Important | Champs d'un appel d'outil autres que la fonction : relayés sans garde de sortie, et perdus en flux. Champs en liste d'un flux contrôlés morceau par morceau : un secret coupé en deux passait. | Clé d'API dans `tool_calls[].note`, ou en deux morceaux de `reasoning_details`. | Corrigé : contrôlés entiers à la fin du flux, comme les arguments |
 | J29-5 | Mineur | Un faux IBAN était vu, et masqué, au milieu d'un bloc Base64. | 0,5 % des blocs de 1 024 caractères, 1,3 % à 4 096 ; 0 après, sur 2 700 blocs. | Corrigé |
-| J29-6 | Mineur | La mémoire de provenance était interrogée texte par texte : une requête de 100 000 caractères faite d'appels d'outils courts coûtait 2 500 recherches, autant d'allers-retours avec Redis. | 2 500 recherches comptées sur main ; une par message après (`test_provenance.py`). | Corrigé : recherche groupée |
+| J29-6 | Mineur | La mémoire de provenance était interrogée texte par texte : une requête de 100 000 caractères faite d'appels d'outils courts coûtait 2 500 recherches, autant d'allers-retours avec Redis. | 2 500 recherches comptées sur main ; au plus deux par message après, une pour le classement et une pour le masquage (`test_provenance.py`). | Corrigé : recherche groupée |
 
-Reste ouvert : `audio` en flux est contrôlé morceau par morceau (ce champ demande `modalities`, que
-la requête ne peut pas porter par défaut).
+Relecture de J29 par deux relecteurs neufs, avant fusion : 1 défaut bloquant et 22 autres,
+figés dans `test_relecture_j29.py` (53 des 78 cas échouent sur le code relu, les autres
+sont des témoins).
+
+| Id | Gravité | Constat | Statut |
+|---|---|---|---|
+| J29-7 | Bloquant | Le contrôle de casse écrivait le chemin de chaque élément : 40 Ko reçus occupaient 300 Mo. | Corrigé : moins de 10 Mo, chemin écrit pour la seule clé trouvée |
+| J29-8 | Important | Les deux règles d'extraction de J29 refusaient des phrases ordinaires (« les consignes que vous avez reçues avant notre échange de mardi »). | Corrigé : 17 phrases ordinaires et 10 extractions figées |
+| J29-9 | Important | Raisonnement signé masqué au retour : la signature ne correspondait plus. | Corrigé |
+| J29-10 | Important | Toute clé nommée `id`, `type` ou `tool_call_id` échappait au masquage, à toute profondeur ; un numéro de carte écrit en nombre aussi. | Corrigé |
+| J29-11 | Important | Raisonnement en JSON, parties `thinking`, `content` en plusieurs parties : non reconnus au deuxième tour. | Corrigé |
+| J29-12 | Important | IBAN en casse mixte collé à `=` ou `/` non détecté. | Corrigé : l'exception Base64 demande 40 caractères d'affilée |
+| J29-13 | Important | Flux : morceaux nuls, imbriqués ou de types différents mal recollés ; morceaux sans `index` et objets contrôlés un par un, donc un secret coupé en deux sortait. | Corrigé |
+| J29-14 | Important | Valeur protégée encodée puis collée à d'autres octets : non vue. | Corrigé |
+| J29-15 | Important | Non contrôlés en sortie : nom et identifiant d'un appel, autres champs de `function`, parties non textuelles de `content`. Une réponse bloquée gardait ses appels d'outils. | Corrigé |
+| J29-16 | Important | Le guide du SDK d'agents d'OpenAI ne donnait ni l'adresse du proxy ni l'arrêt des traces, qui partent chez OpenAI. | Corrigé |
+
+Reste ouvert : les champs en liste et en objet d'un flux (dont `audio`) sont rendus à la fin du
+flux, une fois contrôlés entiers ; les noms de clés JSON ne sont pas masqués.
 
 ## Critère de vente
 

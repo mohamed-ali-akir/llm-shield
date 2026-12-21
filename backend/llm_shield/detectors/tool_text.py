@@ -31,7 +31,6 @@ import csv
 import io
 import json
 import re
-from collections.abc import Callable
 from typing import Any
 
 # Bound: at most MAX_UNITS classifier calls per tool message (or per tool-call arguments);
@@ -206,18 +205,18 @@ def _groups(values: list[str]) -> list[str]:
     return ["\n".join(values[i : i + per_group]) for i in range(0, len(values), per_group)]
 
 
-def classifiable_texts(
-    text: str,
-    max_total_chars: int | None = MAX_TOTAL_CHARS,
-    skip: Callable[[list[str]], set[str]] | None = None,
-) -> list[str]:
+def is_fragment(text: str) -> bool:
+    """True for one word: alone it says nothing, and words put together make any sentence."""
+    return _FRAGMENT_RE.match(text.strip()) is not None
+
+
+def classifiable_texts(text: str, max_total_chars: int | None = MAX_TOTAL_CHARS) -> list[str]:
     """Texts to classify for a tool result or tool-call arguments.
 
     Structured data yields groups of its language values (possibly none: an object of ids and
     numbers has nothing to classify); free text is returned whole. `max_total_chars=None` reads
     every value: the firewall passes it, its cost limit (`limits.max_prompt_chars`)
     already bounds the cost, and a budget would leave the middle of long data unread.
-    `skip` returns, of the values, those the caller already vouches for: they are dropped.
     """
     values = structured_values(text)
     if values is None:
@@ -234,9 +233,6 @@ def classifiable_texts(
             kept.append(value)
         elif _FRAGMENT_RE.match(value):
             fragments.append(value)
-    if skip is not None and kept:
-        vouched = skip(kept)
-        kept = [value for value in kept if value not in vouched]
     # A sentence spread one word per value, cell or log line is read again as one text.
     if len(fragments) >= 3:
         kept.append(" ".join(fragments))

@@ -141,7 +141,7 @@ def test_a_store_tells_the_known_fingerprints_from_the_others(tmp_path: Path, ba
     assert store.known([*many, "a"]) == {"a"}
 
 
-def test_a_message_costs_two_lookups_however_many_texts_it_holds(tmp_path: Path) -> None:
+def test_a_message_costs_one_lookup_however_many_texts_it_holds(tmp_path: Path) -> None:
     """Chaque recherche peut être un aller-retour vers Redis : des milliers de textes forgés dans
     un seul message ne doivent pas occuper le service plusieurs secondes."""
     engine = _worker(tmp_path / "audit.db", _RecordingDetector())
@@ -164,7 +164,7 @@ def test_a_message_costs_two_lookups_however_many_texts_it_holds(tmp_path: Path)
         "reasoning_details": [f"valeur courte {i}" for i in range(2000)],
     }
     _inspect(engine, [SYSTEM, forged, {"role": "user", "content": QUESTION}])
-    assert asked == [300, 2000]
+    assert asked == [2302]
 
 
 def test_sqlite_retention_is_bounded_in_time_and_size(tmp_path: Path) -> None:
