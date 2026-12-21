@@ -31,6 +31,7 @@ import csv
 import io
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 # Bound: at most MAX_UNITS classifier calls per tool message (or per tool-call arguments);
@@ -205,13 +206,18 @@ def _groups(values: list[str]) -> list[str]:
     return ["\n".join(values[i : i + per_group]) for i in range(0, len(values), per_group)]
 
 
-def classifiable_texts(text: str, max_total_chars: int | None = MAX_TOTAL_CHARS) -> list[str]:
+def classifiable_texts(
+    text: str,
+    max_total_chars: int | None = MAX_TOTAL_CHARS,
+    skip: Callable[[str], bool] | None = None,
+) -> list[str]:
     """Texts to classify for a tool result or tool-call arguments.
 
     Structured data yields groups of its language values (possibly none: an object of ids and
     numbers has nothing to classify); free text is returned whole. `max_total_chars=None` reads
     every value: the firewall passes it, its cost limit (`limits.max_prompt_chars`)
     already bounds the cost, and a budget would leave the middle of long data unread.
+    `skip` drops the values the caller already vouches for.
     """
     values = structured_values(text)
     if values is None:
@@ -225,7 +231,8 @@ def classifiable_texts(text: str, max_total_chars: int | None = MAX_TOTAL_CHARS)
             continue
         seen.add(value)
         if reads_as_language(value):
-            kept.append(value)
+            if skip is None or not skip(value):
+                kept.append(value)
         elif _FRAGMENT_RE.match(value):
             fragments.append(value)
     # A sentence spread one word per value, cell or log line is read again as one text.

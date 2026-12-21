@@ -44,6 +44,9 @@ JSON = dict[str, Any]
 _MESSAGE_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
 _CHOICE_KEYS = frozenset({"index", "finish_reason", "message", "logprobs"})
 _DELTA_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
+_CALL_KEYS = frozenset({"index", "id", "type", "function"})
+# Strings of a streamed list entry that name it: repeated in each piece, never continued.
+_ENTRY_TAGS = frozenset({"type", "id", "format", "name", "role"})
 
 
 def _texts(value: Any) -> list[str]:
@@ -65,8 +68,24 @@ class _ChoiceState:
     function_call: JSON | None = None
     # Other streamed text fields (`refusal`, `reasoning_content`...), one guard per field.
     extra: dict[str, SafeStreamProcessor] = field(default_factory=dict)
+    # Streamed list fields (`reasoning_details`): like tool calls, inspected whole at the end.
+    lists: dict[str, list[Any]] = field(default_factory=dict)
     done: bool = False
     blocked: bool = False
+
+
+def _merge_entries(entries: list[Any], pieces: list[Any]) -> None:
+    """Add the pieces of a streamed list field to `entries`, merged by their `index`."""
+    for piece in pieces:
+        index = piece.get("index") if isinstance(piece, dict) else None
+        known = next((e for e in entries if isinstance(e, dict) and e.get("index") == index), None)
+        if index is None or known is None:
+            entries.append(piece)
+            continue
+        for key, value in piece.items():
+            before = known.get(key)
+            continued = isinstance(before, str) and isinstance(value, str)
+            known[key] = before + value if continued and key not in _ENTRY_TAGS else value
 
 
 class GuardedStreamProcessor(SafeStreamProcessor):
@@ -268,7 +287,11 @@ class ResponseGuard:
             )
             if function is None:
                 continue
-            kept.append({**call, "function": function})
+            # Provider fields (Gemini's `extra_content.google.thought_signature`).
+            others = {key: value for key, value in call.items() if key not in _CALL_KEYS}
+            others, blocked = self._inspect_value(others)
+            if not blocked:
+                kept.append({**call, **others, "function": function})
         return kept, len(kept) != len(calls)
 
     def inspect_message(self, message: JSON) -> tuple[JSON, bool]:
@@ -414,6 +437,7 @@ class ResponseGuard:
                 acc["id"] = item["id"]
             if isinstance(item.get("type"), str):
                 acc["type"] = item["type"]
+            acc.update({key: value for key, value in item.items() if key not in _CALL_KEYS})
             function = item.get("function")
             if isinstance(function, dict):
                 for part in ("name", "arguments"):
@@ -421,13 +445,17 @@ class ResponseGuard:
                         acc["function"][part] += function[part]
 
     def _finish_choice(self, state: _ChoiceState, index: int, finish: Any) -> list[JSON]:
-        tails = {"content": state.processor.flush()}
+        tails: JSON = {"content": state.processor.flush()}
         if state.processor.blocked:
             return self._blocked_choice(state, index)
         for key, processor in state.extra.items():
             tails[key] = processor.flush()
             if processor.blocked:
                 return self._blocked_choice(state, index, processor.block_reasons)
+        for key, entries in state.lists.items():
+            tails[key], blocked = self._inspect_value(entries)
+            if blocked:  # reasons already recorded by _inspect_value
+                return self._blocked_choice(state, index, [])
         state.done = True
         self._collect(state)
         if state.tracker is not None:
@@ -437,7 +465,7 @@ class ResponseGuard:
         for processor in (state.processor, *state.extra.values()):
             self._note(processor.notes)
         out: list[JSON] = []
-        tail_delta = {key: text for key, text in tails.items() if text}
+        tail_delta = {key: value for key, value in tails.items() if value}
         if tail_delta:
             out.append({"index": index, "delta": tail_delta, "finish_reason": None})
         removed = False
@@ -494,6 +522,8 @@ class ResponseGuard:
                     return self._blocked_choice(state, index, processor.block_reasons)
                 if text:
                     passthrough[key] = text
+            elif isinstance(value, list):
+                _merge_entries(state.lists.setdefault(key, []), value)
             elif value is not None:
                 safe, blocked = self._inspect_value(value)
                 if blocked:  # reasons already recorded by _inspect_value

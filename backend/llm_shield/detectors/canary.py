@@ -136,7 +136,14 @@ class ProtectedMatcher:
     def _gapped_found(self, text: str) -> bool:
         if self.gapped is None:
             return False
-        words = " ".join(word for word in map(normalize, _TEXT_WORD_RE.findall(text)) if word)
+        # A part is a whole word: a word far longer than the value (a Base64 block) cannot be one
+        # and is not folded, only its place is kept.
+        longest = 4 * self.max_length
+        words = " ".join(
+            folded
+            for word in _TEXT_WORD_RE.findall(text)
+            if (folded := normalize(word) if len(word) <= longest else "\0")
+        )
         return self.gapped.search(words) is not None
 
     def found(self, text: str) -> bool:
@@ -145,19 +152,16 @@ class ProtectedMatcher:
             return False
         if self.pattern.search(normalize(text)) or self._gapped_found(text):
             return True
-        return self._encoded_found(text, 0)
-
-    def _encoded_found(self, text: str, start: int) -> bool:
-        """True when a Base64 or hexadecimal run of `text` ending after `start` decodes to text
-        that contains a protected value. Every run is decoded, however many there are."""
-        return any(self.pattern.search(normalize(block)) for block in protected_blocks(text, start))
+        return any(self.pattern.search(normalize(block)) for block in protected_blocks(text))
 
     def found_near_end(self, text: str, extra: int) -> bool:
         """`found`, limited to a value ending in the last `extra` letters or digits of `text`.
 
         The letters are counted after folding, so separators of any length are covered; values
-        in parts are looked for wherever they are, and the Base64 runs that reach the last
-        `extra` characters are decoded (an earlier run was decoded by an earlier call).
+        in parts are looked for wherever they are, and the Base64 runs that ended in the last
+        `extra` characters are decoded. A run still open at the end of `text` is not: the caller
+        keeps it whole until it ends, and decodes it once then (`found`), instead of once per
+        delta.
         """
         start = _tail_start(text, self.max_length + extra)
         if self.pattern.search(normalize(text[start:])):
@@ -168,8 +172,8 @@ class ProtectedMatcher:
             words = _last_words(text, self.gapped_words + new_words + 1)
             if words and self._gapped_found(text[words[0].start() :]):
                 return True
-        # A run that ended before the new text was decoded when it ended.
-        return self._encoded_found(text, len(text) - extra)
+        blocks = protected_blocks(text, len(text) - extra, open_run=False)
+        return any(self.pattern.search(normalize(block)) for block in blocks)
 
     def hold_start(self, text: str) -> int:
         """Offset from which the end of `text` may be the beginning of a protected value.
@@ -326,8 +330,14 @@ def decoded_blocks(text: str) -> list[str]:
     return blocks
 
 
-def protected_blocks(text: str, start: int = 0) -> list[str]:
-    """Readable text of every Base64 or hexadecimal run of `text` that ends after `start`.
+def is_open_run(text: str) -> bool:
+    """True when `text` is one Base64 run and nothing else: more of it may still follow."""
+    return _B64_RUN_RE.fullmatch(text) is not None
+
+
+def protected_blocks(text: str, start: int = 0, open_run: bool = True) -> list[str]:
+    """Readable text of every Base64 or hexadecimal run of `text` that ends after `start`
+    (without the run that reaches the end of `text` when `open_run` is false).
 
     For protected strings: runs from 8 characters (a 6-byte value), no limit on their number (a
     response cannot hide a value behind many identifiers), and every alignment, so a value
@@ -335,6 +345,6 @@ def protected_blocks(text: str, start: int = 0) -> list[str]:
     """
     blocks: list[str] = []
     for match in _B64_RUN_RE.finditer(text):
-        if match.end() > start:
+        if match.end() > start and (open_run or match.end() < len(text)):
             blocks.extend(_decoded_run(match.group(0), every_shift=True))
     return blocks

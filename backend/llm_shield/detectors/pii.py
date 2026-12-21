@@ -390,11 +390,19 @@ def _iban_spans(text: str) -> Iterator[_RawSpan]:
             pos = match.start() + 1
             continue
         found = _longest_valid_iban(text, match.start(), match.end())
-        if found is not None:
+        if found is not None and not _in_base64(text, match.start(), found):
             yield _RawSpan("iban", match.start(), found, text[match.start() : found], 0.99)
             pos = found
         else:
             pos = match.start() + 1
+
+
+def _in_base64(text: str, start: int, end: int) -> bool:
+    """True for a piece of a Base64 block (an opaque signature, a file): more of the block on a
+    side, and letters of both cases after the country code, which nobody writes in an IBAN."""
+    body = text[start + 2 : end]
+    glued = text[max(0, start - 1) : start] + text[end : end + 1]
+    return any(ch in "+/=-_" for ch in glued) and body not in (body.upper(), body.lower())
 
 
 def _longest_valid_iban(text: str, start: int, end: int) -> int | None:

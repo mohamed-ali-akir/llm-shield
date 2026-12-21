@@ -21,7 +21,7 @@ from typing import Any, get_args
 from pydantic import BaseModel
 
 from llm_shield.detectors.agentic import inspect_agentic
-from llm_shield.detectors.canary import b64_spans, protected_matcher
+from llm_shield.detectors.canary import b64_spans, is_open_run, protected_matcher
 from llm_shield.detectors.injection import InjectionDetector, InjectionResult, prepare_for_model
 from llm_shield.detectors.output_guard import (
     AUDIT_ENFORCED_REASONS,
@@ -226,6 +226,8 @@ class SafeStreamProcessor:
         limit = self._policy.stream_max_holdback_chars
         if len(self._pending) <= limit and last_words_start(self._pending) < _MIN_RELEASE_CHARS:
             return 0  # cheap early exit: the held words alone already prevent a release
+        if is_open_run(self._pending):
+            return 0  # kept whole until it ends, whatever its length: nothing to look for yet
         cut = self._hold_start()
         forced = False
         if len(self._pending) - cut > limit:
@@ -345,12 +347,12 @@ def _mask_message(
     msg: ChatMessage, masker: PIIMasker, mask_types: set[PIIEntityType]
 ) -> tuple[ChatMessage, list[MaskResult], str]:
     """Mask every text a message relays: its text parts, the strings of its other content parts
-    (`input_text`, `refusal`, unknown types, a text file's `file_data`, see `_mask_part`) and the
-    arguments of its tool calls.
+    (`input_text`, `refusal`, unknown types, a text file's `file_data`, see `_mask_part`), its tool
+    calls and its other fields (`name`, `refusal`, unknown ones).
 
-    Image and sound bytes, binary files and the other fields are kept as they are. Also returns
-    the message text with every detected value replaced (audit preview), built from the same
-    detection.
+    Image and sound bytes, binary files and the identifiers that pair a tool result with its call
+    are kept as they are. Also returns the message text with every detected value replaced (audit
+    preview), built from the same detection.
     """
     results: list[MaskResult] = []
     previews: list[str] = []
@@ -376,12 +378,29 @@ def _mask_message(
             else _mask_part(part, mask)
             for part in content
         ]
-    if msg.tool_calls:
-        data["tool_calls"] = [_mask_call(call, mask) for call in msg.tool_calls]
-    legacy_call = data.get("function_call")
-    if isinstance(legacy_call, dict):
-        data["function_call"] = _mask_function(legacy_call, mask)
+    for key, value in (msg.model_extra or {}).items():
+        call = key in ("tool_calls", "function_call")
+        data[key] = _mask_strings(value, mask, _CALL_IDENTIFIERS if call else _IDENTIFIERS, key)
     return ChatMessage.model_validate(data), results, "\n".join(previews)
+
+
+# Keys whose string is never masked: the upstream pairs a tool result with its call by them.
+_IDENTIFIERS = frozenset({"id", "tool_call_id", "type"})
+# In a tool call, the name of the function too (the upstream matches it with its definition).
+_CALL_IDENTIFIERS = _IDENTIFIERS | {"name"}
+
+
+def _mask_strings(
+    value: Any, mask: Callable[[str], str], identifiers: frozenset[str], key: str = ""
+) -> Any:
+    """`value` with every string masked, at any depth, except under the keys `identifiers`."""
+    if isinstance(value, dict):
+        return {k: _mask_strings(item, mask, identifiers, k) for k, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_strings(item, mask, identifiers, key) for item in value]
+    if not isinstance(value, str) or key in identifiers:
+        return value
+    return mask(value)
 
 
 # Start of a URL the upstream fetches (image, sound or file link): relayed as it is, since a
@@ -446,19 +465,6 @@ def _mask_part(
         else walk(value, key)
         for key, value in part.items()
     }
-
-
-def _mask_function(function: dict[str, Any], mask: Callable[[str], str]) -> dict[str, Any]:
-    arguments = function.get("arguments")
-    if isinstance(arguments, str):
-        return {**function, "arguments": mask(arguments)}
-    return function
-
-
-def _mask_call(call: Any, mask: Callable[[str], str]) -> Any:
-    if isinstance(call, dict) and isinstance(call.get("function"), dict):
-        return {**call, "function": _mask_function(call["function"], mask)}
-    return call
 
 
 def _fingerprint(kind: str, text: str) -> str:
@@ -732,6 +738,13 @@ def _call_arguments(msg: ChatMessage) -> list[str]:
             arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
         )
     return texts
+
+
+def _relayed_text(msg: ChatMessage) -> str:
+    """Every text of a message: its content, the arguments of its tool calls, its other fields."""
+    return "\n".join(
+        [message_text(msg), *_call_arguments(msg), *_string_values(_other_fields(msg))]
+    )
 
 
 def _inspectable_chars(msg: ChatMessage) -> int:
@@ -1057,7 +1070,7 @@ class FirewallEngine:
         - assistant text: whole, unless the firewall released it from the upstream itself (a
           trailing prefill is always classified: the model reads it as its own instructions);
         - any other text field of the message (`reasoning_content`, `refusal`...): its language
-          values.
+          values, with the same exception for an assistant message.
         """
         text = message_text(msg)
         units: list[tuple[str, str]] = []
@@ -1074,7 +1087,8 @@ class FirewallEngine:
         fields = _other_fields(msg)
         if fields:
             extra_text = json.dumps(fields, ensure_ascii=False)
-            units += [("extra", piece) for piece in classifiable_texts(extra_text, None)]
+            released = self._from_upstream if msg.role == "assistant" and not trailing else None
+            units += [("extra", piece) for piece in classifiable_texts(extra_text, None, released)]
         return units
 
     def _cached_verdict(self, key: str) -> InjectionResult | None:
@@ -1521,7 +1535,7 @@ class FirewallEngine:
         )
         if matcher is not None:
             for index, msg in enumerate(messages):
-                if msg.role in ("user", "tool", "function") and matcher.found(message_text(msg)):
+                if msg.role in ("user", "tool", "function") and matcher.found(_relayed_text(msg)):
                     if input_action == "block":
                         refusals.setdefault(index, []).append("protected_string_in_request")
                     elif "protected_string_in_request" not in reasons:

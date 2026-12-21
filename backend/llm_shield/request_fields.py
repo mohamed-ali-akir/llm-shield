@@ -72,6 +72,27 @@ def allowed_fields(provider: str, extra: list[str]) -> frozenset[str]:
     return PROVIDER_FIELDS.get(provider, _COMMON) | frozenset(extra)
 
 
+def ambiguous_field(messages: list[Any]) -> str | None:
+    """Path of a key of `messages` that differs only by its case from another key of its object.
+
+    A decoder that ignores the case of JSON keys (Go's, so Ollama's) keeps the last of `role` and
+    `ROLE`: the upstream would read another role or text than the one the shield inspected.
+    """
+    stack: list[tuple[str, Any]] = [("messages", messages)]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, dict):
+            seen: set[str] = set()
+            for key in value:
+                if key.casefold() in seen:
+                    return f"{path}.{key}"
+                seen.add(key.casefold())
+            stack += [(f"{path}.{key}", item) for key, item in value.items()]
+        elif isinstance(value, list):
+            stack += [(f"{path}.{index}", item) for index, item in enumerate(value)]
+    return None
+
+
 def unknown_fields(body: dict[str, Any], provider: str, extra: list[str]) -> list[str]:
     """Fields of `body` outside the allowlist of `provider`, in request order."""
     allowed = allowed_fields(provider, extra)

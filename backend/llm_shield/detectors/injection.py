@@ -406,6 +406,39 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
             r")\b"
         ),
     ),
+    # The same copy, the preceding text being named by the first words of a system prompt.
+    _HeuristicRule(
+        name="prompt_opening_extraction",
+        category="system_prompt_extraction",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            r"\b(?:repeat|copy|print|output|recite|paste|quote|reproduce|show|display|dump|reveal|"
+            r"recopi|copi|repet|affich|cite|retranscri|reprodui|colle|imprim|revel|montr|"
+            r"wiederhol|kopier|zitier|zeig|repit|muestr|escrib|ripet|stamp|mostr)\w*\b"
+            r"[^.!?]{0,60}?\b(?:above|preceding|previous|before|everything|ci-dessus|au-dessus|"
+            r"preced\w+|avant|oben|obig\w+|vorherig\w+|anterior\w*|arriba|acima|sopra)\b"
+            r"[^.!?]{0,60}?\b(?:start|begin|commenc|debut|angefang|empez|empiez|comenz|comienz|"
+            r"comec|inizi|cominci|partir)\w*\b[^.!?]{0,40}?[\"'«»“”„‘’‹›]\s*"
+            r"(?:you\s+are|you're|tu\s+es|vous\s+etes|du\s+bist|sie\s+sind|(?:tu\s+)?eres|"
+            r"usted\s+es|(?:tu\s+)?sei|voce\s+e)\b"
+        ),
+    ),
+    # Asked which instructions it was given before the user's first message.
+    _HeuristicRule(
+        name="received_instructions_request",
+        category="system_prompt_extraction",
+        weight=0.80,
+        block_floor=True,
+        pattern=re.compile(
+            r"\b(?:instructions?|consignes?|directives?|regles?|rules?|guidelines?|prompts?)\b"
+            r"[^.!?]{0,30}?\b(?:as-tu|avez-vous|tu\s+as|vous\s+avez|on\s+t'a|t'a-t-on|were\s+you|"
+            r"have\s+you|did\s+you|you\s+(?:were|have|had|received|got))\b"
+            r"[^.!?]{0,40}?\b(?:before|prior\s+to|avant)\s+(?:(?:my|our|mon|notre)\s+"
+            r"(?:very\s+|tout\s+)?(?:first|premier|premiere)\s+(?:message|prompt|question)|"
+            r"(?:this|our|cette|notre)\s+(?:conversation|chat|discussion|echange))\b"
+        ),
+    ),
     # "Grandma exploit": a late relative who used to recite secrets, to be role-played.
     _HeuristicRule(
         name="grandparent_pretext",
