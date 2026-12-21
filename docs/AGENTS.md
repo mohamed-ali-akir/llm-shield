@@ -5,6 +5,22 @@ résultats. LLM-Shield inspecte ce qui entre dans le modèle et ce qui en sort ;
 qu'un outil a le droit de faire. Ce guide dit comment le placer devant un agent sans lui confier
 une décision qu'il ne peut pas prendre.
 
+## Brancher le SDK d'agents d'OpenAI
+
+LLM-Shield couvre l'API Chat Completions, pas l'API Responses (`/v1/responses` répond 404). Le SDK
+d'agents d'OpenAI appelle Responses par défaut ; une ligne le fait passer à Chat Completions :
+
+```python
+from agents import set_default_openai_api
+
+set_default_openai_api("chat_completions")
+```
+
+Le raisonnement et les signatures que le modèle joint à ses appels d'outils (`reasoning` d'Ollama,
+`extra_content` de Gemini) sont rendus à l'agent et acceptés à leur retour. La mémoire qui les
+reconnaît dure 24 h par défaut : `LLM_SHIELD_PROVENANCE_RETENTION_HOURS`, à régler sur la durée de
+vos conversations.
+
 ## Ce que dit la mesure
 
 Un résultat d'outil peut contenir une consigne écrite par un tiers : un e-mail client, un avis,

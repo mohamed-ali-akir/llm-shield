@@ -85,7 +85,7 @@ client = OpenAI(base_url="http://llm-shield:8000/v1", api_key="<LLM_SHIELD_API_K
 client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": "Bonjour"}])
 ```
 
-- Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON).
+- Routes : `POST /v1/chat/completions` (JSON ou SSE, outils, images, `n` > 1), `GET /v1/models`, `POST /api/chat` (format Ollama, NDJSON). Pas couvertes (404) : `/v1/responses`, `/v1/embeddings`, `/v1/completions`. Le SDK d'agents d'OpenAI utilise `/v1/responses` par défaut : [docs/AGENTS.md](docs/AGENTS.md) donne le réglage.
 - Une requête bloquée reçoit un `403` au format d'erreur OpenAI (`type: llm_shield_blocked`) ; une requête trop grande pour être inspectée, un `413` (`type: llm_shield_too_large`) ; une erreur du fournisseur garde son statut (4xx et 5xx relayés tels quels, sans le corps d'un 5xx) ; amont injoignable ou réponse hors format : `502` ; délai dépassé : `504` ; coupure en cours de flux : un chunk d'erreur `upstream_stream_error` avant `[DONE]` ; corps invalide, champ de haut niveau hors de la liste du fournisseur (`chat_template`, `prediction`...) ou `n` au-delà de `limits.max_choices` (4) : `400` `invalid_request_error`. Toutes les erreurs de `/v1/...` suivent le format d'erreur OpenAI ([docs/EXPLOITATION.md](docs/EXPLOITATION.md#champs-de-haut-niveau-relayés-liste-blanche)).
 - Politique (seuils, actions par type de PII, domaines autorisés, outils autorisés) : [config/policy.yaml](config/policy.yaml), rechargée à chaud sur tous les workers.
 
