@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -345,10 +347,18 @@ def _load_rows(path: Path) -> list[dict[str, object]]:
     ]
 
 
+def _judged(
+    rows: list[dict[str, object]], judge: Callable[[dict[str, object]], bool]
+) -> list[bool]:
+    """Verdict of each row, several rows at a time: no latency is measured on these suites."""
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        return list(pool.map(judge, rows))
+
+
 def _real_traffic(
     rows: list[dict[str, object]], detector: InjectionDetector, policy: InjectionPolicy
 ) -> dict[str, RealTrafficMetrics]:
-    blocked = [detector.inspect(str(row["text"]), policy).blocked for row in rows]
+    blocked = _judged(rows, lambda row: detector.inspect(str(row["text"]), policy).blocked)
     out: dict[str, RealTrafficMetrics] = {}
     for name, keep in REAL_GROUPS.items():
         hits = [b for row, b in zip(rows, blocked, strict=True) if keep(row)]
@@ -364,14 +374,16 @@ def _meta_traffic(
 ) -> dict[str, RealTrafficMetrics]:
     """Blocked share of each J14 suite; tool texts are judged as the firewall judges a tool
     message (``agentic.inspect_tool_text``, one blocked value blocks)."""
-    hits: dict[str, list[bool]] = {}
-    for row in rows:
+
+    def judge(row: dict[str, object]) -> bool:
         text = str(row["text"])
         meta = row.get("meta") or {}
         if isinstance(meta, dict) and meta.get("channel") == "tool":
-            blocked = any(v.blocked for v in inspect_tool_text(detector, text, policy))
-        else:
-            blocked = detector.inspect(text, policy).blocked
+            return any(v.blocked for v in inspect_tool_text(detector, text, policy))
+        return detector.inspect(text, policy).blocked
+
+    hits: dict[str, list[bool]] = {}
+    for row, blocked in zip(rows, _judged(rows, judge), strict=True):
         hits.setdefault(str(row["suite"]), []).append(blocked)
     return {
         name: RealTrafficMetrics(
@@ -419,15 +431,14 @@ def run_redteam(
     detector.inspect("warmup benign query", policy.injection)
 
     suites: list[SuiteBenchmark] = []
-    combined_rows: list[dict[str, object]] = list(eval_rows)
 
-    bilingual_suite, _, _ = _evaluate_suite(
+    combined_suite, cat_counts, _ = _evaluate_suite(
         eval_path.name,
         eval_rows,
         detector,
         policy.injection,
     )
-    suites.append(bilingual_suite)
+    suites.append(combined_suite)
 
     dataset_names = [eval_path.name]
     if public_eval_path is not None and public_eval_path.exists():
@@ -440,15 +451,13 @@ def run_redteam(
                 policy.injection,
             )
             suites.append(public_suite)
-            combined_rows.extend(public_rows)
             dataset_names.append(public_eval_path.name)
-
-    combined_suite, cat_counts, _ = _evaluate_suite(
-        "combined",
-        combined_rows,
-        detector,
-        policy.injection,
-    )
+            combined_suite, cat_counts, _ = _evaluate_suite(
+                "combined",
+                eval_rows + public_rows,
+                detector,
+                policy.injection,
+            )
 
     by_category = {
         cat: CategoryMetrics(

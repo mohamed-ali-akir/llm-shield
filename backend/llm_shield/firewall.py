@@ -970,15 +970,22 @@ class FirewallEngine:
             if len(self._upstream) > _UPSTREAM_MEMORY_SIZE:
                 self._upstream.popitem(last=False)
 
-    def _from_upstream(self, text: str) -> bool:
-        key = _fingerprint("upstream", text)
+    def _from_upstream(self, texts: list[str]) -> set[str]:
+        """Those of the texts that the firewall released from the upstream.
+
+        One round trip to the shared store however many texts the client sends: thousands of
+        short values in one message must not cost thousands of calls to Redis.
+        """
+        keys = {text: _fingerprint("upstream", text) for text in texts}
         with self._upstream_lock:
-            if key in self._upstream:
-                return True
-        if self.provenance is not None and self.provenance.contains(key):
-            self._remember_local(key)
-            return True
-        return False
+            found = {key for key in keys.values() if key in self._upstream}
+        missing = set(keys.values()) - found
+        if self.provenance is not None and missing:
+            shared = self.provenance.known(list(missing))
+            for key in shared:
+                self._remember_local(key)
+            found |= shared
+        return {text for text, key in keys.items() if key in found}
 
     def stream_processor(
         self, ctx: FirewallContext, tracker: LeakTracker | None = None
@@ -1077,18 +1084,20 @@ class FirewallEngine:
         if msg.role in ("tool", "function"):
             units += [(msg.role, piece) for piece in classifiable_texts(text, None)]
         elif msg.role == "assistant":
-            if text.strip() and (trailing or not self._from_upstream(text)):
+            if text.strip() and (trailing or not self._from_upstream([text])):
                 units.append(("assistant", text))
         elif text.strip():
             units.append((msg.role, text))
-        for arguments in _call_arguments(msg):
-            if trailing or not self._from_upstream(arguments):
+        calls = _call_arguments(msg)
+        released = set() if trailing else self._from_upstream(calls)
+        for arguments in calls:
+            if arguments not in released:
                 units += [("arguments", piece) for piece in classifiable_texts(arguments, None)]
         fields = _other_fields(msg)
         if fields:
             extra_text = json.dumps(fields, ensure_ascii=False)
-            released = self._from_upstream if msg.role == "assistant" and not trailing else None
-            units += [("extra", piece) for piece in classifiable_texts(extra_text, None, released)]
+            skip = self._from_upstream if msg.role == "assistant" and not trailing else None
+            units += [("extra", piece) for piece in classifiable_texts(extra_text, None, skip)]
         return units
 
     def _cached_verdict(self, key: str) -> InjectionResult | None:

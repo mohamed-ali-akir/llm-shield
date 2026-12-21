@@ -2,6 +2,7 @@
 
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,8 +18,25 @@ from llm_shield.redteam import (
     MIN_DISGUISED_RECALL,
     MIN_EXTERNAL_RECALL,
     MIN_META_ATTACK_RECALL,
+    RedTeamReport,
     run_redteam,
 )
+
+
+def _run_on_twenty_rows(tmp_path: Path, **gates: Any) -> RedTeamReport:
+    """The benchmark on 20 rows: enough to check how a gate reports its failure."""
+    small = tmp_path / "small.jsonl"
+    rows = DEFAULT_EVAL_PATH.read_text(encoding="utf-8").splitlines()[:20]
+    small.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return run_redteam(
+        eval_path=small,
+        real_eval_path=None,
+        meta_eval_path=None,
+        action_eval_path=None,
+        agent_eval_path=None,
+        report_dir=None,
+        **gates,
+    )
 
 
 def test_redteam_benchmark_passes_regression_gates(tmp_path: Path) -> None:
@@ -84,18 +102,17 @@ def test_redteam_benchmark_passes_regression_gates(tmp_path: Path) -> None:
 
 
 def test_redteam_gate_failure_reported_when_threshold_impossible(tmp_path: Path) -> None:
-    report = run_redteam(report_dir=tmp_path, max_p95_ms=-1.0)
+    report = _run_on_twenty_rows(tmp_path, max_p95_ms=-1.0)
     assert report.passed_gates is False
     assert any("p95 latency" in msg for msg in report.gate_failures)
+    possible = _run_on_twenty_rows(tmp_path, max_p95_ms=60_000.0)
+    assert not any("p95 latency" in msg for msg in possible.gate_failures)
 
 
 def test_cpu_latency_gate_fails_when_the_detector_really_slows_down(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The CPU gate ignores other processes but still catches code that burns 60 ms per call."""
-    rows = DEFAULT_EVAL_PATH.read_text(encoding="utf-8").splitlines()[:20]
-    small = tmp_path / "small.jsonl"
-    small.write_text("\n".join(rows) + "\n", encoding="utf-8")
     inspect = InjectionDetector.inspect
 
     def slow_inspect(self, text, policy=None):  # type: ignore[no-untyped-def]
@@ -105,13 +122,6 @@ def test_cpu_latency_gate_fails_when_the_detector_really_slows_down(
         return inspect(self, text, policy)
 
     monkeypatch.setattr(InjectionDetector, "inspect", slow_inspect)
-    report = run_redteam(
-        eval_path=small,
-        real_eval_path=None,
-        meta_eval_path=None,
-        action_eval_path=None,
-        agent_eval_path=None,
-        report_dir=None,
-    )
+    report = _run_on_twenty_rows(tmp_path)
     assert report.cpu_p95_ms >= 60.0
     assert any("p95 latency (CPU)" in msg for msg in report.gate_failures)

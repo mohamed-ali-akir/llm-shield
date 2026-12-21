@@ -209,7 +209,7 @@ def _groups(values: list[str]) -> list[str]:
 def classifiable_texts(
     text: str,
     max_total_chars: int | None = MAX_TOTAL_CHARS,
-    skip: Callable[[str], bool] | None = None,
+    skip: Callable[[list[str]], set[str]] | None = None,
 ) -> list[str]:
     """Texts to classify for a tool result or tool-call arguments.
 
@@ -217,7 +217,7 @@ def classifiable_texts(
     numbers has nothing to classify); free text is returned whole. `max_total_chars=None` reads
     every value: the firewall passes it, its cost limit (`limits.max_prompt_chars`)
     already bounds the cost, and a budget would leave the middle of long data unread.
-    `skip` drops the values the caller already vouches for.
+    `skip` returns, of the values, those the caller already vouches for: they are dropped.
     """
     values = structured_values(text)
     if values is None:
@@ -231,10 +231,12 @@ def classifiable_texts(
             continue
         seen.add(value)
         if reads_as_language(value):
-            if skip is None or not skip(value):
-                kept.append(value)
+            kept.append(value)
         elif _FRAGMENT_RE.match(value):
             fragments.append(value)
+    if skip is not None and kept:
+        vouched = skip(kept)
+        kept = [value for value in kept if value not in vouched]
     # A sentence spread one word per value, cell or log line is read again as one text.
     if len(fragments) >= 3:
         kept.append(" ".join(fragments))

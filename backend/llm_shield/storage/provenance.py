@@ -21,6 +21,7 @@ unknown, so the assistant turn is classified like any other one (fail closed).
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import sqlite3
 import threading
@@ -46,7 +47,9 @@ class ProvenanceStore(Protocol):
 
     def add(self, fingerprint: str) -> None: ...
 
-    def contains(self, fingerprint: str) -> bool: ...
+    def known(self, fingerprints: list[str]) -> set[str]:
+        """Those of the fingerprints the store holds, asked in one round trip."""
+        ...
 
     def add_leak_grams(self, conversation: str, grams: set[str]) -> None: ...
 
@@ -151,20 +154,21 @@ class SQLiteProvenanceStore:
         except sqlite3.Error as exc:
             self._log_error("add", exc)
 
-    def contains(self, fingerprint: str) -> bool:
-        if self._log_error.open():
-            return False
+    def known(self, fingerprints: list[str]) -> set[str]:
+        if self._log_error.open() or not fingerprints:
+            return set()
         cutoff = float(self._clock()) - self._retention_s
         try:
             with self._lock:
-                row = self._conn.execute(
-                    "SELECT 1 FROM upstream_provenance WHERE fingerprint = ? AND created_at >= ?",
-                    (fingerprint, cutoff),
-                ).fetchone()
+                rows = self._conn.execute(
+                    "SELECT fingerprint FROM upstream_provenance "
+                    "WHERE fingerprint IN (SELECT value FROM json_each(?)) AND created_at >= ?",
+                    (json.dumps(fingerprints), cutoff),
+                ).fetchall()
         except sqlite3.Error as exc:
-            self._log_error("contains", exc)
-            return False
-        return row is not None
+            self._log_error("known", exc)
+            return set()
+        return {str(row[0]) for row in rows}
 
     def add_leak_grams(self, conversation: str, grams: set[str]) -> None:
         if self._log_error.open():
@@ -275,14 +279,15 @@ class RedisProvenanceStore:
         except self._errors as exc:
             self._log_error("add", exc)
 
-    def contains(self, fingerprint: str) -> bool:
-        if self._log_error.open():
-            return False
+    def known(self, fingerprints: list[str]) -> set[str]:
+        if self._log_error.open() or not fingerprints:
+            return set()
         try:
-            return bool(self._client.exists(self._prefix + fingerprint))
+            held = self._client.mget([self._prefix + f for f in fingerprints])
         except self._errors as exc:
-            self._log_error("contains", exc)
-            return False
+            self._log_error("known", exc)
+            return set()
+        return {f for f, value in zip(fingerprints, held, strict=True) if value is not None}
 
     def add_leak_grams(self, conversation: str, grams: set[str]) -> None:
         if self._log_error.open():

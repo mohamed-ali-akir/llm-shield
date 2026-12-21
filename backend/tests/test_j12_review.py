@@ -49,12 +49,12 @@ def test_provenance_backend_failure_opens_a_circuit(
     broken.close()
     real = store._conn
     store._conn = broken  # every call now raises sqlite3.ProgrammingError
-    assert not store.contains("known")
+    assert not store.known(["known"])
     store._conn = real
-    assert not store.contains("known")  # backend left alone during the break
+    assert not store.known(["known"])  # backend left alone during the break
     monkeypatch.setattr("llm_shield.storage.provenance._BREAK_S", 0.0)
     store._log_error._down_until = float("-inf")
-    assert store.contains("known")
+    assert store.known(["known"])
 
 
 def test_streamed_reply_is_recorded_off_the_event_loop(tmp_path: Path) -> None:
@@ -90,4 +90,4 @@ def test_streamed_reply_is_recorded_off_the_event_loop(tmp_path: Path) -> None:
         AuditStore(tmp_path / "a.db"),
         provenance=SQLiteProvenanceStore(tmp_path / "p.db"),
     )
-    assert other._from_upstream("Votre colis arrive demain.")
+    assert other._from_upstream(["Votre colis arrive demain."])

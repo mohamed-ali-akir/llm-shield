@@ -144,7 +144,7 @@ résultats d'outils sont suivis par I6.
 ## Passe J29 (21/12/2026, main 2455735) : champs d'un message autres que `role` et `content`
 
 Constats de l'auteur en suivant une piste laissée par J27. Chaque ligne a un test gelé, rouge sur
-main et vert après (`test_champs_message.py`, `test_champs_renvoyes.py`).
+main et vert après (`test_champs_message.py`, `test_champs_renvoyes.py`, `test_provenance.py`).
 
 | Id | Gravité | Constat | Preuve | Statut |
 |---|---|---|---|---|
@@ -153,6 +153,7 @@ main et vert après (`test_champs_message.py`, `test_champs_renvoyes.py`).
 | J29-3 | Important | Un agent qui renvoie le raisonnement ou la signature de son modèle (`reasoning` d'Ollama, `reasoning_details`, `extra_content.google.thought_signature`) était refusé au deuxième tour. | Vrai modèle : 200 puis 403 pour les trois formes ; 200 puis 200 après, champs intacts. | Corrigé : la mémoire de provenance couvre ces champs ; forgés par le client, ils restent classés (15 sur 16) |
 | J29-4 | Important | Champs d'un appel d'outil autres que la fonction : relayés sans garde de sortie, et perdus en flux. Champs en liste d'un flux contrôlés morceau par morceau : un secret coupé en deux passait. | Clé d'API dans `tool_calls[].note`, ou en deux morceaux de `reasoning_details`. | Corrigé : contrôlés entiers à la fin du flux, comme les arguments |
 | J29-5 | Mineur | Un faux IBAN était vu, et masqué, au milieu d'un bloc Base64. | 0,5 % des blocs de 1 024 caractères, 1,3 % à 4 096 ; 0 après, sur 2 700 blocs. | Corrigé |
+| J29-6 | Mineur | La mémoire de provenance était interrogée texte par texte : une requête de 100 000 caractères faite d'appels d'outils courts coûtait 2 500 recherches, autant d'allers-retours avec Redis. | 2 500 recherches comptées sur main ; une par message après (`test_provenance.py`). | Corrigé : recherche groupée |
 
 Reste ouvert : `audio` en flux est contrôlé morceau par morceau (ce champ demande `modalities`, que
 la requête ne peut pas porter par défaut).
