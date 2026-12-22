@@ -681,6 +681,11 @@ class ForeignPIIResult(BaseModel):
     actions: set[str] = Field(default_factory=set)
 
 
+# Where a masked value may start (not inside a word), and what cannot follow it.
+_VALUE_START_RE = re.compile(r"(?<!\w)\S")
+_WORD_CHAR_RE = re.compile(r"\w")
+
+
 class PIIMasker:
     """Request-scoped reversible PII masker.
 
@@ -699,19 +704,36 @@ class PIIMasker:
         self._counters: dict[PIIEntityType, int] = {}
         self._known: set[tuple[PIIEntityType, str]] = set()
         self._unmask_pattern: re.Pattern[str] | None = None
+        # For `remask`: placeholder of each raw value, their lengths and their first characters.
+        self._holders: dict[str, str] = {}
+        self._lengths: set[int] = set()
+        self._first_chars: set[str] = set()
 
     def remask(self, text: str) -> str:
         """Inverse of `unmask`: the values this masker replaced become placeholders again.
 
         For a text the upstream wrote with placeholders and the client sends back with the
-        values: found by value, not by context, so the upstream reads what it wrote.
+        values: found by value, not by context, so the upstream reads what it wrote. The longest
+        value wins. The cost follows the text and the number of distinct lengths, not the number
+        of values: a client chooses both.
         """
-        values = {value: holder for holder, value in self._placeholder_to_value.items()}
-        if not text or not values:
+        if not self._holders:
             return text
-        ordered = sorted(values, key=len, reverse=True)
-        pattern = r"(?<!\w)(?:" + "|".join(map(re.escape, ordered)) + r")(?!\w)"
-        return re.sub(pattern, lambda match: values[match.group(0)], text)
+        lengths = sorted((size for size in self._lengths if size <= len(text)), reverse=True)
+        out: list[str] = []
+        cursor = 0
+        for match in _VALUE_START_RE.finditer(text) if lengths else ():
+            start = match.start()
+            if start < cursor or text[start] not in self._first_chars:
+                continue
+            for size in lengths:
+                end = start + size
+                holder = self._holders.get(text[start:end])
+                if holder is not None and _WORD_CHAR_RE.match(text, end) is None:
+                    out += [text[cursor:start], holder]
+                    cursor = end
+                    break
+        return "".join([*out, text[cursor:]])
 
     def _placeholder_for(self, entity_type: PIIEntityType, raw_value: str) -> str:
         key = (entity_type, raw_value)
@@ -724,6 +746,9 @@ class PIIMasker:
         self._value_to_placeholder[key] = placeholder
         self._placeholder_to_value[placeholder] = raw_value
         self._unmask_pattern = None
+        self._holders.setdefault(raw_value, placeholder)
+        self._lengths.add(len(raw_value))
+        self._first_chars.add(raw_value[0])
         return placeholder
 
     def masked_values(self, entity_types: set[PIIEntityType]) -> set[str]:
@@ -734,12 +759,14 @@ class PIIMasker:
         self,
         text: str,
         mask_types: set[PIIEntityType] | None = None,
+        ignored: frozenset[PIIEntityType] = frozenset(),
     ) -> MaskResult:
-        """Mask detected PII spans belonging to ``mask_types`` (all types if None)."""
+        """Mask detected PII spans belonging to ``mask_types`` (all types if None); a type of
+        ``ignored`` is not looked for."""
         if not text:
             return MaskResult(masked_text=text, matches=[], entity_counts={})
 
-        raw_spans = _collect_raw_spans(text)
+        raw_spans = [span for span in _collect_raw_spans(text) if span.entity_type not in ignored]
         output_chunks: list[str] = []
         matches: list[PIIMatch] = []
         counts: dict[str, int] = {}
@@ -856,6 +883,9 @@ class _OutputMasker(PIIMasker):
         self._placeholder_to_value = base._placeholder_to_value
         self._counters = base._counters
         self._known = base._known
+        self._holders = base._holders
+        self._lengths = base._lengths
+        self._first_chars = base._first_chars
         self._unmask_pattern = None
         self._actions = dict(actions)
         self._allowlist = list(allowlist)

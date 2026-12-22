@@ -164,7 +164,7 @@ def test_a_message_costs_one_lookup_however_many_texts_it_holds(tmp_path: Path) 
         "reasoning_details": [f"valeur courte {i}" for i in range(2000)],
     }
     _inspect(engine, [SYSTEM, forged, {"role": "user", "content": QUESTION}])
-    assert asked == [2302]
+    assert asked == [2303]  # la liste mise bout à bout compte pour un texte
 
 
 def test_sqlite_retention_is_bounded_in_time_and_size(tmp_path: Path) -> None:

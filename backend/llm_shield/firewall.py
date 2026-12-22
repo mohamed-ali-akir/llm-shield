@@ -12,8 +12,8 @@ import re
 import threading
 import time
 import unicodedata
-from collections import OrderedDict
-from collections.abc import Callable
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, get_args
@@ -45,7 +45,7 @@ from llm_shield.detectors.pii import (
     masked_preview,
     pending_pii_start,
 )
-from llm_shield.detectors.tool_text import classifiable_texts, is_fragment
+from llm_shield.detectors.tool_text import classifiable_texts, is_fragment, parse_json
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
@@ -160,7 +160,7 @@ class SafeStreamProcessor:
         system_prompts: list[str] | None = None,
         pii_policy: PIIPolicy | None = None,
         tracker: LeakTracker | None = None,
-        recorder: Callable[[str, bool], None] | None = None,
+        recorder: Callable[[str, str], None] | None = None,
         audit: bool = False,
     ) -> None:
         self._guard = output_guard
@@ -176,8 +176,8 @@ class SafeStreamProcessor:
         # Called with the whole released text once the stream ends unblocked (provenance memory).
         self._recorder = recorder
         self._released: list[str] = []
-        # True once a masked value was restored in the released text (see `remember_upstream`).
-        self._restored = False
+        # The same segments before the masked values were restored (see `remember_upstream`).
+        self._written: list[str] = []
         self._policy = output_policy
         self._pii_policy = pii_policy or PIIPolicy()
         self._masker = masker
@@ -298,12 +298,15 @@ class SafeStreamProcessor:
             for reason in res.reasons + reasons:
                 if reason not in self.notes:
                     self.notes.append(reason)
-        written = segment
+        self._written.append(segment)
         segment = self._masker.unmask(segment) if self._unmask_enabled else segment
-        self._restored = self._restored or segment != written
-        if self._recorder is not None:
-            self._released.append(segment)
+        self._released.append(segment)
         return segment
+
+    @property
+    def released_text(self) -> str:
+        """Text released to the client so far."""
+        return "".join(self._released)
 
     def feed(self, delta: str) -> str:
         """Process one upstream text delta; returns safe unmasked text ready to emit."""
@@ -343,7 +346,7 @@ class SafeStreamProcessor:
                 return ""
         tail = self._release(len(self._pending))
         if self._recorder is not None and not self.blocked:
-            self._recorder("".join(self._released), not self._restored)
+            self._recorder(self.released_text, "".join(self._written))
         return tail
 
 
@@ -351,36 +354,33 @@ def _mask_message(
     msg: ChatMessage,
     masker: PIIMasker,
     mask_types: set[PIIEntityType],
-    released: frozenset[str] = frozenset(),
-    verbatim: frozenset[str] = frozenset(),
+    written: dict[str, tuple[str, bool]] | None = None,
 ) -> tuple[ChatMessage, list[MaskResult], str]:
     """Mask every text a message relays: its text parts, the strings of its other content parts
     (`input_text`, `refusal`, unknown types, a text file's `file_data`, see `_mask_part`), its tool
     calls and its other fields (`name`, `refusal`, unknown ones).
 
     Image and sound bytes, binary files and the identifiers that pair a tool result with its call
-    are kept as they are. `released` holds the texts of an assistant message that came from the
-    upstream: the user's values become the placeholders the upstream wrote. `verbatim` holds
-    those released without restoring a value: the upstream wrote every word, they go back
-    unchanged (a signature covers them). Also returns the message text with every detected value
-    replaced (audit preview), built from the same detection.
+    are kept as they are. `written` gives, for the texts of an assistant message, the text with
+    the user's values turned back into placeholders, and whether the upstream wrote exactly that:
+    it then goes back unchanged (a signature may cover it). Also returns the message text with
+    every detected value replaced (audit preview), built from the same detection.
     """
     results: list[MaskResult] = []
     previews: list[str] = []
-    read: list[str] = []
+    views: list[str] = []
 
     def mask(text: str) -> str:
-        if text in released and text not in verbatim:
-            text = masker.remask(text)
-        # Detection runs on a verbatim text too: its values are known to the conversation.
-        res = masker.mask(text, mask_types=set() if text in verbatim else mask_types)
+        text, exact = (written or {}).get(text, (text, False))
+        # Detection runs on an exact text too: its values are known to the conversation.
+        res, preview = _mask_text(text, masker, set() if exact else mask_types)
         results.append(res)
-        read.append(text)
+        views.append(preview)
         return res.masked_text
 
     def mask_content(text: str) -> str:
         masked = mask(text)
-        previews.append(masked_preview(read[-1], results[-1].matches))
+        previews.append(views[-1])
         return masked
 
     data = msg.to_wire()
@@ -406,6 +406,61 @@ def _mask_message(
         else:
             data[key] = _map_strings(value, mask)
     return ChatMessage.model_validate(data), results, "\n".join(previews)
+
+
+def _mask_text(
+    text: str, masker: PIIMasker, mask_types: set[PIIEntityType]
+) -> tuple[MaskResult, str]:
+    """Mask one text; also returns its preview (see `masked_preview`).
+
+    JSON text (arguments, a tool result) is read decoded first: after an escaped line break, the
+    `n` of `\\n` is glued to the value and hides it. The raw text is then read once more, for
+    values recognised by their key (`"password": "..."`); card numbers are left out there, since
+    one JSON number in ten passes their check and a placeholder outside quotes breaks the JSON.
+    """
+    decoded: list[PIIMatch] = []
+
+    def change(value: str) -> str:
+        res, _ = _mask_text(value, masker, mask_types)
+        decoded.extend(res.matches)
+        return res.masked_text
+
+    ignored: frozenset[PIIEntityType] = frozenset()
+    parsed = parse_json(text)
+    if parsed is not None:
+        try:
+            masked = _map_strings(parsed, change)
+            if masked != parsed:
+                text = json.dumps(masked, ensure_ascii=False)
+            ignored = frozenset({"credit_card"})
+        except RecursionError:  # nested too deep to be walked: the raw text alone is read
+            decoded.clear()
+    res = masker.mask(text, mask_types=mask_types, ignored=ignored)
+    preview = masked_preview(text, res.matches)
+    if decoded:
+        # A value left in place is found by both readings: counted once.
+        again = Counter(match.entity_type for match in res.matches)
+        matches = list(res.matches)
+        for match in decoded:
+            if match.placeholder is None and again[match.entity_type] > 0:
+                again[match.entity_type] -= 1
+            else:
+                matches.append(match)
+        counts = dict(Counter(str(match.entity_type) for match in matches))
+        res = MaskResult(masked_text=res.masked_text, matches=matches, entity_counts=counts)
+    return res, preview
+
+
+def _remasked(text: str, masker: PIIMasker) -> str:
+    """`PIIMasker.remask`, on the decoded strings of a JSON text."""
+    parsed = parse_json(text)
+    if parsed is None:
+        return masker.remask(text)
+    try:
+        masked = _map_strings(parsed, masker.remask)
+        return text if masked == parsed else json.dumps(masked, ensure_ascii=False)
+    except RecursionError:
+        return masker.remask(text)
 
 
 def _pairs(value: Any) -> bool:
@@ -437,22 +492,77 @@ def _mask_call(call: Any, mask: Callable[[str], str]) -> Any:
 
 
 _CALL_TOOLS = ("function", "custom")
+# Strings of a list entry that name it: repeated in each streamed piece, never continued.
+ENTRY_TAGS = frozenset({"type", "id", "format", "name", "role"})
+
+
+def text_leaves(value: Any, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
+    """Every string inside a JSON value, with the keys that lead to it."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, list):
+        for item in value:
+            yield from text_leaves(item, path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from text_leaves(item, (*path, key))
+
+
+def _is_tag(path: tuple[str, ...]) -> bool:
+    return bool(path) and path[-1] in ENTRY_TAGS
+
+
+def joined_texts(value: Any, indexed: bool = False) -> list[str] | None:
+    """Texts that the entries of a list form when they are put end to end, by type and key.
+
+    Entries without `index` may be the pieces of one text (a client joins them) or separate
+    items. None for anything else than a list, or when an entry has an `index` (unless `indexed`).
+    """
+    if not isinstance(value, list):
+        return None
+    pieces: dict[tuple[str, ...], list[str]] = {}
+    for entry in value:
+        if not indexed and isinstance(entry, dict) and entry.get("index") is not None:
+            return None
+        kind = str(entry.get("type")) if isinstance(entry, dict) else ""
+        for path, text in text_leaves(entry):
+            if not _is_tag(path):
+                pieces.setdefault((kind, *path), []).append(text)
+    return [text for text in map("".join, pieces.values()) if text.strip()]
 
 
 def _map_strings(value: Any, change: Callable[[str], str]) -> Any:
-    """`value` with `change` applied to every string, at any depth, and to every whole number
-    long enough to be a card number (13 digits), which stays a number if nothing changes."""
+    """`value` with `change` applied to every string, at any depth, and to every number that is
+    a card or social security number, which stays a number if nothing changes."""
     if isinstance(value, dict):
         return {key: _map_strings(item, change) for key, item in value.items()}
     if isinstance(value, list):
         return [_map_strings(item, change) for item in value]
     if isinstance(value, str):
         return change(value)
-    if isinstance(value, int) and value >= 10**12:
-        text = str(value)
-        changed = change(text)
-        return value if changed == text else changed
-    return value
+    return _change_number(value, change)
+
+
+# Card number by the prefix and length of its network: a timestamp or an identifier passes the
+# check digit one time in ten, and must stay a number.
+_CARD_NUMBER_RE = re.compile(
+    r"4\d{15}|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)\d{12}|3[47]\d{13}|"
+    r"6(?:011|4[4-9]\d|[25]\d\d)\d{12}"
+)
+
+
+def _change_number(value: Any, change: Callable[[str], str]) -> Any:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return value
+    if not 10**14 <= value < 10**16:  # 15 or 16 digits
+        return value
+    text = str(int(value))
+    if _CARD_NUMBER_RE.fullmatch(text) is None and all(
+        match.entity_type != "nir" for match in detect_pii(text)
+    ):
+        return value
+    changed = change(text)
+    return value if changed == text else changed
 
 
 # Start of a URL the upstream fetches (image, sound or file link): relayed as it is, since a
@@ -504,7 +614,7 @@ def _mask_part(
         if isinstance(value, list):
             return [walk(item, key) for item in value]
         if not isinstance(value, str):
-            return value
+            return _change_number(value, mask)
         if not encoded:
             return mask(value)
         return value if key in ("file_id", "file_url") else encoded_value(value)
@@ -557,6 +667,11 @@ def system_prompt_fingerprint(text: str) -> str:
     stripped, so a prompt reflowed or re-indented by the application keeps its fingerprint.
     """
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+
+
+def _holds_personal_data(text: str) -> bool:
+    """True when the masking step would find something in `text` (JSON read decoded too)."""
+    return any(detect_pii(value) for value in (text, *_string_values(parse_json(text))))
 
 
 def _without_arguments(function: Any) -> Any:
@@ -664,6 +779,11 @@ def _inline_data(value: str, *, encoded_field: bool) -> tuple[str, str]:
     if text is not None:
         return "text", text
     return ("media", "") if _is_media(data) else ("binary", "")
+
+
+def is_opaque(value: str) -> bool:
+    """True for encoded bytes that are not text: an image, a sound, an opaque signature."""
+    return _inline_data(value, encoded_field=True)[0] != "text"
 
 
 # Content parts whose string values carry encoded data (images, sounds, files).
@@ -990,11 +1110,12 @@ class FirewallEngine:
 
     # Provenance memory -------------------------------------------------------------------------
 
-    def remember_upstream(self, text: str, verbatim: bool = False) -> None:
+    def remember_upstream(self, text: str, written: str | None = None) -> None:
         """Record a text released to the client from the upstream (assistant reply, arguments).
 
-        `verbatim` says that no masked value was restored in it: the upstream wrote every word.
-        Sent back, such a text is not masked, or the signature of a reasoning no longer matches.
+        `written` is the same text before the masked values were restored, as the upstream wrote
+        it. Sent back, the text is turned into `written` again and goes out unchanged: masked
+        once more, the signature of a reasoning would no longer match.
 
         When the application sends it back in the history, it is not classified again, whichever
         worker receives the next turn: the fingerprint goes to the local memory and to the shared
@@ -1006,8 +1127,8 @@ class FirewallEngine:
             return
         keys = [_fingerprint("upstream", text)]
         # Only a text the masker would change needs the second mark.
-        if verbatim and self.policy.pii.enabled and detect_pii(text):
-            keys.append(_fingerprint("verbatim", text))
+        if written is not None and self.policy.pii.enabled and _holds_personal_data(written):
+            keys.append(_fingerprint("written", written))
         for key in keys:
             self._remember_local(key)
             if self.provenance is not None:
@@ -1064,20 +1185,20 @@ class FirewallEngine:
             found |= shared
         return found
 
-    def _written_upstream(self, msg: ChatMessage) -> tuple[frozenset[str], frozenset[str]]:
-        """Texts of an assistant message released from the upstream, and those released without
-        restoring a masked value (see `remember_upstream`)."""
+    def _written_upstream(self, msg: ChatMessage, masker: PIIMasker) -> dict[str, tuple[str, bool]]:
+        """Each text of an assistant message with the values masked so far turned back into
+        placeholders, and whether the upstream wrote exactly that (see `remember_upstream`).
+
+        A text whose user values can no longer be recognised (the client dropped the message that
+        gave them) is not found, and is masked like any other.
+        """
         if msg.role != "assistant":
-            return frozenset(), frozenset()
-        # Only a text holding personal data is changed by the masking step.
-        texts = [text for text in _string_values(msg.to_wire()) if text.strip()]
-        released = {_fingerprint("upstream", text): text for text in texts}
-        verbatim = {_fingerprint("verbatim", text): text for text in texts}
-        found = self._known_keys({*released, *verbatim})
-        return (
-            frozenset(text for key, text in released.items() if key in found),
-            frozenset(text for key, text in verbatim.items() if key in found),
-        )
+            return {}
+        texts = {text for text in _string_values(msg.to_wire()) if text.strip()}
+        written = {text: _remasked(text, masker) for text in texts}
+        keys = {text: _fingerprint("written", view) for text, view in written.items()}
+        found = self._known_keys(set(keys.values()))
+        return {text: (view, keys[text] in found) for text, view in written.items()}
 
     def stream_processor(
         self, ctx: FirewallContext, tracker: LeakTracker | None = None
@@ -1177,14 +1298,24 @@ class FirewallEngine:
         released: set[str] = set()
         vouched: set[str] = set()
         parts: list[str] = []
+        lists: dict[str, list[Any]] = {}
         if not trailing:
             asked = list(calls)
             if msg.role == "assistant":
                 # Each text part was released on its own: together they make the message.
                 parts = [part for part in _text_parts(msg) if part.strip()]
+                lists = {key: value for key, value in fields.items() if isinstance(value, list)}
+                if isinstance(msg.content, list) and "content_parts" not in (msg.model_extra or {}):
+                    lists["content_parts"] = msg.content
                 asked += [text, *parts, *_string_values(fields)]
+                asked += [whole for value in lists.values() for whole in joined_texts(value) or ()]
             released = self._from_upstream(asked)
             vouched = {known for known in released if not is_fragment(known)}
+            for key, value in lists.items():
+                # Streamed pieces kept apart by the client: known by the text they make together.
+                whole = joined_texts(value)
+                if whole and vouched.issuperset(whole) and key in fields:
+                    fields[key] = [tag for path, tag in text_leaves(value) if _is_tag(path)]
         units: list[tuple[str, str]] = []
         if msg.role in ("tool", "function"):
             units += [(msg.role, piece) for piece in classifiable_texts(text, None)]
@@ -1584,7 +1715,7 @@ class FirewallEngine:
 
             if self.policy.pii.enabled:
                 masked_msg, mask_results, previews[index] = _mask_message(
-                    msg, masker, mask_types, *self._written_upstream(msg)
+                    msg, masker, mask_types, self._written_upstream(msg, masker)
                 )
                 sanitized_messages.append(masked_msg)
                 matches = [m for res in mask_results for m in res.matches]
@@ -1840,7 +1971,7 @@ class FirewallEngine:
         written = safe_text
         if self.policy.pii.unmask_response:
             safe_text = masker.unmask(safe_text)
-        self.remember_upstream(safe_text, safe_text == written)
+        self.remember_upstream(safe_text, written)
         return OutputInspectionResult(
             blocked=False, reasons=reasons, safe_text=safe_text, would_block=guard_res.would_block
         )

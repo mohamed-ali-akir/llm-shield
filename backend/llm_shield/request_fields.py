@@ -89,6 +89,9 @@ _PROTOCOL_OBJECTS = frozenset(
         "tools",
         "functions",
         "tool_choice",
+        "allowed_tools",
+        "format",
+        "grammar",
     }
 )
 _MAX_PATH_CHARS = 200

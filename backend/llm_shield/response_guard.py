@@ -12,8 +12,9 @@ because the application's tool must receive the real values. Tool calls to a too
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,7 +38,15 @@ from llm_shield.detectors.tool_guard import (
     parse_arguments,
     tool_argument_pii,
 )
-from llm_shield.firewall import FirewallContext, FirewallEngine, SafeStreamProcessor
+from llm_shield.firewall import (
+    ENTRY_TAGS,
+    FirewallContext,
+    FirewallEngine,
+    SafeStreamProcessor,
+    is_opaque,
+    joined_texts,
+    text_leaves,
+)
 from llm_shield.policy import OutputPolicy
 
 JSON = dict[str, Any]
@@ -47,8 +56,11 @@ _CHOICE_KEYS = frozenset({"index", "finish_reason", "message", "logprobs"})
 _DELTA_KEYS = frozenset({"role", "content", "tool_calls", "function_call"})
 _CALL_KEYS = frozenset({"index", "id", "type", "function"})
 _FUNCTION_KEYS = frozenset({"name", "arguments"})
-# Strings of a streamed list entry that name it: repeated in each piece, never continued.
-_ENTRY_TAGS = frozenset({"type", "id", "format", "name", "role"})
+_NO_FUNCTION = {"name": "", "arguments": ""}
+# Overlap of the slices in which a long opaque value is checked: more than the longest protected
+# value (64 characters) once encoded in hexadecimal.
+_SLICE_OVERLAP = 512
+_SHORT_CHARS = 64
 
 
 def _texts(value: Any) -> list[str]:
@@ -60,18 +72,6 @@ def _texts(value: Any) -> list[str]:
     if isinstance(value, dict):
         return [text for item in value.values() for text in _texts(item)]
     return []
-
-
-def _leaves(value: Any, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
-    """Every string inside a JSON value, with the keys that lead to it."""
-    if isinstance(value, str):
-        yield path, value
-    elif isinstance(value, list):
-        for item in value:
-            yield from _leaves(item, path)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield from _leaves(item, (*path, key))
 
 
 @dataclass
@@ -89,6 +89,15 @@ class _ChoiceState:
     blocked: bool = False
 
 
+def _joined_base64(before: str, piece: str) -> str:
+    """Two Base64 blocks encoded apart (streamed sound), as one block a client can decode."""
+    try:
+        raw = base64.b64decode(before, validate=True) + base64.b64decode(piece, validate=True)
+    except ValueError:
+        return before + piece
+    return base64.b64encode(raw).decode()
+
+
 def _is_text_part(part: Any) -> bool:
     return isinstance(part, dict) and set(part) == {"type", "text"} and part["type"] == "text"
 
@@ -102,7 +111,11 @@ def _merged(before: Any, piece: Any, key: str = "") -> Any:
     if piece is None:
         return before
     if isinstance(before, str) and isinstance(piece, str):
-        return piece if key in _ENTRY_TAGS else before + piece
+        if key in ENTRY_TAGS:
+            return piece
+        if key == "data" and before.endswith("="):
+            return _joined_base64(before, piece)
+        return before + piece
     if isinstance(before, dict) and isinstance(piece, dict):
         for name, value in piece.items():
             before[name] = _merged(before.get(name), value, name)
@@ -129,25 +142,6 @@ def _merge_entry(entries: list[Any], piece: Any) -> None:
                 _merged(known, piece)
                 return
     entries.append(piece)
-
-
-def _continued_texts(value: Any) -> list[str]:
-    """Texts that the entries of a list without `index` form when they are put end to end.
-
-    Such entries may be the pieces of one text (the client joins them) or separate items: they
-    are released as received, and the joined text is checked as well.
-    """
-    if not isinstance(value, list):
-        return []
-    pieces: dict[tuple[Any, ...], list[str]] = {}
-    for entry in value:
-        if isinstance(entry, dict) and entry.get("index") is not None:
-            continue
-        kind = str(entry.get("type")) if isinstance(entry, dict) else ""
-        for path, text in _leaves(entry):
-            if not path or path[-1] not in _ENTRY_TAGS:
-                pieces.setdefault((kind, *path), []).append(text)
-    return ["".join(texts) for texts in pieces.values() if len(texts) > 1]
 
 
 class GuardedStreamProcessor(SafeStreamProcessor):
@@ -214,6 +208,8 @@ class ResponseGuard:
         self.reasons: list[str] = []
         self.notes: list[str] = []
         self.would_block: list[str] = []
+        # Verdicts of the short strings: a stream repeats the same tags in thousands of pieces.
+        self._short: dict[str, tuple[str, bool]] = {}
         self._audit = engine.policy.mode == "audit"
         output, pii = engine.policy.output, engine.policy.pii
         actions = output.output_pii_actions() if pii.enabled else {}
@@ -247,7 +243,20 @@ class ResponseGuard:
         self._block(reasons)
         return True
 
+    def _inspect_opaque(self, text: str) -> tuple[str, bool]:
+        """Check a long encoded value (image, sound, signature) in slices, and keep it as it is:
+        the length limit of a response bounds the text a client reads, not these bytes."""
+        size = self._engine.policy.output.max_output_chars
+        step = max(1, size - _SLICE_OVERLAP)
+        for start in range(0, len(text), step):
+            if self._inspect_text(text[start : start + size], rendered=False)[1]:
+                return BLOCKED_OUTPUT_MESSAGE, True
+        self._engine.remember_upstream(text)
+        return text, False
+
     def _inspect_text(self, text: str, rendered: bool = True) -> tuple[str, bool]:
+        if len(text) > self._engine.policy.output.max_output_chars and is_opaque(text):
+            return self._inspect_opaque(text)
         res = self._engine.inspect_output(
             text,
             self._masker,
@@ -268,7 +277,11 @@ class ResponseGuard:
     def _inspect_value(self, value: Any) -> tuple[Any, bool]:
         """Inspect every string inside a JSON value (fields such as `refusal`, `reasoning`)."""
         if isinstance(value, str):
-            return self._inspect_text(value) if value else (value, False)
+            if len(value) > _SHORT_CHARS:
+                return self._inspect_text(value)
+            if value not in self._short:
+                self._short[value] = self._inspect_text(value) if value else (value, False)
+            return self._short[value]
         if isinstance(value, list):
             items = [self._inspect_value(item) for item in value]
             return [item for item, _ in items], any(blocked for _, blocked in items)
@@ -283,7 +296,7 @@ class ResponseGuard:
     def _inspect_buffered(self, value: Any) -> tuple[Any, bool]:
         """`_inspect_value` for a field put together from a stream, its entries joined too."""
         safe, blocked = self._inspect_value(value)
-        for text in _continued_texts(value):
+        for text in joined_texts(value, indexed=True) or ():
             blocked = blocked or self._inspect_text(text, rendered=False)[1]
         return safe, blocked
 
@@ -356,7 +369,7 @@ class ResponseGuard:
         # The application sends these arguments back in the history: not classified again.
         self._engine.remember_upstream(
             safe if isinstance(safe, str) else json.dumps(safe, ensure_ascii=False),
-            keep_text and safe == arguments,
+            arguments if keep_text else json.dumps(masked, ensure_ascii=False),
         )
         return safe, False
 
@@ -364,16 +377,30 @@ class ResponseGuard:
         """Inspect tool calls; returns the calls kept and whether any was removed."""
         kept: list[JSON] = []
         for call in calls:
-            function = self._inspect_function(
-                call.get("function") if isinstance(call, dict) else None
-            )
-            if function is None:
+            if not isinstance(call, dict):
+                continue
+            custom = call.get("custom")
+            if isinstance(custom, dict):
+                # OpenAI's `custom` tools: the same call, its arguments named `input`.
+                named = {"arguments" if key == "input" else key: v for key, v in custom.items()}
+                checked = self._inspect_function(named)
+                tool = checked and {
+                    "custom": {"input" if k == "arguments" else k: v for k, v in checked.items()}
+                }
+            else:
+                checked = self._inspect_function(call.get("function"))
+                tool = checked and {"function": checked}
+            if not tool:
                 continue
             # Provider fields (Gemini's `extra_content.google.thought_signature`).
-            others = {key: value for key, value in call.items() if key not in _CALL_KEYS}
+            others = {
+                key: value
+                for key, value in call.items()
+                if key not in _CALL_KEYS and key not in tool
+            }
             others, blocked = self._inspect_value(others)
             if not blocked and not self._label_blocked(call.get("id"), call.get("type")):
-                kept.append({**call, **others, "function": function})
+                kept.append({**call, **others, **tool})
         return kept, len(kept) != len(calls)
 
     def inspect_message(self, message: JSON) -> tuple[JSON, bool]:
@@ -515,7 +542,7 @@ class ResponseGuard:
             key = item.get("index")
             key = key if isinstance(key, int) else position
             acc = state.tool_calls.setdefault(
-                key, {"type": "function", "function": {"name": "", "arguments": ""}}
+                key, {"type": "function", "function": dict(_NO_FUNCTION)}
             )
             if isinstance(item.get("id"), str):
                 acc["id"] = item["id"]
@@ -532,6 +559,17 @@ class ResponseGuard:
                     {key: value for key, value in function.items() if key not in _FUNCTION_KEYS},
                 )
 
+    def _split_value_found(self, state: _ChoiceState) -> bool:
+        """Like the end of `inspect_message`: a protected value shared between several fields."""
+        texts = [state.processor.released_text]
+        texts += [processor.released_text for processor in state.extra.values()]
+        # The tags of an entry (`type`) come between two texts: they are read apart.
+        leaves = list(text_leaves([state.buffered, list(state.tool_calls.values())]))
+        texts += [text for path, text in leaves if not path or path[-1] not in ENTRY_TAGS]
+        tags = [text for path, text in leaves if path and path[-1] == "name"]
+        found = any(self._protected_found("\n".join(group)) for group in (texts, tags))
+        return found and self._violation([PROTECTED_LEAK])
+
     def _finish_choice(self, state: _ChoiceState, index: int, finish: Any) -> list[JSON]:
         tails: JSON = {"content": state.processor.flush()}
         if state.processor.blocked:
@@ -545,6 +583,8 @@ class ResponseGuard:
             whole[key], blocked = self._inspect_buffered(value)
             if blocked:  # reasons already recorded by _inspect_buffered
                 return self._blocked_choice(state, index, [])
+        if (whole or state.extra or state.tool_calls) and self._split_value_found(state):
+            return self._blocked_choice(state, index, [])
         state.done = True
         self._collect(state)
         if state.tracker is not None:
@@ -561,6 +601,12 @@ class ResponseGuard:
         removed = False
         if state.tool_calls:
             calls = [state.tool_calls[key] for key in sorted(state.tool_calls)]
+            calls = [
+                {key: value for key, value in call.items() if key != "function"}
+                if isinstance(call.get("custom"), dict) and call["function"] == _NO_FUNCTION
+                else call
+                for call in calls
+            ]
             kept, removed = self.inspect_tool_calls(calls)
             if kept:
                 delta_calls = [{"index": i, **call} for i, call in enumerate(kept)]

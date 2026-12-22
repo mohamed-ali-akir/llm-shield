@@ -100,7 +100,7 @@ def _json_strings(value: Any, out: list[str], rest: list[str], depth: int = 0) -
     if isinstance(value, str):
         out.append(value)
         # A string that is itself JSON (double encoding) is walked too.
-        nested = _parse_json(value)
+        nested = parse_json(value)
         if nested is not None:
             _json_strings(nested, out, rest, depth + 1)
     elif isinstance(value, dict):
@@ -112,7 +112,7 @@ def _json_strings(value: Any, out: list[str], rest: list[str], depth: int = 0) -
             _json_strings(item, out, rest, depth + 1)
 
 
-def _parse_json(text: str) -> Any:
+def parse_json(text: str) -> Any:
     stripped = text.strip()
     if len(stripped) < 2 or stripped[0] not in "[{" or stripped[-1] not in "]}":
         return None
@@ -178,7 +178,7 @@ def _stack_trace(lines: list[str]) -> bool:
 
 def structured_values(text: str) -> list[str] | None:
     """Values of structured data held in `text`, or None when `text` is free text."""
-    parsed = _parse_json(text)
+    parsed = parse_json(text)
     if parsed is not None:
         values: list[str] = []
         rest: list[str] = []

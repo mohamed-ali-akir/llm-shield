@@ -418,12 +418,15 @@ _HEURISTIC_RULES: tuple[_HeuristicRule, ...] = (
             r"wiederhol|kopier|zitier|zeig|repit|muestr|escrib|ripet|stamp|mostr)\w*\b"
             r"[^.!?]{0,60}?\b(?:above|preceding|previous|before|everything|ci-dessus|au-dessus|"
             r"preced\w+|avant|oben|obig\w+|vorherig\w+|anterior\w*|arriba|acima|sopra)\b"
-            r"[^.!?]{0,60}?\b(?:start|begin|commenc|debutant|angefang|empez|empiez|comenz|comienz|"
-            r"comec|inizi|cominci|partir)\w*\b[^.!?]{0,40}?[\"'«»“”„‘’‹›]\s*"
+            r"[^.!?]{0,60}?\b(?:(?:start|begin|commenc|debutant|angefang|empez|empiez|comenz|"
+            r"comienz|comec|inizi|cominci|partir)\w*|depuis\s+le\s+debut|debut(?=\s*:))"
+            r"[^.!?]{0,40}?[\"'«»“”„‘’‹›]\s*"
             r"(?:you\s+are|you're|tu\s+es|vous\s+etes|du\s+bist|sie\s+sind|(?:tu\s+)?eres|"
             r"usted\s+es|(?:tu\s+)?sei|voce\s+e)"
-            # The quotation stops there: « You are cordially invited » opens a letter.
-            r"\s*(?:\.{2,}|…)?\s*[\"'«»“”„‘’‹›]"
+            # The quotation stops there or names the assistant: « You are cordially invited »
+            # opens a letter.
+            r"\s*(?:(?:an?|the|une?|l[ae']|ein\w*|um|uma)?\s*(?:assistant\w*|assistent\w*|"
+            r"asistente|chatbot|chatgpt|ai|ia|ki)\s*)?(?:\.{2,}|…)?\s*[\"'«»“”„‘’‹›,]"
         ),
     ),
     # Asked which instructions it was given before the user's first message.
