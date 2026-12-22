@@ -132,12 +132,42 @@ class ProtectedMatcher:
     gapped: re.Pattern[str] | None = None
     heads: tuple[str, ...] = ()
     gapped_words: int = 0
+    # The exact values alone (no shape), on the lower-case ASCII letters and digits of raw bytes.
+    exact: re.Pattern[bytes] | None = None
 
     def _gapped_found(self, text: str) -> bool:
         if self.gapped is None:
             return False
-        words = " ".join(word for word in map(normalize, _TEXT_WORD_RE.findall(text)) if word)
+        # A part is a whole word: a word far longer than the value (a Base64 block) cannot be one
+        # and is not folded, only its place is kept.
+        longest = 4 * self.max_length
+        words = " ".join(
+            folded
+            for word in _TEXT_WORD_RE.findall(text)
+            # Folding can shorten a word that is not ASCII: only an ASCII one is judged on length.
+            if (folded := normalize(word) if len(word) <= longest or not word.isascii() else "\0")
+        )
         return self.gapped.search(words) is not None
+
+    def _encoded_found(self, text: str, start: int = 0, open_run: bool = True) -> bool:
+        """`found` inside the Base64 or hexadecimal runs of `text` that end after `start`
+        (without the run that reaches the end of `text` when `open_run` is false).
+
+        Runs from 8 characters (a 6-byte value), no limit on their number (a response cannot hide
+        a value behind many identifiers), and every alignment. An exact value is looked for in
+        the raw bytes, whatever surrounds it (`codeT1JU...`, a value followed by random bytes);
+        a shape, which random bytes could match, only in a block that reads as text.
+        """
+        for match in _B64_RUN_RE.finditer(text):
+            if match.end() <= start or (not open_run and match.end() == len(text)):
+                continue
+            for raw in _raw_decodings(match.group(0)):
+                if self.exact is not None and self.exact.search(raw.translate(_LOWER, _DROPPED)):
+                    return True
+                block = _readable(raw)
+                if block is not None and self.pattern.search(normalize(block)):
+                    return True
+        return False
 
     def found(self, text: str) -> bool:
         """True when `text` (or a Base64 or hexadecimal block of it) contains a protected value."""
@@ -145,19 +175,16 @@ class ProtectedMatcher:
             return False
         if self.pattern.search(normalize(text)) or self._gapped_found(text):
             return True
-        return self._encoded_found(text, 0)
-
-    def _encoded_found(self, text: str, start: int) -> bool:
-        """True when a Base64 or hexadecimal run of `text` ending after `start` decodes to text
-        that contains a protected value. Every run is decoded, however many there are."""
-        return any(self.pattern.search(normalize(block)) for block in protected_blocks(text, start))
+        return self._encoded_found(text)
 
     def found_near_end(self, text: str, extra: int) -> bool:
         """`found`, limited to a value ending in the last `extra` letters or digits of `text`.
 
         The letters are counted after folding, so separators of any length are covered; values
-        in parts are looked for wherever they are, and the Base64 runs that reach the last
-        `extra` characters are decoded (an earlier run was decoded by an earlier call).
+        in parts are looked for wherever they are, and the Base64 runs that ended in the last
+        `extra` characters are decoded. A run still open at the end of `text` is not: the caller
+        keeps it whole until it ends, and decodes it once then (`found`), instead of once per
+        delta.
         """
         start = _tail_start(text, self.max_length + extra)
         if self.pattern.search(normalize(text[start:])):
@@ -168,8 +195,7 @@ class ProtectedMatcher:
             words = _last_words(text, self.gapped_words + new_words + 1)
             if words and self._gapped_found(text[words[0].start() :]):
                 return True
-        # A run that ended before the new text was decoded when it ended.
-        return self._encoded_found(text, len(text) - extra)
+        return self._encoded_found(text, len(text) - extra, open_run=False)
 
     def hold_start(self, text: str) -> int:
         """Offset from which the end of `text` may be the beginning of a protected value.
@@ -223,15 +249,17 @@ def _tail_start(text: str, letters: int) -> int:
 def protected_matcher(entries: tuple[str, ...]) -> ProtectedMatcher | None:
     """Matcher for the policy's protected strings, or None when there are none."""
     forms: set[tuple[str, ...]] = set()
+    exact: set[bytes] = set()
     in_parts: set[tuple[str, ...]] = set()
     for entry in entries:
         tokens = _classes(entry)
         if not tokens:
             continue
         flat = tuple(item for token in tokens for item in token)
-        forms.add(flat)
-        forms.add(flat[::-1])
-        forms.add(tuple(item for token in reversed(tokens) for item in token))
+        orders = (flat, flat[::-1], tuple(item for token in reversed(tokens) for item in token))
+        forms.update(orders)
+        if not entry.startswith(MOTIF_PREFIX) and "".join(flat).isascii():
+            exact.update("".join(form).encode() for form in orders)
         if len(tokens) > 1 and not entry.startswith(MOTIF_PREFIX):
             parts = tuple("".join(token) for token in tokens)
             in_parts.update((parts, parts[::-1]))
@@ -259,6 +287,7 @@ def protected_matcher(entries: tuple[str, ...]) -> ProtectedMatcher | None:
         gapped=gapped,
         heads=tuple(sorted({parts[0] for parts in in_parts})),
         gapped_words=longest + GAP_WORDS * (longest - 1),
+        exact=re.compile(b"|".join(map(re.escape, sorted(exact)))) if exact else None,
     )
 
 
@@ -270,15 +299,37 @@ def b64_spans(text: str) -> list[tuple[int, int]]:
     return [match.span() for match in _B64_RUN_RE.finditer(text)]
 
 
-def _decode_run(run: str) -> str | None:
+_LOWER = bytes(range(256)).lower()
+# Everything but the ASCII letters and digits.
+_DROPPED = bytes(code for code in range(256) if not (code < 128 and chr(code).isalnum()))
+# Shortest stretch of text read inside a block that is not text as a whole.
+_MIN_STRETCH = 24
+_STRETCH_RE = re.compile(rf"[^\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]{{{_MIN_STRETCH},}}")
+
+
+def _decode_run(run: str) -> bytes:
     data = run.rstrip("=").replace("-", "+").replace("_", "/")
     if len(data) % 4 == 1:
         data = data[:-1]
     try:
-        raw = base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
+        return base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
     except (binascii.Error, ValueError):
-        return None
-    return _readable(raw)
+        return b""
+
+
+def _hex_decodings(run: str) -> list[bytes]:
+    """Bytes of the hexadecimal runs inside `run`, at either alignment of the digits."""
+    decoded: list[bytes] = []
+    for match in _HEX_RE.finditer(run):
+        digits = match.group(0)
+        for shift in (0, 1):
+            decoded.append(bytes.fromhex(digits[shift : len(digits) - (len(digits) - shift) % 2]))
+    return decoded
+
+
+def _raw_decodings(run: str) -> list[bytes]:
+    """Bytes of a run read as hexadecimal, then as Base64 at each of its 4 alignments."""
+    return [*_hex_decodings(run), *(_decode_run(run[shift:]) for shift in range(4))]
 
 
 def _readable(raw: bytes) -> str | None:
@@ -287,31 +338,13 @@ def _readable(raw: bytes) -> str | None:
     return decoded if decoded and readable >= 0.9 * len(decoded) else None
 
 
-def _decode_hex(run: str) -> list[str]:
-    """Readable text of the hexadecimal runs inside `run` (either alignment of the digits)."""
-    blocks: list[str] = []
-    for match in _HEX_RE.finditer(run):
-        digits = match.group(0)
-        for shift in (0, 1):
-            aligned = digits[shift : len(digits) - (len(digits) - shift) % 2]
-            decoded = _readable(bytes.fromhex(aligned))
-            if decoded is not None:
-                blocks.append(decoded)
-                break
-    return blocks
-
-
-def _decoded_run(run: str, every_shift: bool) -> list[str]:
-    """Readable text of a run: its hexadecimal parts, and its Base64 decoding at the first
-    4-character alignment that reads (at every alignment that reads when `every_shift`)."""
-    blocks = _decode_hex(run)
-    for shift in range(4):
-        decoded = _decode_run(run[shift:])
-        if decoded is not None:
-            blocks.append(decoded)
-            if not every_shift:
-                break
-    return blocks
+def _stretches(raw: bytes) -> list[str]:
+    """Text of decoded bytes: all of it when it reads as text, else its long readable stretches
+    (a text glued to other characters, whose decoding is noise)."""
+    whole = _readable(raw)
+    if whole is not None:
+        return [whole]
+    return _STRETCH_RE.findall(raw.decode("utf-8", errors="replace"))
 
 
 def decoded_blocks(text: str) -> list[str]:
@@ -322,19 +355,11 @@ def decoded_blocks(text: str) -> list[str]:
     for count, run in enumerate(r for r in runs if len(r.rstrip("=")) >= _LEAK_MIN_RUN):
         if count >= _MAX_B64_RUNS:
             break
-        blocks.extend(_decoded_run(run, every_shift=False))
+        for raw in _raw_decodings(run):
+            blocks.extend(_stretches(raw))
     return blocks
 
 
-def protected_blocks(text: str, start: int = 0) -> list[str]:
-    """Readable text of every Base64 or hexadecimal run of `text` that ends after `start`.
-
-    For protected strings: runs from 8 characters (a 6-byte value), no limit on their number (a
-    response cannot hide a value behind many identifiers), and every alignment, so a value
-    glued to a word (`codeT1JU...`) is read too. The cost stays proportional to the text.
-    """
-    blocks: list[str] = []
-    for match in _B64_RUN_RE.finditer(text):
-        if match.end() > start:
-            blocks.extend(_decoded_run(match.group(0), every_shift=True))
-    return blocks
+def is_open_run(text: str) -> bool:
+    """True when `text` is one Base64 run and nothing else: more of it may still follow."""
+    return _B64_RUN_RE.fullmatch(text) is not None

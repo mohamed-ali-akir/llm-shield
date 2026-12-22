@@ -126,6 +126,15 @@ _OBF_DOT_RE = re.compile(rf"(?i){_OBF_DOT}")
 _PHONE_FR_PATTERN = re.compile(
     r"(?<!\d)(?:\+33[ .-]?\(0\)[ .-]?|\+33[ .-]?|0033[ .-]?|0)[1-9](?:[ .-]?\d{2}){4}(?!\d)"
 )
+_UUID_PATTERN = re.compile(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _in_uuid(text: str, start: int, end: int) -> bool:
+    """True for ten digits that are a piece of a UUID."""
+    around = _UUID_PATTERN.finditer(text, max(0, start - 36), end + 36)
+    return any(match.start() <= start and end <= match.end() for match in around)
+
+
 _PHONE_INTL_PATTERN = re.compile(r"(?<!\d)\+(?!33\b)[1-9]\d{0,2}[ .-]?(?:\d[ .-]?){7,12}\d(?!\d)")
 _IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9.])")
 
@@ -214,11 +223,33 @@ _ADDRESS_PATTERN = re.compile(
     rf"(?:,?[ ]{{0,3}}{_POSTCODE}(?![\d])(?:[ ]{{1,3}}{_CITY})?)?"
 )
 _POSTCODE_CITY_PATTERN = re.compile(
-    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n][ ]{{0,3}}|^)"
+    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n\t\[\"][ ]{{0,3}}|^)"
     rf"(?P<addr>{_POSTCODE}[ ]{{1,3}}[{_UPPER}][{_LOWER}'’]{{1,30}}+"
     rf"(?:[- ][{_UPPER}][{_LOWER}'’]{{1,30}}+){{0,3}}(?:[ ]CEDEX(?:[ ]\d{{1,2}})?)?)(?![\w])",
     re.MULTILINE,
 )
+# In data, five digits and a capitalised word are more often a code (« 10060 Connection refused »)
+# than an address: a well-known city, or the name of the field, tells them apart.
+_LARGE_CITIES = re.compile(
+    r"(?:paris|marseille|lyon|toulouse|nice|nantes|montpellier|strasbourg|bordeaux|lille|rennes"
+    r"|reims|toulon|grenoble|dijon|angers|nimes|villeurbanne|clermont|aix|brest|limoges|tours"
+    r"|amiens|perpignan|metz|besancon|orleans|rouen|mulhouse|caen|nancy|argenteuil|montreuil"
+    r"|roubaix|tourcoing|avignon|dunkerque|poitiers|versailles|pau|calais|cannes|antibes|annecy"
+    r"|colmar|bourges|chambery|valence|quimper|troyes|lorient|niort|chalon|saint|le havre"
+    r"|le mans|la rochelle)(?![a-z])"
+)
+_ADDRESS_KEY = re.compile(
+    r"adresse?|address|ville|city|town|commune|localite|postal|zip|lieu|livraison|location"
+    r"|(?:^|[_-])cp(?:$|[_-])"
+)
+
+
+def is_postcode_city(value: str, key: str = "") -> bool:
+    """True when « 45012 Perceuse », read in the field `key`, is an address and not a code."""
+    city = _fold(value).partition(" ")[2].strip()
+    return _LARGE_CITIES.match(city) is not None or _ADDRESS_KEY.search(_fold(key)) is not None
+
+
 _PASSPORT_PATTERN = re.compile(
     r"(?i)(?<![\w])(?:passeport|passport)(?![\w])[^\n\d]{0,30}?"
     r"(?P<number>(?<![A-Za-z0-9])\d{2}[A-Za-z]{2}\d{5})(?![A-Za-z0-9])"
@@ -390,11 +421,30 @@ def _iban_spans(text: str) -> Iterator[_RawSpan]:
             pos = match.start() + 1
             continue
         found = _longest_valid_iban(text, match.start(), match.end())
-        if found is not None:
+        if found is not None and not _in_base64(text, match.start(), found):
             yield _RawSpan("iban", match.start(), found, text[match.start() : found], 0.99)
             pos = found
         else:
             pos = match.start() + 1
+
+
+_BASE64_BLOCK_CHARS = 40
+_BASE64_BEFORE = re.compile(r"[A-Za-z0-9+/_-]*$")
+_BASE64_AFTER = re.compile(r"[A-Za-z0-9+/_-]*")
+
+
+def _in_base64(text: str, start: int, end: int) -> bool:
+    """True for a piece of a Base64 block (an opaque signature, a file): letters of both cases
+    after the country code, no space, and an unbroken run of at least `_BASE64_BLOCK_CHARS`
+    characters. An IBAN glued to `iban=` or to a path is still an IBAN."""
+    value = text[start:end]
+    body = value[2:]
+    if body in (body.upper(), body.lower()) or any(char.isspace() for char in value):
+        return False
+    before = _BASE64_BEFORE.search(text[max(0, start - _BASE64_BLOCK_CHARS) : start])
+    after = _BASE64_AFTER.match(text[end : end + _BASE64_BLOCK_CHARS])
+    around = sum(len(match.group(0)) for match in (before, after) if match is not None)
+    return len(value) + around >= _BASE64_BLOCK_CHARS
 
 
 def _longest_valid_iban(text: str, start: int, end: int) -> int | None:
@@ -563,7 +613,11 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
     spans.extend(
         _simple_spans(_OBF_EMAIL_PATTERN, "email", 0.9, text, keep=lambda m: _email_like(m[0]))
     )
-    spans.extend(_simple_spans(_PHONE_FR_PATTERN, "phone", 0.90, text))
+    spans.extend(
+        _simple_spans(
+            _PHONE_FR_PATTERN, "phone", 0.90, text, keep=lambda m: not _in_uuid(text, *m.span())
+        )
+    )
 
     for match in _PHONE_INTL_PATTERN.finditer(text):
         raw = match.group(0).rstrip(" .-")
@@ -584,7 +638,10 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
             0.75,
             text,
             "addr",
-            lambda m: _fold(m["addr"].split(" ")[1]) not in _CITY_STOPWORDS,
+            lambda m: (
+                _fold(m["addr"].split(" ")[1]) not in _CITY_STOPWORDS
+                and (m[0][0] not in '\t["' or is_postcode_city(m["addr"]))
+            ),
         )
     )
     spans.extend(_person_spans(text))
@@ -628,26 +685,45 @@ def detect_pii(text: str) -> list[PIIMatch]:
     ]
 
 
-def masked_preview(text: str, matches: list[PIIMatch]) -> str:
-    """Rebuild `text` with every match replaced by a ``[TYPE_N]`` placeholder (audit preview).
+def _adjusted(
+    text: str,
+    spans: list[_RawSpan],
+    adjust: Callable[[PIIEntityType, int, int], tuple[int, int] | None],
+) -> list[_RawSpan]:
+    """`spans` moved by `adjust` (see `PIIMasker.mask`), those a longer one now covers removed."""
+    out: list[_RawSpan] = []
+    for span in spans:
+        moved = adjust(span.entity_type, span.start, span.end)
+        if moved is not None and (not out or moved[0] >= out[-1].end):
+            start, end = moved
+            out.append(_RawSpan(span.entity_type, start, end, text[start:end], span.confidence))
+    return out
+
+
+def preview_changes(text: str, matches: list[PIIMatch]) -> Iterator[tuple[int, int, str]]:
+    """Each match with the ``[TYPE_N]`` placeholder that replaces it in the audit preview.
 
     Uses the spans of a detection already made, so the text is not scanned a second time.
     """
     numbering: dict[tuple[str, str], str] = {}
     counters: dict[str, int] = {}
-    out: list[str] = []
-    cursor = 0
     for match in sorted(matches, key=lambda m: m.start):
         value = canonical_value(match.entity_type, text[match.start : match.end])
         key = (match.entity_type, value)
         if key not in numbering:
             counters[match.entity_type] = counters.get(match.entity_type, 0) + 1
             numbering[key] = f"[{match.entity_type.upper()}_{counters[match.entity_type]}]"
-        out.append(text[cursor : match.start])
-        out.append(numbering[key])
-        cursor = match.end
-    out.append(text[cursor:])
-    return "".join(out)
+        yield match.start, match.end, numbering[key]
+
+
+def masked_preview(text: str, matches: list[PIIMatch]) -> str:
+    """Rebuild `text` with every match replaced (see `preview_changes`)."""
+    out: list[str] = []
+    cursor = 0
+    for start, end, placeholder in preview_changes(text, matches):
+        out += [text[cursor:start], placeholder]
+        cursor = end
+    return "".join([*out, text[cursor:]])
 
 
 class ForeignPIIResult(BaseModel):
@@ -660,6 +736,11 @@ class ForeignPIIResult(BaseModel):
     text: str
     entity_counts: dict[str, int]
     actions: set[str] = Field(default_factory=set)
+
+
+# Where a masked value may start (not inside a word), and what cannot follow it.
+_VALUE_START_RE = re.compile(r"(?<!\w)\S")
+_WORD_CHAR_RE = re.compile(r"\w")
 
 
 class PIIMasker:
@@ -680,6 +761,41 @@ class PIIMasker:
         self._counters: dict[PIIEntityType, int] = {}
         self._known: set[tuple[PIIEntityType, str]] = set()
         self._unmask_pattern: re.Pattern[str] | None = None
+        # For `remask`: placeholder of each raw value, their lengths and their first characters.
+        self._holders: dict[str, str] = {}
+        self._lengths: set[int] = set()
+        self._first_chars: set[str] = set()
+
+    def remask(self, text: str) -> str:
+        """Inverse of `unmask`: the values this masker replaced become placeholders again.
+
+        For a text the upstream wrote with placeholders and the client sends back with the
+        values: found by value, not by context, so the upstream reads what it wrote. The longest
+        value wins. The cost follows the text and the number of distinct lengths, not the number
+        of values: a client chooses both.
+        """
+        out: list[str] = []
+        cursor = 0
+        for start, end, holder in self.known_spans(text):
+            out += [text[cursor:start], holder]
+            cursor = end
+        return "".join([*out, text[cursor:]])
+
+    def known_spans(self, text: str) -> Iterator[tuple[int, int, str]]:
+        """Where `text` holds a value this masker replaced, and its placeholder."""
+        lengths = sorted((size for size in self._lengths if size <= len(text)), reverse=True)
+        cursor = 0
+        for match in _VALUE_START_RE.finditer(text) if lengths else ():
+            start = match.start()
+            if start < cursor or text[start] not in self._first_chars:
+                continue
+            for size in lengths:
+                end = start + size
+                holder = self._holders.get(text[start:end])
+                if holder is not None and _WORD_CHAR_RE.match(text, end) is None:
+                    yield start, end, holder
+                    cursor = end
+                    break
 
     def _placeholder_for(self, entity_type: PIIEntityType, raw_value: str) -> str:
         key = (entity_type, raw_value)
@@ -692,6 +808,9 @@ class PIIMasker:
         self._value_to_placeholder[key] = placeholder
         self._placeholder_to_value[placeholder] = raw_value
         self._unmask_pattern = None
+        self._holders.setdefault(raw_value, placeholder)
+        self._lengths.add(len(raw_value))
+        self._first_chars.add(raw_value[0])
         return placeholder
 
     def masked_values(self, entity_types: set[PIIEntityType]) -> set[str]:
@@ -702,12 +821,17 @@ class PIIMasker:
         self,
         text: str,
         mask_types: set[PIIEntityType] | None = None,
+        adjust: Callable[[PIIEntityType, int, int], tuple[int, int] | None] | None = None,
     ) -> MaskResult:
-        """Mask detected PII spans belonging to ``mask_types`` (all types if None)."""
+        """Mask detected PII spans belonging to ``mask_types`` (all types if None). ``adjust``
+        (type, start, end) gives the span that the context shows to be the value, or None when
+        it is something else."""
         if not text:
             return MaskResult(masked_text=text, matches=[], entity_counts={})
 
         raw_spans = _collect_raw_spans(text)
+        if adjust is not None:
+            raw_spans = _adjusted(text, raw_spans, adjust)
         output_chunks: list[str] = []
         matches: list[PIIMatch] = []
         counts: dict[str, int] = {}
@@ -824,6 +948,9 @@ class _OutputMasker(PIIMasker):
         self._placeholder_to_value = base._placeholder_to_value
         self._counters = base._counters
         self._known = base._known
+        self._holders = base._holders
+        self._lengths = base._lengths
+        self._first_chars = base._first_chars
         self._unmask_pattern = None
         self._actions = dict(actions)
         self._allowlist = list(allowlist)

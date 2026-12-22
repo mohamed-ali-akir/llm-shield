@@ -65,7 +65,7 @@ from llm_shield.providers import (
     build_upstream,
     content_text,
 )
-from llm_shield.request_fields import allowed_fields
+from llm_shield.request_fields import allowed_fields, ambiguous_field
 from llm_shield.response_guard import ResponseGuard
 from llm_shield.routes.admin import build_admin_router
 from llm_shield.security import (
@@ -837,6 +837,29 @@ def create_app(
                 json.dumps(
                     {"event": "request_fields_dropped", "request_id": rid, "fields": unknown}
                 )
+            )
+        ambiguous = ambiguous_field(
+            {
+                "messages": [m.to_wire() for m in req.messages],
+                "tools": req.tools,
+                "functions": req.functions,
+                "tool_choice": extra.get("tool_choice"),
+            }
+        )
+        if ambiguous is not None:
+            proxy_logger.warning(
+                json.dumps(
+                    {"event": "request_fields_refused", "request_id": rid, "fields": [ambiguous]}
+                )
+            )
+            return error_response(
+                request.url.path,
+                400,
+                f"{ambiguous} differs only by its case from another key of the same object: "
+                "the upstream could read a value the shield did not inspect.",
+                "invalid_request_error",
+                param=ambiguous,
+                code="ambiguous_field",
             )
         if req.n is not None and req.n > limits.max_choices:
             proxy_logger.warning(

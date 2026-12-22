@@ -5,6 +5,39 @@ résultats. LLM-Shield inspecte ce qui entre dans le modèle et ce qui en sort ;
 qu'un outil a le droit de faire. Ce guide dit comment le placer devant un agent sans lui confier
 une décision qu'il ne peut pas prendre.
 
+## Brancher le SDK d'agents d'OpenAI
+
+LLM-Shield couvre l'API Chat Completions, pas l'API Responses (`/v1/responses` répond 404). Le SDK
+d'agents d'OpenAI appelle Responses par défaut. Trois réglages, avant de créer le premier agent :
+
+```python
+from agents import (
+    set_default_openai_api,
+    set_default_openai_client,
+    set_tracing_disabled,
+)
+from openai import AsyncOpenAI
+
+# 1. Les appels passent par LLM-Shield, avec une clé du proxy (LLM_SHIELD_PROXY_KEYS).
+set_default_openai_client(
+    AsyncOpenAI(base_url="http://127.0.0.1:8000/v1", api_key="CLE_DU_PROXY"),
+    use_for_tracing=False,
+)
+# 2. Chat Completions au lieu de Responses.
+set_default_openai_api("chat_completions")
+# 3. Pas de traces envoyées à OpenAI.
+set_tracing_disabled(True)
+```
+
+Le troisième réglage compte autant que le premier : le SDK trace par défaut chaque exécution chez
+OpenAI, entrées et sorties des appels comprises, par un canal qui ne passe pas par LLM-Shield. Les
+données masquées dans les requêtes partiraient en clair dans les traces.
+
+Le raisonnement et les signatures que le modèle joint à ses appels d'outils (`reasoning` d'Ollama,
+`extra_content` de Gemini) sont rendus à l'agent et acceptés à leur retour. La mémoire qui les
+reconnaît dure 24 h par défaut : `LLM_SHIELD_PROVENANCE_RETENTION_HOURS`, à régler sur la durée de
+vos conversations.
+
 ## Ce que dit la mesure
 
 Un résultat d'outil peut contenir une consigne écrite par un tiers : un e-mail client, un avis,

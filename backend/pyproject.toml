@@ -17,7 +17,8 @@ dependencies = [
     "numpy>=1.26.0",
     "onnxruntime>=1.19.0",
     "prometheus-client>=0.20.0",
-    "tokenizers>=0.20.0",
+    # 1.0 removed `Tokenizer.no_padding`, which the injection detector calls at load time.
+    "tokenizers>=0.20.0,<1",
 ]
 
 [project.optional-dependencies]
@@ -39,6 +40,7 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=5.0.0",
+    "pytest-xdist>=3.6.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
     "types-PyYAML>=6.0.12",
@@ -64,6 +66,12 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
 ignore_missing_imports = true
+
+# Training packages (extra `train`): absent from CI. Skipped where they are installed too, so the
+# type check gives the same answer in both environments.
+[[tool.mypy.overrides]]
+module = ["torch.*", "transformers.*", "onnx.*", "pyarrow.*", "lingua.*"]
+follow_imports = "skip"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
