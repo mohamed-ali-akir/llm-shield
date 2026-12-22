@@ -29,6 +29,8 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --upgrade pip
+          # The versions of the shipped image first: the tests then run on what is deployed.
+          .venv/bin/pip install --require-hashes -r backend/requirements.lock
           .venv/bin/pip install -e "./backend[dev]"
 
       - name: Install frontend dependencies

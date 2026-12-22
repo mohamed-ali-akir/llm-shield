@@ -178,6 +178,7 @@ sont figés dans `test_relecture_j29.py`, dont les cas échouent sur le code rel
 | J29-20 | Important | Un horodatage écrit en nombre passait une fois sur dix pour une carte. | Corrigé |
 | J29-21 | Important | Morceaux d'un raisonnement sans `index`, renvoyés tels quels : refusés au deuxième tour. | Corrigé |
 | J29-22 | Mineur | Appel d'outil `custom` d'OpenAI retiré des réponses complètes ; valeur protégée coupée entre deux champs d'un flux. | Corrigé |
+| J29-23 | Important | Installation par pip cassée depuis `tokenizers` 1.0.0 (15 décembre 2026) : le détecteur ne se chargeait plus. L'image Docker, figée, n'était pas touchée. | Corrigé : version majeure bornée ; la CI installe d'abord `requirements.lock` |
 
 Reste ouvert, mineur : les champs en liste et en objet d'un flux (dont `audio`) sont rendus à la
 fin du flux, une fois contrôlés entiers ; `max_output_chars` borne aussi le raisonnement ; un
