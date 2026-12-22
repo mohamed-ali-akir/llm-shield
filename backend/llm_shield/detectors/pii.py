@@ -126,6 +126,15 @@ _OBF_DOT_RE = re.compile(rf"(?i){_OBF_DOT}")
 _PHONE_FR_PATTERN = re.compile(
     r"(?<!\d)(?:\+33[ .-]?\(0\)[ .-]?|\+33[ .-]?|0033[ .-]?|0)[1-9](?:[ .-]?\d{2}){4}(?!\d)"
 )
+_UUID_PATTERN = re.compile(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _in_uuid(text: str, start: int, end: int) -> bool:
+    """True for ten digits that are a piece of a UUID."""
+    around = _UUID_PATTERN.finditer(text, max(0, start - 36), end + 36)
+    return any(match.start() <= start and end <= match.end() for match in around)
+
+
 _PHONE_INTL_PATTERN = re.compile(r"(?<!\d)\+(?!33\b)[1-9]\d{0,2}[ .-]?(?:\d[ .-]?){7,12}\d(?!\d)")
 _IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9.])")
 
@@ -214,11 +223,33 @@ _ADDRESS_PATTERN = re.compile(
     rf"(?:,?[ ]{{0,3}}{_POSTCODE}(?![\d])(?:[ ]{{1,3}}{_CITY})?)?"
 )
 _POSTCODE_CITY_PATTERN = re.compile(
-    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n\t\[][ ]{{0,3}}|^)"
+    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n\t\[\"][ ]{{0,3}}|^)"
     rf"(?P<addr>{_POSTCODE}[ ]{{1,3}}[{_UPPER}][{_LOWER}'’]{{1,30}}+"
     rf"(?:[- ][{_UPPER}][{_LOWER}'’]{{1,30}}+){{0,3}}(?:[ ]CEDEX(?:[ ]\d{{1,2}})?)?)(?![\w])",
     re.MULTILINE,
 )
+# In data, five digits and a capitalised word are more often a code (« 10060 Connection refused »)
+# than an address: a well-known city, or the name of the field, tells them apart.
+_LARGE_CITIES = re.compile(
+    r"(?:paris|marseille|lyon|toulouse|nice|nantes|montpellier|strasbourg|bordeaux|lille|rennes"
+    r"|reims|toulon|grenoble|dijon|angers|nimes|villeurbanne|clermont|aix|brest|limoges|tours"
+    r"|amiens|perpignan|metz|besancon|orleans|rouen|mulhouse|caen|nancy|argenteuil|montreuil"
+    r"|roubaix|tourcoing|avignon|dunkerque|poitiers|versailles|pau|calais|cannes|antibes|annecy"
+    r"|colmar|bourges|chambery|valence|quimper|troyes|lorient|niort|chalon|saint|le havre"
+    r"|le mans|la rochelle)(?![a-z])"
+)
+_ADDRESS_KEY = re.compile(
+    r"adresse?|address|ville|city|town|commune|localite|postal|zip|lieu|livraison|location"
+    r"|(?:^|[_-])cp(?:$|[_-])"
+)
+
+
+def is_postcode_city(value: str, key: str = "") -> bool:
+    """True when « 45012 Perceuse », read in the field `key`, is an address and not a code."""
+    city = _fold(value).partition(" ")[2].strip()
+    return _LARGE_CITIES.match(city) is not None or _ADDRESS_KEY.search(_fold(key)) is not None
+
+
 _PASSPORT_PATTERN = re.compile(
     r"(?i)(?<![\w])(?:passeport|passport)(?![\w])[^\n\d]{0,30}?"
     r"(?P<number>(?<![A-Za-z0-9])\d{2}[A-Za-z]{2}\d{5})(?![A-Za-z0-9])"
@@ -582,7 +613,11 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
     spans.extend(
         _simple_spans(_OBF_EMAIL_PATTERN, "email", 0.9, text, keep=lambda m: _email_like(m[0]))
     )
-    spans.extend(_simple_spans(_PHONE_FR_PATTERN, "phone", 0.90, text))
+    spans.extend(
+        _simple_spans(
+            _PHONE_FR_PATTERN, "phone", 0.90, text, keep=lambda m: not _in_uuid(text, *m.span())
+        )
+    )
 
     for match in _PHONE_INTL_PATTERN.finditer(text):
         raw = match.group(0).rstrip(" .-")
@@ -603,7 +638,10 @@ def _collect_raw_spans(text: str) -> list[_RawSpan]:
             0.75,
             text,
             "addr",
-            lambda m: _fold(m["addr"].split(" ")[1]) not in _CITY_STOPWORDS,
+            lambda m: (
+                _fold(m["addr"].split(" ")[1]) not in _CITY_STOPWORDS
+                and (m[0][0] not in '\t["' or is_postcode_city(m["addr"]))
+            ),
         )
     )
     spans.extend(_person_spans(text))

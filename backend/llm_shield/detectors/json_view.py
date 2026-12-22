@@ -36,7 +36,7 @@ class Segment(NamedTuple):
     start: int
     end: int
     kind: Literal["key", "text", "number"]
-    keyed: bool  # the value of a key
+    key: str  # the last key read before it
     quote: str  # a quotation mark as the raw text writes it at this depth
 
 
@@ -73,7 +73,7 @@ class JsonView:
     ) -> None:
         """Add the JSON `text`, whose characters come from the raw positions `starts`:`ends`."""
         cursor = 0
-        keyed = False
+        key = ""
         for match in _TOKEN_RE.finditer(text):
             self._mark("".join(text[cursor : match.start()].split()))
             cursor = match.end()
@@ -82,8 +82,7 @@ class JsonView:
                 first, last = match.span()
                 self._add(match.group(0), starts[first:last], ends[first:last])
                 shown = quote if depth <= _MAX_QUOTED_DEPTH else ""
-                self.segments.append(Segment(begin, self._size, "number", keyed, shown))
-                keyed = False
+                self.segments.append(Segment(begin, self._size, "number", key, shown))
                 continue
             is_key = match.group(2) is not None
             self._mark('"' if is_key else " ")
@@ -94,9 +93,9 @@ class JsonView:
             elif inner:
                 self._add(inner, begins, stops)
                 kind: Literal["key", "text"] = "key" if is_key else "text"
-                self.segments.append(Segment(begin, self._size, kind, keyed, ""))
-            self._mark('":' if is_key else " ")
-            keyed = is_key
+                self.segments.append(Segment(begin, self._size, kind, key, ""))
+            self._mark('": ' if is_key else " ")
+            key = inner if is_key else key
         self._mark("".join(text[cursor:].split()))
 
     def segment_at(self, position: int) -> Segment | None:
@@ -107,18 +106,17 @@ class JsonView:
     def _touched(self, start: int, end: int) -> Iterator[tuple[int, int, str]]:
         """Spans of the segments that `start`:`end` covers, with the quotes to add around.
 
-        A private key can run over several strings: the keys between them are left alone. A number
-        is replaced whole or not at all.
+        A private key can run over several strings: the keys and numbers between them are left
+        alone. A number is replaced whole or not at all.
         """
         index = max(0, bisect_right(self._begins, start) - 1)
         while index < len(self.segments) and self.segments[index].start < end:
             segment = self.segments[index]
             index += 1
             inside = segment.start <= start and end <= segment.end
-            whole = start <= segment.start and segment.end <= end
             if segment.end <= start or (segment.kind == "key" and not inside):
                 continue
-            if segment.kind != "number" or whole:
+            if segment.kind != "number" or (start, end) == (segment.start, segment.end):
                 yield max(start, segment.start), min(end, segment.end), segment.quote
 
     def edit(self, changes: Iterable[tuple[int, int, str]], numbers: bool = True) -> str:
@@ -135,6 +133,7 @@ class JsonView:
                     continue
                 out += [self._raw[cursor : self._starts[start]], quote, new, quote]
                 cursor = self._ends[end - 1]
+                new = ""  # a value over several strings is replaced once
         return "".join([*out, self._raw[cursor:]])
 
 
@@ -163,5 +162,9 @@ def _decoded(
 
 
 def json_view(text: str) -> JsonView | None:
-    """The view of a JSON object or list, None for any other text."""
-    return None if parse_json(text) is None else JsonView(text)
+    """The view of a JSON object or list, or of one per line; None for any other text."""
+    if parse_json(text) is None:
+        lines = [line for line in text.splitlines() if line.strip()]
+        if len(lines) < 2 or any(parse_json(line) is None for line in lines):
+            return None
+    return JsonView(text)

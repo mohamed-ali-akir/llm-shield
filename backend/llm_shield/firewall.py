@@ -42,6 +42,7 @@ from llm_shield.detectors.pii import (
     PIIMasker,
     PIIMatch,
     detect_pii,
+    is_postcode_city,
     last_words_start,
     masked_preview,
     pending_pii_start,
@@ -429,13 +430,21 @@ def _mask_text(
         segment = read.segment_at(start)
         if segment is None:
             return start, end
-        if kind == "secret" and segment.keyed and start == segment.start:
-            return start, max(end, segment.end)
-        if segment.kind == "number" and (
-            (start, end) != (segment.start, segment.end)
-            or (kind == "credit_card" and not _is_card(read.text[start:end]))
-        ):
-            return None  # a piece of a decimal, a timestamp
+        if segment.kind == "key":
+            return start, min(end, segment.end)
+        if segment.kind == "number":
+            whole = segment.start, segment.end
+            if kind == "credit_card":
+                return whole if _is_card(read.text[slice(*whole)]) else None
+            return whole if (start, end) == whole else None  # else a piece of a decimal
+        before = read.text[segment.start : start].strip(" \t\r\n\"'`")
+        if before:
+            return start, end
+        if kind == "secret":
+            return segment.start, max(end, segment.end)
+        value = read.text[start:end]
+        if kind == "address" and value[:5].isdigit() and not is_postcode_city(value, segment.key):
+            return None  # a code and a word
         return start, end
 
     res = masker.mask(view.text, mask_types=mask_types, adjust=adjust)
@@ -793,8 +802,12 @@ def is_opaque(value: str) -> bool:
     of words or numbers, one per line, can decode as Base64 too: it is text. The lines of wrapped
     Base64 all have the same length, 60 characters or more."""
     lines = value.split()
-    wrapped = len(lines) > 1 and (len(lines[0]) < 60 or len({*map(len, lines[:-1])}) > 1)
-    return not wrapped and _inline_data(value, encoded_field=True)[0] != "text"
+    listed = len(lines) > 1 and (
+        len(lines[0]) < 60
+        or len({*map(len, lines[:-1])}) > 1
+        or lines[0] in (lines[0].lower(), lines[0].upper())  # hexadecimal digests, DNA
+    )
+    return not listed and _inline_data(value, encoded_field=True)[0] != "text"
 
 
 def dump_json(value: Any) -> str:

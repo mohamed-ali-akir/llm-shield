@@ -155,9 +155,10 @@ main et vert après (`test_champs_message.py`, `test_champs_renvoyes.py`, `test_
 | J29-5 | Mineur | Un faux IBAN était vu, et masqué, au milieu d'un bloc Base64. | 0,5 % des blocs de 1 024 caractères, 1,3 % à 4 096 ; 0 après, sur 2 700 blocs. | Corrigé |
 | J29-6 | Mineur | La mémoire de provenance était interrogée texte par texte : une requête de 100 000 caractères faite d'appels d'outils courts coûtait 2 500 recherches, autant d'allers-retours avec Redis. | 2 500 recherches comptées sur main ; au plus deux par message après, une pour le classement et une pour le masquage (`test_provenance.py`). | Corrigé : recherche groupée |
 
-Quatre relectures neuves de J29 avant fusion, chacune sur les corrections de la précédente :
+Cinq relectures neuves de J29 avant fusion, chacune sur les corrections de la précédente :
 1 défaut bloquant et 22 autres ; 2 bloquants et 11 autres (J29-17 à J29-22) ; aucun bloquant et
-11 autres (J29-24 à J29-28) ; aucun bloquant et 10 autres (J29-29 à J29-31). Les défauts corrigés
+11 autres (J29-24 à J29-28) ; aucun bloquant et 10 autres (J29-29 à J29-31) ; aucun bloquant et
+9 autres (J29-32 et J29-33). Les défauts corrigés
 sont figés dans `test_relecture_j29.py`, dont les cas échouent sur le code relu, témoins à part.
 
 | Id | Gravité | Constat | Statut |
@@ -189,9 +190,15 @@ sont figés dans `test_relecture_j29.py`, dont les cas échouent sur le code rel
 | J29-29 | Important | JSON des outils : une URL de connexion ou une clé privée avalait les champs suivants et cassait le JSON ; mot de passe contenant un saut de ligne ou un guillemet masqué à moitié ; code postal en début de chaîne laissé en clair. | Corrigé : lu « clé : valeur », un champ à la fois ; `test_banc_json.py` croise chaque type de donnée avec chaque place dans un JSON |
 | J29-30 | Important | Cartes en nombre dans du JSON imbriqué en chaînes : 65 Ko reçus, 23 Mo envoyés à l'amont. | Corrigé |
 | J29-31 | Mineur | Un nombre qui commence comme une valeur connue perdait ses décimales ; Base64 en lignes compté comme du texte ; `custom` ou `function` en liste échappait à `allowed_tools`. | Corrigé |
+| J29-32 | Important | URL de connexion employée comme clé JSON : mot de passe en clair. | Corrigé ; le banc place aussi chaque valeur en clé et compare la sortie au caractère près |
+| J29-33 | Important | Dans un JSON, « 45012 Perceuse » ou « 10060 Connection refused » pris pour un code postal et une ville ; fin d'un UUID prise pour un téléphone. | Corrigé : il faut une grande ville ou un champ d'adresse ; corpus négatif dans le banc |
+
+Choix assumé : sous une clé `password`, `token` ou `secret`, toute la chaîne est masquée dès que son
+début ressemble à un secret, même si une phrase suit.
 
 Reste ouvert, mineur : une carte de 14 chiffres écrite à moins de 40 caractères d'un champ `siret`
-est prise pour un SIRET ; remettre les masques coûte jusqu'à 4 s pour 100 000 caractères si les
+est prise pour un SIRET ; un compteur comme `token_count: 1500` est masqué comme un secret ;
+dans un JSON, « 71100 Givry » n'est masqué que dans un champ d'adresse (petite commune) ; remettre les masques coûte jusqu'à 4 s pour 100 000 caractères si les
 valeurs ont des centaines de longueurs différentes (0,2 s sous la limite livrée de
 `max_prompt_chars`) ; dans des arguments en objet (Ollama), une valeur est reconnue par sa forme,
 pas par sa clé ;

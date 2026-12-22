@@ -16,7 +16,6 @@ from typing import Any, get_args
 import pytest
 
 from llm_shield.detectors.pii import PIIMasker, detect_pii
-from llm_shield.detectors.tool_text import parse_json
 from llm_shield.firewall import _mask_text, _remasked
 from llm_shield.policy import PIIEntityType
 
@@ -61,27 +60,16 @@ PLACES: dict[str, Any] = {
     "JSON dans une chaîne": lambda v: {"corps": json.dumps({"valeur": v, **OTHERS}), "n": 1},
     "JSON deux fois en chaîne": lambda v: [json.dumps([json.dumps({"valeur": v, "n": 1})]), 2],
     "deux de suite": lambda v: {"a": v, "b": v, **OTHERS},
+    "clé d'un nombre": lambda v: {v: 3, **OTHERS},
+    "clé d'un objet": lambda v: {"pools": {v: {"actifs": 3, "libres": 4}}, **OTHERS},
+    "clé d'un texte": lambda v: {v: "x", **OTHERS},
+    "clé d'une liste": lambda v: {v: [1, "x"], **OTHERS},
 }
 STYLES: dict[str, dict[str, Any]] = {
     "compact": {"separators": (",", ":"), "ensure_ascii": False},
     "espacé": {},
     "indenté": {"indent": 6},
 }
-HIDDEN = "\x00"
-
-
-def _blank(value: Any, piece: str) -> Any:
-    """`value` avec toute chaîne qui porte la donnée, ou un masque, remplacée par un repère."""
-    if isinstance(value, dict):
-        return {key: _blank(item, piece) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_blank(item, piece) for item in value]
-    if isinstance(value, str):
-        nested = parse_json(value)
-        if nested is not None:
-            return _blank(nested, piece)
-        return HIDDEN if piece in value or "_1]" in value else value
-    return value
 
 
 def test_the_bench_covers_every_type() -> None:
@@ -95,15 +83,13 @@ def test_the_bench_covers_every_type() -> None:
 def test_a_value_leaves_masked_and_the_rest_untouched(place: str, style: str) -> None:
     wrong: list[str] = []
     for _, value, piece in VALUES:
-        document = PLACES[place](value)
-        text = json.dumps(document, **STYLES[style])
+        text = json.dumps(PLACES[place](value), **STYLES[style])
+        # Le même document, écrit avec la valeur telle qu'elle est masquée seule.
+        alone = PIIMasker().mask(value).masked_text
+        expected = json.dumps(PLACES[place](alone), **STYLES[style])
         masker = PIIMasker()
         masked = _mask_text(text, masker, None)[0].masked_text
-        try:
-            same = _blank(json.loads(masked), piece) == _blank(document, piece)
-        except ValueError:
-            same = False
-        if piece in masked or not same:
+        if piece in masked or masked != expected:
             wrong.append(f"{value!r} -> {masked}")
         elif _remasked(text, masker) != masked:
             wrong.append(f"tour suivant : {value!r} -> {_remasked(text, masker)}")
@@ -115,19 +101,57 @@ def test_a_value_leaves_masked_and_the_rest_untouched(place: str, style: str) ->
     [
         ('{"password":"Abc1\\nDef2ghi","n":1}', '{"password":"[SECRET_1]","n":1}'),
         ('{"password":"Kz9a\\"Tr0ub4dor","n":1}', '{"password":"[SECRET_1]","n":1}'),
-        ('{"password":"","login":"Abc1"}', '{"password":"","login":"Abc1"}'),
-        ('{"password":{"min":12},"n":1}', '{"password":{"min":12},"n":1}'),
-        ('{"password":null,"n":1}', '{"password":null,"n":1}'),
+        ('{"password":" Abc1\\nDef2ghi","n":1}', '{"password":"[SECRET_1]","n":1}'),
+        ('{"password":"\\"Kz9a\\"Tr0ub4dor"}', '{"password":"[SECRET_1]"}'),
         ('{"password":48213,"n":1}', '{"password":"[SECRET_1]","n":1}'),
-        ('{"x":"[1766400000001,2]"}', '{"x":"[1766400000001,2]"}'),
         ('{"x":"[4111111111111111]"}', r'{"x":"[\"[CREDIT_CARD_1]\"]"}'),
-        ('{"name":"recherche","nom":"Perceuse"}', '{"name":"recherche","nom":"Perceuse"}'),
+        ('{"id":4111111111111111.0}', '{"id":"[CREDIT_CARD_1]"}'),
+        ('{"cp_ville":"71100 Givry"}', '{"cp_ville":"[ADDRESS_1]"}'),
+        ('{"url":"redis://a:b@c/0"}\n{"n":2}', '{"url":"[API_KEY_1]"}\n{"n":2}'),
+        ('{"redis://cache:6379":{"a@b.fr":12}}', '{"redis://cache:6379":{"[EMAIL_1]":12}}'),
         ('{"type":"passeport","no":"12AB34567"}', '{"type":"passeport","no":"[PASSPORT_1]"}'),
         ('{"passeport":{"no":"12AB34567"}}', '{"passeport":{"no":"[PASSPORT_1]"}}'),
     ],
 )
 def test_the_key_tells_what_the_value_is(text: str, expected: str) -> None:
     assert _mask_text(text, PIIMasker(), None)[0].masked_text == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"password":"","login":"Abc1"}',
+        '{"password":{"min":12},"n":1}',
+        '{"password":null,"n":1}',
+        '{"password":"${DB_PASSWORD}","n":1}',
+        '{"x":"[1766400000001,2]","debut":1766400000000}',
+        '{"name":"recherche","nom":"Perceuse","file":"rapport_final.pdf"}',
+        '{"article":"45012 Perceuse","qte":2,"prix":89.90}',
+        '{"msg":"42601 Syntax error at or near"}',
+        '{"erreur":"10060 Connection refused","port":6379}',
+        '{"code":"53113 Disk full"}',
+        '{"titre":"20000 Lieues sous les mers"}',
+        '{"log":"[28451 Main] demarrage"}',
+        '["45012 Perceuse","10060 Connection"]',
+        '{"tableau":"total\\t12345 Bytes"}',
+        '{"siret":"73282932000074","max_tokens":4096}',
+        '{"version":"1.2.3","commit":"c68cab3","duree_ms":1523.25}',
+        '{"id":"call_682849b3f2eda25244980f55ea6dbe5b","lat":48.0612345678}',
+        '{"date":"2026-12-22T01:58:53Z","uuid":"6f1c1f0e-8a0b-4c53-9d3e-0123456789ab"}',
+    ],
+)
+def test_ordinary_data_is_left_alone(text: str) -> None:
+    assert _mask_text(text, PIIMasker(), None)[0].masked_text == text
+
+
+def test_a_value_over_many_fields_is_replaced_once() -> None:
+    """Le masque écrit dans chaque champ traversé gonflait la requête vingt fois."""
+    lines = ["-----BEGIN PRIVATE KEY-----", *["a"] * 1000, *[1] * 900, "-----END PRIVATE KEY-----"]
+    text = json.dumps(lines)
+    for _ in range(4):
+        text = json.dumps([text])
+    masked = _mask_text(text, PIIMasker(), None)[0].masked_text
+    assert len(masked) <= len(text) + 100 and json.loads(masked)
 
 
 def test_a_private_key_over_several_strings_is_masked_and_the_json_kept() -> None:
