@@ -717,10 +717,16 @@ class PIIMasker:
         value wins. The cost follows the text and the number of distinct lengths, not the number
         of values: a client chooses both.
         """
-        if not self._holders:
-            return text
-        lengths = sorted((size for size in self._lengths if size <= len(text)), reverse=True)
         out: list[str] = []
+        cursor = 0
+        for start, end, holder in self.known_spans(text):
+            out += [text[cursor:start], holder]
+            cursor = end
+        return "".join([*out, text[cursor:]])
+
+    def known_spans(self, text: str) -> Iterator[tuple[int, int, str]]:
+        """Where `text` holds a value this masker replaced, and its placeholder."""
+        lengths = sorted((size for size in self._lengths if size <= len(text)), reverse=True)
         cursor = 0
         for match in _VALUE_START_RE.finditer(text) if lengths else ():
             start = match.start()
@@ -730,10 +736,9 @@ class PIIMasker:
                 end = start + size
                 holder = self._holders.get(text[start:end])
                 if holder is not None and _WORD_CHAR_RE.match(text, end) is None:
-                    out += [text[cursor:start], holder]
+                    yield start, end, holder
                     cursor = end
                     break
-        return "".join([*out, text[cursor:]])
 
     def _placeholder_for(self, entity_type: PIIEntityType, raw_value: str) -> str:
         key = (entity_type, raw_value)
@@ -759,14 +764,18 @@ class PIIMasker:
         self,
         text: str,
         mask_types: set[PIIEntityType] | None = None,
-        ignored: frozenset[PIIEntityType] = frozenset(),
+        keep: Callable[[PIIEntityType, int, int], bool] | None = None,
     ) -> MaskResult:
-        """Mask detected PII spans belonging to ``mask_types`` (all types if None); a type of
-        ``ignored`` is not looked for."""
+        """Mask detected PII spans belonging to ``mask_types`` (all types if None). ``keep``
+        (type, start, end) refuses a span that the context shows to be something else."""
         if not text:
             return MaskResult(masked_text=text, matches=[], entity_counts={})
 
-        raw_spans = [span for span in _collect_raw_spans(text) if span.entity_type not in ignored]
+        raw_spans = [
+            span
+            for span in _collect_raw_spans(text)
+            if keep is None or keep(span.entity_type, span.start, span.end)
+        ]
         output_chunks: list[str] = []
         matches: list[PIIMatch] = []
         counts: dict[str, int] = {}

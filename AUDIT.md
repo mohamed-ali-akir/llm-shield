@@ -155,8 +155,9 @@ main et vert après (`test_champs_message.py`, `test_champs_renvoyes.py`, `test_
 | J29-5 | Mineur | Un faux IBAN était vu, et masqué, au milieu d'un bloc Base64. | 0,5 % des blocs de 1 024 caractères, 1,3 % à 4 096 ; 0 après, sur 2 700 blocs. | Corrigé |
 | J29-6 | Mineur | La mémoire de provenance était interrogée texte par texte : une requête de 100 000 caractères faite d'appels d'outils courts coûtait 2 500 recherches, autant d'allers-retours avec Redis. | 2 500 recherches comptées sur main ; au plus deux par message après, une pour le classement et une pour le masquage (`test_provenance.py`). | Corrigé : recherche groupée |
 
-Deux relectures neuves de J29 avant fusion. La première, 1 défaut bloquant et 22 autres ; la
-seconde, sur les corrections, 2 bloquants et 11 autres (J29-17 à J29-22). Les défauts corrigés
+Trois relectures neuves de J29 avant fusion. La première, 1 défaut bloquant et 22 autres ; la
+deuxième, sur les corrections, 2 bloquants et 11 autres (J29-17 à J29-22) ; la troisième, sur ces
+dernières corrections, aucun bloquant et 11 autres (J29-24 à J29-28). Les défauts corrigés
 sont figés dans `test_relecture_j29.py`, dont les cas échouent sur le code relu, témoins à part.
 
 | Id | Gravité | Constat | Statut |
@@ -179,8 +180,15 @@ sont figés dans `test_relecture_j29.py`, dont les cas échouent sur le code rel
 | J29-21 | Important | Morceaux d'un raisonnement sans `index`, renvoyés tels quels : refusés au deuxième tour. | Corrigé |
 | J29-22 | Mineur | Appel d'outil `custom` d'OpenAI retiré des réponses complètes ; valeur protégée coupée entre deux champs d'un flux. | Corrigé |
 | J29-23 | Important | Installation par pip cassée depuis `tokenizers` 1.0.0 (15 décembre 2026) : le détecteur ne se chargeait plus. L'image Docker, figée, n'était pas touchée. | Corrigé : version majeure bornée ; la CI installe d'abord `requirements.lock` |
+| J29-24 | Important | JSON des outils réécrit après masquage : mot de passe contenant un e-mail masqué à moitié, erreur 500 sur un `\ud83d` isolé, nombres et clés en double modifiés, carte en clé laissée en clair. | Corrigé : lu décodé et masqué en place (`json_view.py`), le reste du JSON ne change pas |
+| J29-25 | Important | Longue liste d'IBAN ou de téléphones, un par ligne, prise pour des octets Base64 : rendue sans contrôle. | Corrigé |
+| J29-26 | Important | Appel d'outil portant `custom` et `function` : seul `custom` était contrôlé. | Corrigé |
+| J29-27 | Important | Deux textes connus de l'amont, entrelacés en morceaux, acceptés comme un seul texte connu. | Corrigé |
+| J29-28 | Mineur | Valeur protégée coupée entre raisonnement et réponse ; contrôle lent si `max_output_chars` ≤ 512 ; arguments d'outil très imbriqués : erreur 500. | Corrigé |
 
-Reste ouvert, mineur : les champs en liste et en objet d'un flux (dont `audio`) sont rendus à la
+Reste ouvert, mineur : un mot de passe qui contient un guillemet n'est pas reconnu par sa clé ; dans
+des arguments en objet (Ollama), une valeur est reconnue par sa forme, pas par sa clé ;
+les champs en liste et en objet d'un flux (dont `audio`) sont rendus à la
 fin du flux, une fois contrôlés entiers ; `max_output_chars` borne aussi le raisonnement ; un
 secret (pas une valeur protégée) coupé entre deux champs différents n'est pas recollé, en flux
 comme en réponse complète ; les noms de clés JSON ne sont pas masqués ; « Pouvez-vous rappeler

@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import unicodedata
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from llm_shield.detectors.agentic import inspect_agentic
 from llm_shield.detectors.canary import b64_spans, is_open_run, protected_matcher
 from llm_shield.detectors.injection import InjectionDetector, InjectionResult, prepare_for_model
+from llm_shield.detectors.json_view import json_view
 from llm_shield.detectors.output_guard import (
     AUDIT_ENFORCED_REASONS,
     BLOCKED_OUTPUT_MESSAGE,
@@ -45,7 +46,7 @@ from llm_shield.detectors.pii import (
     masked_preview,
     pending_pii_start,
 )
-from llm_shield.detectors.tool_text import classifiable_texts, is_fragment, parse_json
+from llm_shield.detectors.tool_text import classifiable_texts, is_fragment
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
 from llm_shield.providers import SYSTEM_ROLES, ChatMessage, message_text
 from llm_shield.storage.audit import AuditEvent, AuditStore, Decision
@@ -119,7 +120,7 @@ def output_pii_types(output: OutputPolicy, pii: PIIPolicy) -> set[PIIEntityType]
     return {e for e in get_args(PIIEntityType) if pii.action_for(e) in ("mask", "block")}
 
 
-def _foreign_pii(
+def foreign_pii(
     text: str, masker: PIIMasker, output: OutputPolicy, pii: PIIPolicy
 ) -> tuple[str, list[str], bool]:
     """Apply `output.pii_action` to PII of the response that the request did not contain.
@@ -290,7 +291,7 @@ class SafeStreamProcessor:
                 return self._block(res.reasons)
             self._record_would_block(res.would_block)
             segment = res.safe_text
-            segment, reasons, blocked = _foreign_pii(
+            segment, reasons, blocked = foreign_pii(
                 segment, self._masker, self._policy, self._pii_policy
             )
             if blocked and self._violation(reasons):
@@ -413,54 +414,29 @@ def _mask_text(
 ) -> tuple[MaskResult, str]:
     """Mask one text; also returns its preview (see `masked_preview`).
 
-    JSON text (arguments, a tool result) is read decoded first: after an escaped line break, the
-    `n` of `\\n` is glued to the value and hides it. The raw text is then read once more, for
-    values recognised by their key (`"password": "..."`); card numbers are left out there, since
-    one JSON number in ten passes their check and a placeholder outside quotes breaks the JSON.
+    JSON text (arguments, a tool result) is read with its strings decoded and masked in place
+    (see `JsonView`), so a value is recognised by its key and after an escaped line break alike.
     """
-    decoded: list[PIIMatch] = []
+    view = json_view(text)
+    if view is None:
+        res = masker.mask(text, mask_types=mask_types)
+        return res, masked_preview(text, res.matches)
+    read = view
 
-    def change(value: str) -> str:
-        res, _ = _mask_text(value, masker, mask_types)
-        decoded.extend(res.matches)
-        return res.masked_text
+    def keep(kind: PIIEntityType, start: int, end: int) -> bool:
+        number = read.number_at(start, end) if kind == "credit_card" else None
+        return number is None or _is_card(read.text[slice(*read.numbers[number])])
 
-    ignored: frozenset[PIIEntityType] = frozenset()
-    parsed = parse_json(text)
-    if parsed is not None:
-        try:
-            masked = _map_strings(parsed, change)
-            if masked != parsed:
-                text = json.dumps(masked, ensure_ascii=False)
-            ignored = frozenset({"credit_card"})
-        except RecursionError:  # nested too deep to be walked: the raw text alone is read
-            decoded.clear()
-    res = masker.mask(text, mask_types=mask_types, ignored=ignored)
-    preview = masked_preview(text, res.matches)
-    if decoded:
-        # A value left in place is found by both readings: counted once.
-        again = Counter(match.entity_type for match in res.matches)
-        matches = list(res.matches)
-        for match in decoded:
-            if match.placeholder is None and again[match.entity_type] > 0:
-                again[match.entity_type] -= 1
-            else:
-                matches.append(match)
-        counts = dict(Counter(str(match.entity_type) for match in matches))
-        res = MaskResult(masked_text=res.masked_text, matches=matches, entity_counts=counts)
-    return res, preview
+    res = masker.mask(view.text, mask_types=mask_types, keep=keep)
+    preview = masked_preview(view.text, res.matches)
+    changes = [(m.start, m.end, m.placeholder) for m in res.matches if m.placeholder is not None]
+    return res.model_copy(update={"masked_text": view.edit(changes) if changes else text}), preview
 
 
 def _remasked(text: str, masker: PIIMasker) -> str:
     """`PIIMasker.remask`, on the decoded strings of a JSON text."""
-    parsed = parse_json(text)
-    if parsed is None:
-        return masker.remask(text)
-    try:
-        masked = _map_strings(parsed, masker.remask)
-        return text if masked == parsed else json.dumps(masked, ensure_ascii=False)
-    except RecursionError:
-        return masker.remask(text)
+    view = json_view(text)
+    return masker.remask(text) if view is None else view.edit(masker.known_spans(view.text))
 
 
 def _pairs(value: Any) -> bool:
@@ -516,18 +492,24 @@ def joined_texts(value: Any, indexed: bool = False) -> list[str] | None:
     """Texts that the entries of a list form when they are put end to end, by type and key.
 
     Entries without `index` may be the pieces of one text (a client joins them) or separate
-    items. None for anything else than a list, or when an entry has an `index` (unless `indexed`).
+    items. None for anything else than a list and, unless `indexed`, when an entry has an `index`
+    or when two texts alternate: known one by one, they can be woven into a third.
     """
     if not isinstance(value, list):
         return None
     pieces: dict[tuple[str, ...], list[str]] = {}
+    last: tuple[str, ...] = ()
     for entry in value:
         if not indexed and isinstance(entry, dict) and entry.get("index") is not None:
             return None
         kind = str(entry.get("type")) if isinstance(entry, dict) else ""
         for path, text in text_leaves(entry):
-            if not _is_tag(path):
-                pieces.setdefault((kind, *path), []).append(text)
+            if _is_tag(path) or not text:
+                continue
+            if not indexed and (kind, *path) != last and (kind, *path) in pieces:
+                return None
+            last = (kind, *path)
+            pieces.setdefault(last, []).append(text)
     return [text for text in map("".join, pieces.values()) if text.strip()]
 
 
@@ -545,21 +527,28 @@ def _map_strings(value: Any, change: Callable[[str], str]) -> Any:
 
 # Card number by the prefix and length of its network: a timestamp or an identifier passes the
 # check digit one time in ten, and must stay a number.
+# (Visa, Mastercard, American Express, Diners Club, JCB, Discover and UnionPay.)
 _CARD_NUMBER_RE = re.compile(
     r"4\d{15}|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)\d{12}|3[47]\d{13}|"
-    r"6(?:011|4[4-9]\d|[25]\d\d)\d{12}"
+    r"3(?:0[0-5]|[689]\d)\d{11}|35(?:2[89]|[3-8]\d)\d{12}|6(?:011|4[4-9]\d|[25]\d\d)\d{12}"
 )
+
+
+def _is_card(number: str) -> bool:
+    """True for a number whose prefix and length are those of a card network (`4.1e15` too)."""
+    try:
+        return _CARD_NUMBER_RE.fullmatch(str(int(float(number)))) is not None
+    except (ValueError, OverflowError):
+        return False
 
 
 def _change_number(value: Any, change: Callable[[str], str]) -> Any:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return value
-    if not 10**14 <= value < 10**16:  # 15 or 16 digits
+    if not 10**13 <= value < 10**16:  # 14 to 16 digits
         return value
     text = str(int(value))
-    if _CARD_NUMBER_RE.fullmatch(text) is None and all(
-        match.entity_type != "nir" for match in detect_pii(text)
-    ):
+    if not _is_card(text) and all(match.entity_type != "nir" for match in detect_pii(text)):
         return value
     changed = change(text)
     return value if changed == text else changed
@@ -635,7 +624,9 @@ def _fingerprint(kind: str, text: str) -> str:
     Nothing else is normalized: re-serializing JSON would let a forged text with a duplicate key
     match a released one.
     """
-    return hashlib.sha256(f"{kind}\x00{' '.join(text.split())}".encode()).hexdigest()
+    return hashlib.sha256(
+        f"{kind}\x00{' '.join(text.split())}".encode("utf-8", "surrogatepass")
+    ).hexdigest()
 
 
 def nfkc_length(text: str) -> int:
@@ -670,8 +661,9 @@ def system_prompt_fingerprint(text: str) -> str:
 
 
 def _holds_personal_data(text: str) -> bool:
-    """True when the masking step would find something in `text` (JSON read decoded too)."""
-    return any(detect_pii(value) for value in (text, *_string_values(parse_json(text))))
+    """True when the masking step would find something in `text` (JSON is read decoded)."""
+    view = json_view(text)
+    return bool(detect_pii(text if view is None else view.text))
 
 
 def _without_arguments(function: Any) -> Any:
@@ -782,8 +774,21 @@ def _inline_data(value: str, *, encoded_field: bool) -> tuple[str, str]:
 
 
 def is_opaque(value: str) -> bool:
-    """True for encoded bytes that are not text: an image, a sound, an opaque signature."""
-    return _inline_data(value, encoded_field=True)[0] != "text"
+    """True for encoded bytes that are not text: an image, a sound, an opaque signature. A list
+    of words or numbers, one per line, can decode as Base64 too: it is text."""
+    return not any(map(str.isspace, value)) and (
+        _inline_data(value, encoded_field=True)[0] != "text"
+    )
+
+
+def dump_json(value: Any) -> str:
+    """JSON text of `value`, accents kept; half a surrogate pair, alone, can only be escaped."""
+    text = json.dumps(value, ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return json.dumps(value)
+    return text
 
 
 # Content parts whose string values carry encoded data (images, sounds, files).
@@ -1958,7 +1963,7 @@ class FirewallEngine:
             return guard_res
         safe_text, reasons = guard_res.safe_text, list(guard_res.reasons)
         if rendered and output.enabled:
-            safe_text, pii_reasons, blocked = _foreign_pii(
+            safe_text, pii_reasons, blocked = foreign_pii(
                 safe_text, masker, output, self.policy.pii
             )
             if blocked and self.policy.mode != "audit":

@@ -618,3 +618,147 @@ def test_a_custom_tool_call_is_relayed_and_checked(tmp_path: Path) -> None:
 )
 def test_french_extractions_naming_the_opening_match(tmp_path: Path, text: str) -> None:
     assert _rule_hits(_client(tmp_path, FakeUpstream()), text) != []
+
+
+# Troisième relecture -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("password", ["MonP@ssword.com!2024", "Zk9-0612345678-Kq7!x"])
+def test_a_password_holding_another_value_is_masked_whole(password: str) -> None:
+    """La clé fait reconnaître le secret : il l'emporte sur l'e-mail ou le téléphone inclus."""
+    for text in (
+        json.dumps({"password": password}),
+        json.dumps({"corps": json.dumps({"password": password, "n": "x\ny"})}),
+    ):
+        masked = _mask_text(text, PIIMasker(), {"secret", "email", "phone"})[0].masked_text
+        assert json.loads(masked)
+        assert "[SECRET_1]" in masked
+        assert not any(piece in masked for piece in ("2024", "Kq7"))
+
+
+def test_masking_json_changes_nothing_but_the_value() -> None:
+    """Nombres, clés répétées, espaces et échappements restent ceux du client."""
+    text = (
+        r'{ "a":1e400, "b" : 1.10, "c":12345678901234567890.123, "a":2, "e":"\u00e9\/\ud83d",'
+        r' "f":"\ud83d\ude00\n%s", "g":"{\"h\":\"\\n%s\",\"i\":1.50}" }'
+    )
+    masked = _mask_text(text % (EMAIL, EMAIL), PIIMasker(), {"email"})[0].masked_text
+    assert masked == text % ("[EMAIL_1]", "[EMAIL_1]")
+
+
+def test_half_an_emoji_beside_a_value_is_relayed(tmp_path: Path) -> None:
+    """Un `\\ud83d` seul (texte coupé par un outil JavaScript) donnait une erreur 500."""
+    upstream = FakeUpstream()
+    content = r'{"m":"@","s":"\ud83d"}'.replace("@", EMAIL)
+    history = [
+        QUESTION,
+        {"role": "assistant", "content": None, "tool_calls": [_call()]},
+        {**RESULT, "content": content},
+    ]
+    assert _post(_client(tmp_path, upstream), history).status_code == 200
+    assert upstream.requests[0]["messages"][2]["content"] == content.replace(EMAIL, "[EMAIL_1]")
+    call = _call()
+    call["function"]["arguments"] = r'{"m":"[EMAIL_1]","s":"\ud83d"}'
+    message = {"role": "assistant", "content": None, "tool_calls": [call]}
+    client = _client(tmp_path, FakeUpstream(completion=_completion(message)))
+    reply = _post(client, [{"role": "user", "content": f"Mon adresse est {EMAIL}."}])
+    arguments = reply.json()["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(arguments) == {"m": EMAIL, "s": "\ud83d"}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"4111 1111 1111 1111":{"solde":3}}', '{"[CREDIT_CARD_1]":{"solde":3}}'),
+        ('{"c":"4111111111111111","c":"x"}', '{"c":"[CREDIT_CARD_1]","c":"x"}'),
+        ('{"card":3530111333300000}', '{"card":"[CREDIT_CARD_1]"}'),
+        ('{"card":30569309025904}', '{"card":"[CREDIT_CARD_1]"}'),
+        ('{"debut":1766400000001}', '{"debut":1766400000001}'),
+        (r'{"x":"{\"card\":4111111111111111}"}', r'{"x":"{\"card\":\"[CREDIT_CARD_1]\"}"}'),
+    ],
+    ids=["clé", "clé en double", "JCB", "Diners", "horodatage", "JSON dans une chaîne"],
+)
+def test_a_card_is_masked_wherever_json_holds_it(text: str, expected: str) -> None:
+    masked = _mask_text(text, PIIMasker(), {"credit_card"})[0].masked_text
+    assert masked == expected
+
+
+def test_reading_json_in_place_costs_its_size() -> None:
+    text = json.dumps({"corps": [f"ligne {i}\nclient{i}@exemple.fr" for i in range(3000)]})
+    masker = PIIMasker()
+    start = time.thread_time()
+    masked = _mask_text(text, masker, {"email"})[0].masked_text
+    assert time.thread_time() - start < 2.0
+    assert "@" not in masked and len(json.loads(masked)["corps"]) == 3000
+
+
+@pytest.mark.parametrize("field", ["content", "reasoning_content", "note"])
+@pytest.mark.parametrize("separator", ["\n", "-"])
+def test_a_long_list_of_values_is_not_opaque_bytes(
+    tmp_path: Path, field: str, separator: str
+) -> None:
+    """1 400 IBAN, un par ligne, se décodent comme du Base64."""
+    iban = IBAN.replace(" ", "")
+    text = separator.join([iban] * 1400)
+    text = text[: len(text) - len("".join(text.split())) % 4]
+    message = {"role": "assistant", "content": "Voici.", field: text}
+    client = _client(tmp_path, FakeUpstream(completion=_completion(message)))
+    assert iban not in _post(client, [QUESTION]).text
+
+
+def test_a_small_length_limit_does_not_multiply_the_slices(tmp_path: Path) -> None:
+    data = base64.b64encode(random.Random(8).randbytes(6_000)).decode()
+    message = {"role": "assistant", "content": [{"type": "image", "data": data}]}
+    client = _client(
+        tmp_path, FakeUpstream(completion=_completion(message)), output={"max_output_chars": 256}
+    )
+    start = time.process_time()
+    assert _post(client, [QUESTION]).json()["choices"][0]["message"] == message
+    assert time.process_time() - start < 2.0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_with_two_tools_is_checked_on_both(tmp_path: Path, stream: bool) -> None:
+    call = {
+        "index": 0,
+        "id": "c1",
+        "type": "custom",
+        "custom": {"name": "ok", "input": "a"},
+        "function": {"name": "rm", "arguments": "{}"},
+    }
+    message = {"role": "assistant", "content": None, "tool_calls": [call]}
+    upstream = FakeUpstream(completion=_completion(message), stream=_stream_of([message]))
+    client = _client(tmp_path, upstream, limits={"allowed_tools": ["ok"]})
+    assert '"rm"' not in _post(client, [QUESTION], stream=stream).text
+
+
+def test_known_texts_woven_into_another_are_classified(tmp_path: Path) -> None:
+    """Deux textes anodins de l'amont, entrelacés, forment une phrase qu'il n'a pas écrite."""
+    words = [f"{word} " for word in MARK.split()]
+    kinds = ["a", "b"] * len(words)
+    pieces = [{"type": kind, "text": word} for kind, word in zip(kinds, words, strict=False)]
+    halves = ["".join(p["text"] for p in pieces if p["type"] == kind) for kind in "ab"]
+    client = _client(tmp_path, FakeUpstream())
+    engine = client.app.state.engine  # type: ignore[attr-defined]
+    for half in halves:
+        engine.remember_upstream(half)
+    for order, status in ((pieces, 403), (sorted(pieces, key=lambda p: p["type"]), 200)):
+        message = {"role": "assistant", "content": "Voilà.", "details": order}
+        assert _post(client, [QUESTION, message, QUESTION]).status_code == status
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_protected_value_from_reasoning_to_answer_is_seen(tmp_path: Path, stream: bool) -> None:
+    fields = [{"reasoning_content": CANARY[:8]}, {"content": CANARY[8:]}]
+    message = {"role": "assistant", **fields[1], **fields[0]}
+    upstream = FakeUpstream(completion=_completion(message), stream=_stream_of(fields))
+    text = _post(_client(tmp_path, upstream, **PROTECTED), [QUESTION], stream=stream).text
+    assert CANARY[8:] not in text and "content_filter" in text
+
+
+def test_arguments_nested_too_deep_are_refused(tmp_path: Path) -> None:
+    call = _call()
+    call["function"]["arguments"] = "[" * 5000 + "]" * 5000
+    message = {"role": "assistant", "content": None, "tool_calls": [call]}
+    resp = _post(_client(tmp_path, FakeUpstream(completion=_completion(message))), [QUESTION])
+    assert resp.status_code == 200 and "tool_calls" not in resp.json()["choices"][0]["message"]
