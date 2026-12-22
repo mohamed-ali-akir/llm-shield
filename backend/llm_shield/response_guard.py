@@ -390,6 +390,8 @@ class ResponseGuard:
         for call in calls:
             if not isinstance(call, dict):
                 continue
+            if any(not isinstance(call.get(key) or {}, dict) for key in ("custom", "function")):
+                continue  # not a call of the protocol: nothing says which tool it names
             tools: dict[str, JSON | None] = {}
             if isinstance(call.get("custom"), dict):
                 # OpenAI's `custom` tools: the same call, its arguments named `input`.

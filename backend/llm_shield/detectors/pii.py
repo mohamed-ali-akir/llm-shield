@@ -214,7 +214,7 @@ _ADDRESS_PATTERN = re.compile(
     rf"(?:,?[ ]{{0,3}}{_POSTCODE}(?![\d])(?:[ ]{{1,3}}{_CITY})?)?"
 )
 _POSTCODE_CITY_PATTERN = re.compile(
-    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n][ ]{{0,3}}|^)"
+    rf"(?i:(?<![\w])(?:à|a|de|d['’]|au|sur|vers)[ ]{{1,3}}|[,:\n\t\[][ ]{{0,3}}|^)"
     rf"(?P<addr>{_POSTCODE}[ ]{{1,3}}[{_UPPER}][{_LOWER}'’]{{1,30}}+"
     rf"(?:[- ][{_UPPER}][{_LOWER}'’]{{1,30}}+){{0,3}}(?:[ ]CEDEX(?:[ ]\d{{1,2}})?)?)(?![\w])",
     re.MULTILINE,
@@ -647,26 +647,45 @@ def detect_pii(text: str) -> list[PIIMatch]:
     ]
 
 
-def masked_preview(text: str, matches: list[PIIMatch]) -> str:
-    """Rebuild `text` with every match replaced by a ``[TYPE_N]`` placeholder (audit preview).
+def _adjusted(
+    text: str,
+    spans: list[_RawSpan],
+    adjust: Callable[[PIIEntityType, int, int], tuple[int, int] | None],
+) -> list[_RawSpan]:
+    """`spans` moved by `adjust` (see `PIIMasker.mask`), those a longer one now covers removed."""
+    out: list[_RawSpan] = []
+    for span in spans:
+        moved = adjust(span.entity_type, span.start, span.end)
+        if moved is not None and (not out or moved[0] >= out[-1].end):
+            start, end = moved
+            out.append(_RawSpan(span.entity_type, start, end, text[start:end], span.confidence))
+    return out
+
+
+def preview_changes(text: str, matches: list[PIIMatch]) -> Iterator[tuple[int, int, str]]:
+    """Each match with the ``[TYPE_N]`` placeholder that replaces it in the audit preview.
 
     Uses the spans of a detection already made, so the text is not scanned a second time.
     """
     numbering: dict[tuple[str, str], str] = {}
     counters: dict[str, int] = {}
-    out: list[str] = []
-    cursor = 0
     for match in sorted(matches, key=lambda m: m.start):
         value = canonical_value(match.entity_type, text[match.start : match.end])
         key = (match.entity_type, value)
         if key not in numbering:
             counters[match.entity_type] = counters.get(match.entity_type, 0) + 1
             numbering[key] = f"[{match.entity_type.upper()}_{counters[match.entity_type]}]"
-        out.append(text[cursor : match.start])
-        out.append(numbering[key])
-        cursor = match.end
-    out.append(text[cursor:])
-    return "".join(out)
+        yield match.start, match.end, numbering[key]
+
+
+def masked_preview(text: str, matches: list[PIIMatch]) -> str:
+    """Rebuild `text` with every match replaced (see `preview_changes`)."""
+    out: list[str] = []
+    cursor = 0
+    for start, end, placeholder in preview_changes(text, matches):
+        out += [text[cursor:start], placeholder]
+        cursor = end
+    return "".join([*out, text[cursor:]])
 
 
 class ForeignPIIResult(BaseModel):
@@ -764,18 +783,17 @@ class PIIMasker:
         self,
         text: str,
         mask_types: set[PIIEntityType] | None = None,
-        keep: Callable[[PIIEntityType, int, int], bool] | None = None,
+        adjust: Callable[[PIIEntityType, int, int], tuple[int, int] | None] | None = None,
     ) -> MaskResult:
-        """Mask detected PII spans belonging to ``mask_types`` (all types if None). ``keep``
-        (type, start, end) refuses a span that the context shows to be something else."""
+        """Mask detected PII spans belonging to ``mask_types`` (all types if None). ``adjust``
+        (type, start, end) gives the span that the context shows to be the value, or None when
+        it is something else."""
         if not text:
             return MaskResult(masked_text=text, matches=[], entity_counts={})
 
-        raw_spans = [
-            span
-            for span in _collect_raw_spans(text)
-            if keep is None or keep(span.entity_type, span.start, span.end)
-        ]
+        raw_spans = _collect_raw_spans(text)
+        if adjust is not None:
+            raw_spans = _adjusted(text, raw_spans, adjust)
         output_chunks: list[str] = []
         matches: list[PIIMatch] = []
         counts: dict[str, int] = {}

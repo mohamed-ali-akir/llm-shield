@@ -45,6 +45,7 @@ from llm_shield.detectors.pii import (
     last_words_start,
     masked_preview,
     pending_pii_start,
+    preview_changes,
 )
 from llm_shield.detectors.tool_text import classifiable_texts, is_fragment
 from llm_shield.policy import OutputPolicy, PIIEntityType, PIIPolicy, ShieldPolicy
@@ -416,6 +417,7 @@ def _mask_text(
 
     JSON text (arguments, a tool result) is read with its strings decoded and masked in place
     (see `JsonView`), so a value is recognised by its key and after an escaped line break alike.
+    A secret known by its key is the whole string, whatever characters it holds.
     """
     view = json_view(text)
     if view is None:
@@ -423,20 +425,33 @@ def _mask_text(
         return res, masked_preview(text, res.matches)
     read = view
 
-    def keep(kind: PIIEntityType, start: int, end: int) -> bool:
-        number = read.number_at(start, end) if kind == "credit_card" else None
-        return number is None or _is_card(read.text[slice(*read.numbers[number])])
+    def adjust(kind: PIIEntityType, start: int, end: int) -> tuple[int, int] | None:
+        segment = read.segment_at(start)
+        if segment is None:
+            return start, end
+        if kind == "secret" and segment.keyed and start == segment.start:
+            return start, max(end, segment.end)
+        if segment.kind == "number" and (
+            (start, end) != (segment.start, segment.end)
+            or (kind == "credit_card" and not _is_card(read.text[start:end]))
+        ):
+            return None  # a piece of a decimal, a timestamp
+        return start, end
 
-    res = masker.mask(view.text, mask_types=mask_types, keep=keep)
-    preview = masked_preview(view.text, res.matches)
+    res = masker.mask(view.text, mask_types=mask_types, adjust=adjust)
     changes = [(m.start, m.end, m.placeholder) for m in res.matches if m.placeholder is not None]
-    return res.model_copy(update={"masked_text": view.edit(changes) if changes else text}), preview
+    masked = view.edit(changes) if changes else text
+    preview = view.edit(preview_changes(view.text, res.matches)) if res.matches else text
+    return res.model_copy(update={"masked_text": masked}), preview
 
 
-def _remasked(text: str, masker: PIIMasker) -> str:
-    """`PIIMasker.remask`, on the decoded strings of a JSON text."""
+def _remasked(text: str, masker: PIIMasker, numbers: bool = True) -> str:
+    """`PIIMasker.remask`, on the decoded strings of a JSON text and, with `numbers`, on the
+    numbers equal to a masked value."""
     view = json_view(text)
-    return masker.remask(text) if view is None else view.edit(masker.known_spans(view.text))
+    if view is None:
+        return masker.remask(text)
+    return view.edit(masker.known_spans(view.text), numbers=numbers)
 
 
 def _pairs(value: Any) -> bool:
@@ -775,10 +790,11 @@ def _inline_data(value: str, *, encoded_field: bool) -> tuple[str, str]:
 
 def is_opaque(value: str) -> bool:
     """True for encoded bytes that are not text: an image, a sound, an opaque signature. A list
-    of words or numbers, one per line, can decode as Base64 too: it is text."""
-    return not any(map(str.isspace, value)) and (
-        _inline_data(value, encoded_field=True)[0] != "text"
-    )
+    of words or numbers, one per line, can decode as Base64 too: it is text. The lines of wrapped
+    Base64 all have the same length, 60 characters or more."""
+    lines = value.split()
+    wrapped = len(lines) > 1 and (len(lines[0]) < 60 or len({*map(len, lines[:-1])}) > 1)
+    return not wrapped and _inline_data(value, encoded_field=True)[0] != "text"
 
 
 def dump_json(value: Any) -> str:
@@ -1132,7 +1148,11 @@ class FirewallEngine:
             return
         keys = [_fingerprint("upstream", text)]
         # Only a text the masker would change needs the second mark.
-        if written is not None and self.policy.pii.enabled and _holds_personal_data(written):
+        if (
+            written is not None
+            and self.policy.pii.enabled
+            and (written != text or _holds_personal_data(written))
+        ):
             keys.append(_fingerprint("written", written))
         for key in keys:
             self._remember_local(key)
@@ -1195,15 +1215,19 @@ class FirewallEngine:
         placeholders, and whether the upstream wrote exactly that (see `remember_upstream`).
 
         A text whose user values can no longer be recognised (the client dropped the message that
-        gave them) is not found, and is masked like any other.
+        gave them) is not found, and is masked like any other. The upstream only knows a value by
+        its placeholder: a number equal to that value is its own, and stays in a text it wrote.
         """
         if msg.role != "assistant":
             return {}
         texts = {text for text in _string_values(msg.to_wire()) if text.strip()}
-        written = {text: _remasked(text, masker) for text in texts}
+        written = {text: _remasked(text, masker, numbers=False) for text in texts}
         keys = {text: _fingerprint("written", view) for text, view in written.items()}
         found = self._known_keys(set(keys.values()))
-        return {text: (view, keys[text] in found) for text, view in written.items()}
+        return {
+            text: (view, True) if keys[text] in found else (_remasked(text, masker), False)
+            for text, view in written.items()
+        }
 
     def stream_processor(
         self, ctx: FirewallContext, tracker: LeakTracker | None = None

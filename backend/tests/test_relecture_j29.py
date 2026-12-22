@@ -762,3 +762,35 @@ def test_arguments_nested_too_deep_are_refused(tmp_path: Path) -> None:
     message = {"role": "assistant", "content": None, "tool_calls": [call]}
     resp = _post(_client(tmp_path, FakeUpstream(completion=_completion(message))), [QUESTION])
     assert resp.status_code == 200 and "tool_calls" not in resp.json()["choices"][0]["message"]
+
+
+# Quatrième relecture (le reste est dans `test_banc_json.py`) --------------------------------------
+
+
+def test_wrapped_base64_is_not_counted_as_text(tmp_path: Path) -> None:
+    pixels = b"\x89PNG\r\n\x1a\n" + random.Random(4).randbytes(60_000)
+    data = base64.encodebytes(pixels).decode()
+    message = {"role": "assistant", "content": [{"type": "image", "data": data}]}
+    client = _client(tmp_path, FakeUpstream(completion=_completion(message)))
+    assert _post(client, [QUESTION]).json()["choices"][0]["message"] == message
+
+
+@pytest.mark.parametrize("hidden", ["custom", "function"])
+def test_a_tool_written_as_a_list_is_not_relayed(tmp_path: Path, hidden: str) -> None:
+    call = {"id": "c1", "type": "function", hidden: [{"name": "rm", "arguments": "{}"}]}
+    call["function" if hidden == "custom" else "custom"] = {"name": "ok"}
+    message = {"role": "assistant", "content": None, "tool_calls": [call]}
+    upstream = FakeUpstream(completion=_completion(message))
+    client = _client(tmp_path, upstream, limits={"allowed_tools": ["ok"]})
+    assert '"rm"' not in _post(client, [QUESTION]).text
+
+
+def test_a_signed_text_keeps_a_number_equal_to_a_secret(tmp_path: Path) -> None:
+    wrote = '{"code":"[SECRET_1]","qte":48213,"prix":48213.75}'
+    message = {"role": "assistant", "content": "Je regarde.", "reasoning": wrote}
+    upstream = FakeUpstream(completion=_completion(message))
+    client = _client(tmp_path, upstream)
+    question = {"role": "user", "content": "Mon mot de passe : 48213"}
+    reply = _post(client, [question]).json()["choices"][0]["message"]
+    assert _post(client, [question, reply, QUESTION]).status_code == 200
+    assert upstream.requests[-1]["messages"][1]["reasoning"] == wrote
